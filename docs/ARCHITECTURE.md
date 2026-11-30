@@ -32,13 +32,137 @@ Natural language description → aiapp-gen generates a MoonBit project → aiapp
 | Host | crates/aiapp-host | Desktop/CLI host container: `info`/`validate`/`run`/`capabilities`, optional real Wasmtime execution |
 | Mobile bridge | crates/aiapp-host-bridge | Mobile host bridge layer (C-ABI): iOS(Swift) / Android(Kotlin+JNI) reuse the Rust runtime |
 | Packaging | crates/aiapp-pack | Standalone App packager: `.aiapp` → Capacitor (mobile) shell projects + branding |
-| Service | crates/aiapp-web | Web backend (axum): marketplace / generation / admin / in-browser execution / auth / sharing / review / telemetry |
+| Service | crates/server | Web backend (axum): marketplace / generation / admin / in-browser execution / auth / sharing / review / telemetry |
 
-## aiapp-web Backend Architecture
+## Client layering (crates/vue + mobile + crates/server)
+
+PC/web is one Vue codebase, mobile is native; both share the same backend interface and the same HostApi
+contract:
+
+```
+crates/vue/frontend/           Web: Vue 3 + Vite + Element Plus
+  ├── src/shared/bridge.ts     HostApi bridge (1:1 with aiapp-render::host_api)
+  │     web adapter:    localStorage / Notification / geolocation / fetch
+  ├── src/shared/api.ts        unified backend client (the only place with route paths)
+  ├── src/stores/app.ts        Pinia: settings / installed / catalog / runtime
+  ├── src/i18n.ts              vue-i18n (en / zh)
+  └── src/layouts/MainLayout.vue      sidebar + card grid + full-screen runner dialog
+
+platform/macos/                macOS native shell: SwiftUI (store / my apps / settings) + embedded runtime area + Rust engine (C-ABI)
+platform/windows/              Windows native shell: WinUI 3 + embedded runtime area + Rust engine (C-ABI)
+
+mobile/ios/AiappClient/        iOS native: SwiftUI (RootView / AppsView / StoreView / SettingsView)
+  ├── Model/ClientStore.swift  state + local persistence (mirrors the PC Pinia store)
+  ├── Model/AiappApi.swift     unified backend client (URLSession)
+  └── Bridge/WebAppBridge.swift  WKWebView native capabilities (storage / notification / log)
+mobile/android/app/src/main/   Android native: Jetpack Compose (MainActivity / ui)
+  ├── data/ClientStore.kt      state + local persistence (SharedPreferences)
+  ├── data/AiappApi.kt         unified backend client (HttpURLConnection + org.json)
+  └── bridge/WebAppBridge.kt   WebView native capabilities (@JavascriptInterface)
+```
+
+- **Web is one codebase**: Vue 3 + Element Plus in the browser; desktop uses native shells
+  (SwiftUI / WinUI 3) that reuse the same rendering engine only inside the app runtime area.
+- **Native mobile**: SwiftUI / Jetpack Compose shells with native host capabilities; app content runs in a
+  WKWebView / WebView hosting the shared renderer, and local `.aiapp` packages go through
+  `aiapp-host-bridge` (C-ABI / JNI).
+- **One contract**: `bridge.ts`, `WebAppBridge.swift` and `WebAppBridge.kt` mirror the Rust `HostApi`
+  method-for-method, so an app page cannot tell which platform shell it is running in.
+- **Shared runtime**: the app itself is rendered by the web frontend embedded in `crates/server`
+  (`?app=<id>`) — one renderer on every platform.
+- **Data outside the code**: `DATA_DIR` (default `./data`) holds the SQLite database, WASM artifacts and build
+  projects; the source tree stays read-only.
+
+## Rendering roadmap decision (A now / B reserved for aiapp-os)
+
+- **A (current)**: UI ships inside the package — `pages/*.wxml` + `*.wxss` + `main.wasm`
+  (`init` / `on-action` state machine), rendered by a shared base library in **one** WebView.
+  Equivalent to the default WeChat mini-program mode, with full CSS-subset styling.
+- **B (future aiapp-os)**: self-drawn rendering — the same WXML/WXSS is interpreted by our own engine
+  (CSS subset + flex layout + native controls / dirty-rect repaint). Only the backend is swapped; the
+  view language and package format stay unchanged.
+
+Why A now:
+
+| Dimension | A (WXML/WXSS + base library) | B (self-drawn) |
+|---|---|---|
+| iOS compliance | WebKit-executed scripts are explicitly allowed | an in-app execution engine is a grey area |
+| Styling | full CSS subset | subset (no float / grid / complex selectors) |
+| Cost | base library + generator | layout engine + text shaping + three component sets |
+| Performance | weaker on long lists / many pages / high-frequency animation | wins there |
+
+B's gains concentrate on long lists (500+ items), multi-page memory and high-frequency animation, while the
+bigger problem today is the **double WebView** (web shell iframe + desktop shell WebView) — A removes it immediately.
+
+Four constraints so B never needs a rewrite:
+
+1. UI lives in the package (`pages/*.wxml|wxss`); hosts embed no business pages (`renderAppBody` is
+   transitional and will be removed).
+2. View language is decoupled from the renderer: `host_sdk_version` + `capabilities` negotiation;
+   `NativeRenderer` becomes "the aiapp-view renderer".
+3. WASM exposes only `init` / `on-action` (state in, state out) and never touches the view directly.
+4. The generator sticks to the component whitelist + restricted expressions + style subset; rich media and
+   drawing go through the `<native-webview>` escape hatch.
+
+B's pilot order: build a desktop self-drawn preview (`aiapp-host --renderer native`, standalone window)
+consuming the **same** WXML/WXSS, validate three templates plus a 1000-item list, then wire it into the
+macOS client's app runtime area; mobile and aiapp-os reuse the same engine.
+
+## Host capability contract and car-unit layering
+
+### Three kinds of interfaces
+
+| Kind | Examples | Who implements | When unsupported |
+|---|---|---|---|
+| Generic `HostApi` | storage / notification / log / network / location / camera | every target | return Unsupported / null |
+| Capability groups | `VehicleHost` (status / charge / climate), `MediaHost`, `VoiceHost` | hosts that provide it | the whole group is null (`host.vehicle()`) |
+| Internal adapters | `VehicleSdkAdapter` (OEM AIDL / SDK) | a single implementation, kept inside the module | n/a |
+
+Rules:
+
+- Define traits by **capability domain**, never by platform; no platform names in the contract
+  (`android_*` / `car_only_*` are forbidden).
+- One definition draws four boundaries at once: capability group = permission prefix (`vehicle.*`) =
+  download filter (`capabilities`) = dependency isolation (module).
+- Adding a method to a generic interface recompiles every target and bumps `WIT_VERSION`; capability groups
+  evolve independently (`vehicle/1`, `media/1`).
+- Pages only check capabilities (`host.vehicle() == null`, missing `capabilities` entry) and degrade; never
+  scatter `if (isCar)` branches.
+
+### Android layering (phone and car share `core`)
+
+```
+mobile/android/
+├── core/         data + render binding + base-library host + HostApi/VehicleHost contracts (no OEM deps)
+├── app/          phone shell (Compose Material3 + bottom navigation)
+└── app-auto/     car shell (wide screen / D-pad focus / drive restrictions / vehicle signals); OEM SDK only here
+```
+
+The car shell owns exactly three things: HMI adaptation (wide screen, split view, night mode, minimum font),
+drive restrictions (gear/speed gating, no video or complex input while driving), and input/system integration
+(steering-wheel/knob focus, media focus, voice, vehicle signals).
+
+### Car permissions and SDKs
+
+- OEM SDKs / AIDL may only appear in `app-auto` implementation modules; `core` and the renderer must not
+  import them.
+- `app-auto` has its own application id, signing key and rollout cadence; the phone package declares no car
+  permissions.
+- SDK init failure degrades capabilities (missing `capabilities` entries) and hides UI entries; never crash.
+- `manifest.permissions` gains `vehicle.*` / `media.*` / `voice.*`; `aiapp-format::validate` checks that
+  declarations match capabilities.
+- The backend filters installable apps by `capabilities` (e.g. no camera-dependent app on a car unit).
+
+### Testing
+
+Fake hosts cover three capability combinations (phone / car / no-vehicle) over the same golden corpus to
+regress UI degradation.
+
+## aiapp-server Backend Architecture
 
 ```
                 ┌──────────────────────────────────────────────────────┐
-   Browser ────▶ │ aiapp-web (axum on HOST:PORT)                        │
+   Browser ────▶ │ aiapp-server (axum on HOST:PORT)                        │
                 │  • marketplace / generation / admin / in-browser WASM │
                 │  • route auth: AuthUser / AdminUser extractors         │
                 │  • in-memory hot cache (Arc<Mutex<Vec<AppUser>>> / apps)│
@@ -53,13 +177,13 @@ Natural language description → aiapp-gen generates a MoonBit project → aiapp
                 └──────────────────────────────────────────────────────┘
 ```
 
-### Module Breakdown (crates/aiapp-web/src)
+### Module Breakdown (crates/server/src)
 
 | File | Responsibility |
 |---|---|
 | `main.rs` | HTTP routes, each endpoint's implementation, `AppState`, `AppUser`, `ensure_admin`, dev-mode single-admin injection |
 | `config.rs` | `AppConfig`: loaded from environment variables + `.env` (HOST/PORT/DATABASE_URL/REQUIRE_DB/storage/auth) |
-| `db.rs` | Metadata persistence layer (`users`/`apps`/`prompts`), unified `sqlx::Any` driver; `DATABASE_URL` selects **PostgreSQL** or **SQLite** by prefix, defaults to local SQLite (`sqlite://./data/aiapp.db`) when unset |
+| `db.rs` | Metadata persistence layer (`users`/`apps`/`prompts`), unified `sqlx::Any` driver; `DATABASE_URL` selects **PostgreSQL** or **SQLite** by prefix, defaults to local SQLite (`sqlite://<DATA_DIR>/aiapp.db`) when unset |
 | `auth.rs` | Auth: `bcrypt` password hashing + `jsonwebtoken` (HS256) sign/verify; `AuthUser`/`AdminUser` extractors; `extract_token` (Bearer or `aiapp_token` Cookie) |
 | `storage.rs` | Unified artifact storage abstraction (local / Tencent Cloud COS / Alibaba Cloud OSS) |
 | `index.html` | Embedded frontend (marketplace, generation, login/register modal, in-browser WASM execution) |
@@ -168,7 +292,7 @@ These components form the platform's **runtime engine** (open source, to attract
 
 Artifacts (wasm, etc.) are read/written uniformly through the `Storage` trait, switched by `STORAGE_BACKEND`:
 
-- `local`: written to `STORAGE_LOCAL_ROOT` (default `./storage`, already ignored by `.gitignore`).
+- `local`: written to `STORAGE_LOCAL_ROOT` (default `<DATA_DIR>/storage`, already ignored by `.gitignore`).
 - `cos`: Tencent Cloud Object Storage (integrated). Uses the COS XML API's V5 query signing (HMAC-SHA1); `put`/`get_bytes` for upload/download; supports **URL presigning** (`presigned_url` method)—`/api/storage/presign` returns a temporary direct link carrying `q-signature`, and `/api/app/:id/wasm` auto 302-redirects to that link when the backend is COS. Credentials come from `COS_SECRET_ID`/`COS_SECRET_KEY`/`COS_BUCKET`/`COS_REGION`; if missing, startup warns and falls back to local.
 - `oss`: Alibaba Cloud OSS (reserved interface, returns a clear error when credentials are missing).
 
@@ -180,7 +304,7 @@ Key convention: `apps/{id}/main.wasm`, etc.
 
 Multi-stage `Dockerfile`:
 
-- **builder** (`rust:1.83-bookworm`): install the `moon` toolchain and warm up `wasm-gc`; `cargo build --release -p aiapp-web`.
+- **builder** (`rust:1.83-bookworm`): install the `moon` toolchain and warm up `wasm-gc`; `cargo build --release -p aiapp-server`.
 - **runtime** (`debian:bookworm-slim`): copy binary, `/app/templates` static resources, `/root/.moon` toolchain; `/data` is a persistent volume (storage artifacts + moon cache).
 
 `docker-compose.yml`:
@@ -189,13 +313,14 @@ Multi-stage `Dockerfile`:
 - `app`: starts only after `db` is healthy; environment variables injected via `deploy.env` (`--env-file`); data volume `appdata` mounted at `/data`; `REQUIRE_DB=true` ensures exit on DB connection failure.
 
 ```
-Host :8080 ──▶ app container (aiapp-web) ──┬─▶ PostgreSQL container (pgdata volume)
+Host :8080 ──▶ app container (aiapp-server) ──┬─▶ PostgreSQL container (pgdata volume)
                                             └─▶ /data volume (storage + moon)
 ```
 
 ### Host Machine
 
-After `cargo build --release -p aiapp-web`, run directly, driven by environment variables (`HOST`/`PORT`/`DATABASE_URL`/`AUTH_SECRET`, etc.); it is recommended to manage it with systemd / nohup and place it behind Nginx/Caddy to terminate TLS.
+After `cargo build --release -p aiapp-server`, run directly, driven by environment variables (`HOST`/`PORT`/`DATA_DIR`/`DATABASE_URL`/`AUTH_SECRET`, etc.); it is recommended to manage it with systemd / nohup and place it behind Nginx/Caddy to terminate TLS.
+`DATA_DIR` is the single runtime data directory (SQLite / WASM artifacts / build projects); point it at a mounted volume in production and the source tree stays read-only.
 
 ## Configuration Quick Reference
 

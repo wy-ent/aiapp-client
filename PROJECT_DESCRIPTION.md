@@ -28,7 +28,7 @@ Core development language: **MoonBit** (parsing the intermediate description, ge
 - **Admin management system**: app review (approve/reject + comment), listing, disabling, restoring, editing, deletion; user management and enable/disable; usage statistics (total apps, launch count, registered/active users, reports, incentive reserve); view/edit/restore generation prompts
 - **Reporting mechanism**: app details allow filling in a reason to report, persisted to the DB and visible in the admin panel
 
-Components: `crates/aiapp-web` (frontend marketplace + admin) / `aiapp-gen` (community-edition generation) / `aiapp-build` (compile & package) / `aiapp-cli` (CLI).
+Components: `crates/server` (frontend marketplace + admin) / `aiapp-gen` (community-edition generation) / `aiapp-build` (compile & package) / `aiapp-cli` (CLI).
 
 ## 4. Commercialization Architecture: Open-Source Community Edition + Closed-Source Pro
 
@@ -38,18 +38,19 @@ Components: `crates/aiapp-web` (frontend marketplace + admin) / `aiapp-gen` (com
 - **Enterprise local admin (open-source community edition)**: deployed by the enterprise itself, managing its **own** members and local app marketplace.
 - **Global operations admin (closed-source Pro / SaaS)**: the operator centrally handles **cross-enterprise** statistics, user incentives, ad revenue share, and billing authorization—i.e., the "toll booth."
 
-### 4.2 Open Source (public repository, MIT / Apache 2.0)
-- `.aiapp` app package format spec, runtime engine / Player, developer tool `aiapp-cli`, MoonBit example apps
-- Enterprise self-hosted service + enterprise local admin (single-tenant management of the enterprise's users/apps/reviews)
-- Generation capability **interface contracts** (interfaces only, no implementation)
-- Community offline generation: Mock / templates (`aiapp-gen` community edition), `aiapp-web`, `aiapp-build`, `docs`
+### 4.2 Open Source (Apache-2.0; engine under MPL-2.0 / commercial dual license)
+- `.aiapp` package format spec + WIT contract; the mini-program language (`pages/*.wxml`, `*.wxss` subset)
+- Rendering engine: WebView backend (base library) and, once stable, the self-drawn backend
+- Validator, golden corpus and test suite, developer tool `aiapp-cli`, MoonBit example apps
+- Generation **interface contract only** (no implementation, no templates)
 
-### 4.3 Closed Source (private repo `pro/`, core commercial value)
-- Real generation engine `aiapp-gen-pro`: LLM generation engine + **iterable Prompt DNA** (versioned, structurally partitioned, continuously iterated via online admin editing, taking immediate effect on generation)
-- Global operations admin `aiapp-saas` (planned): cross-enterprise statistics, incentives / ad revenue share, billing authorization
-- Official premium marketplace, model keys, intranet addresses, Prompt DNA—all sealed off
+### 4.3 Closed Source (`pro/` private repo / commercial license, core commercial value)
+- The whole generator: Prompt DNA, orchestration (model routing / tool calls / budgets), repair loop, eval sets and failure corpus
+- **Generation is LLM-only; templates are forbidden as a product capability** (existing templates stay as dev-time mocks)
+- Operations admin (market / review / reports / credit / ads / billing) and private-deployment deliverables (single tenant, white-label, audit, SLA)
+- Official premium marketplace, model keys, intranet addresses, template performance data — all sealed off
 
-> An iron rule: **runtime + format are open-sourced to build ecosystem and trust; generation skills + operational data are closed-source for monetization.**
+> Two iron rules: **language + engine open-source for ecosystem and trust; generation + operations closed-source for revenue; generation is LLM-only, never templates.**
 
 ### 4.4 Repository / Directory Mapping
 The current single repo is the open-source repo; closed-source lives in `pro/` (already in `.gitignore`; you can `cd pro && git init` to push it as a separate private repo).
@@ -60,9 +61,9 @@ Current open-source repo
 │  ├─ aiapp-format/      (planned) app package format    → open source
 │  ├─ aiapp-engine/      (planned) runtime engine         → open source
 │  ├─ aiapp-cli/                developer tool            → open source
-│  ├─ aiapp-web/                marketplace + enterprise admin → open source (community edition)
+│  ├─ server/                backend API + web market → open source (ops/review/billing closed)
 │  ├─ aiapp-build/              build & package           → open source
-│  └─ aiapp-gen/               generation (community)     → open source (Mock/templates only)
+│  └─ aiapp-gen/               contract + dev mock → open source (real generation closed)
 └─ pro/                            ← closed-source private repo (pushed separately)
    ├─ crates/aiapp-gen-pro/        real generation engine + Prompt DNA → closed source
    └─ crates/aiapp-saas/   (planned) global ops admin/statistics/share/billing → closed source
@@ -72,11 +73,12 @@ The private `pro` repo reuses the open-source repo's public types via path/git; 
 
 ### 4.5 Capability Layering
 
-| Capability | Community (open source) | Pro (closed source) |
+| Capability | Community (open source) | Pro (closed source / commercial) |
 |---|---|---|
-| Generation (AI automatic) | ❌ Mock/templates only (`AIAPP_BACKEND=mock`) | ✅ OpenAI-compatible + prompt iteration |
-| Enterprise local admin | ✅ Manage the enterprise's own users/apps/reviews | ★= (ships with the runtime deployment) |
-| Global ops admin / share / incentive / billing | ❌ | ✅ `aiapp-saas` |
+| Mini-program language + renderer + CLI + validator + golden | ✅ | ✅ (same source) |
+| Generation (AI automatic) | ❌ contract only (templates are dev mocks) | ✅ LLM + prompt / orchestration / repair |
+| Private deployment (single tenant / white-label / audit / SLA) | ❌ | ✅ commercial license |
+| Ops admin / review / revenue share / billing | ❌ | ✅ |
 | Official marketplace | Display published apps | Upload premium/commercialized apps |
 
 ### 4.6 Core Control Points (moat)

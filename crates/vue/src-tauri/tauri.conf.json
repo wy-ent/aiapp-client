@@ -1,0 +1,52 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "aiapp",
+  "version": "0.1.0",
+  "identifier": "com.wy-ent.aiapp",
+  "build": {
+    "beforeDevCommand": "npm --prefix frontend run dev",
+    "devUrl": "http://localhost:5273",
+    "beforeBuildCommand": "npm --prefix frontend run build",
+    "frontendDist": "../frontend/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "aiapp",
+        "label": "main",
+        "width": 1200,
+        "height": 800,
+        "minWidth": 800,
+        "minHeight": 600,
+        "resizable": true,
+        "fullscreen": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' data: blob:; style-src 'self' 'unsafe-inline' data:; img-src 'self' asset: https://asset.localhost data: blob: https: http:; media-src 'self' asset: https://asset.localhost data: blob: https: http:; font-src 'self' data: https: http:; connect-src 'self' ipc: http://ipc.localhost http: https: ws: wss:; frame-src 'self' http: https: data: blob:; worker-src 'self' blob:",
+      "dangerousDisableAssetCspModification": ["script-src", "style-src"]
+    },
+    "withGlobalTauri": true
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["aiapp"]
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "category": "DeveloperTool",
+    "shortDescription": "aiapp — AI app container (PC/web)",
+    "longDescription": "aiapp is the PC/web client of the aiapp ecosystem: one UI, one backend interface, packaged for macOS / Windows / Linux. Mobile ships as native apps (see mobile/ios and mobile/android)."
+  }
+}

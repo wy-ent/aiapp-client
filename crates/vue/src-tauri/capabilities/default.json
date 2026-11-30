@@ -1,0 +1,10 @@
+{
+  "identifier": "default",
+  "description": "Default capabilities for aiapp container (shell window + one window per app)",
+  "windows": ["main", "app-*"],
+  "permissions": [
+    "core:default",
+    "shell:allow-open",
+    "deep-link:default"
+  ]
+}

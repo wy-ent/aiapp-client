@@ -1,0 +1,2641 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
+import {
+  ElAlert,
+  ElAside,
+  ElButton,
+  ElCard,
+  ElCheckbox,
+  ElContainer,
+  ElDialog,
+  ElDivider,
+  ElDrawer,
+  ElEmpty,
+  ElForm,
+  ElFormItem,
+  ElHeader,
+  ElInput,
+  ElMain,
+  ElMenu,
+  ElMenuItem,
+  ElMessage,
+  ElMessageBox,
+  ElOption,
+  ElPopover,
+  ElProgress,
+  ElRadio,
+  ElRadioGroup,
+  ElSelect,
+  ElTag,
+} from 'element-plus';
+import 'element-plus/dist/index.css';
+import { useAppStore, type SortMode, type TabKey } from '../stores/app';
+import type { GenJob, MarketApp } from '../shared/api';
+import type { Lang } from '../i18n';
+import { resetAppDockIcon } from '../shared/desktop';
+import { useRunnerHost } from './runnerHost';
+
+// PC / Web layout — Element Plus. Mobile is native (`mobile/ios`, `mobile/android`).
+const store = useAppStore();
+const { t } = useI18n();
+
+/** Labels for the stable platform ids shared with the backend. */
+const platformLabels = computed<Record<string, string>>(() => ({
+  universal: t('platform_universal'),
+  desktop: t('platform_desktop'),
+  android: t('platform_android'),
+  ios: t('platform_ios'),
+  'car-denza': t('platform_car_denza'),
+  'car-xiaomi': t('platform_car_xiaomi'),
+}));
+
+function platformLabel(id: string) {
+  return platformLabels.value[id] || id;
+}
+
+const platformOptions = computed(() => [
+  { value: 'all', label: t('platform_all') },
+  ...store.availablePlatforms.map((p) => ({ value: p, label: platformLabel(p) })),
+]);
+
+/** App-list orderings: algorithm first, then the two explicit user choices. */
+const sortOptions: { value: SortMode; label: string }[] = [
+  { value: 'recommended', label: 'sort_recommended' },
+  { value: 'hot', label: 'sort_hot' },
+  { value: 'rising', label: 'sort_rising' },
+];
+
+function setPlatform(value: string) {
+  store.platformFilter = value as typeof store.platformFilter;
+}
+
+const nav = computed<{ key: TabKey; label: string; icon: string }[]>(() => [
+  { key: 'chat', label: t('chat'), icon: 'chat' },
+  { key: 'desktop', label: t('my_apps'), icon: 'apps' },
+  { key: 'store', label: t('app_store'), icon: 'store' },
+]);
+
+const settingsItem = computed(() => ({ key: 'settings' as TabKey, label: t('settings'), icon: 'settings' }));
+const tabTitle = computed(() => nav.value.find((n) => n.key === tab.value)?.label || t('settings'));
+
+const tab = computed({
+  get: () => store.tab,
+  set: (value: string) => {
+    store.tab = value as TabKey;
+  },
+});
+
+const langDraft = computed<Lang>({
+  get: () => store.lang,
+  set: (value: string) => store.setLang(value as Lang),
+});
+
+// ---- create (merged into the chat surface) ----
+const createIdea = ref('');
+const createStage = ref<'idle' | 'options'>('idle');
+const createCategory = ref('');
+const createFeatures = ref<string[]>([]);
+const chatLogEl = ref<HTMLElement | null>(null);
+const standalone = ref(false);
+const deployDomain = ref('');
+const deployDatabase = ref('');
+const share = ref('private');
+
+const CATEGORY_IDS = [
+  'tool',
+  'office',
+  'entertainment',
+  'game',
+  'family',
+  'life',
+  'industry',
+  'other',
+] as const;
+
+function categoryLabel(id?: string) {
+  return id && (CATEGORY_IDS as readonly string[]).includes(id) ? t(`cat_${id}`) : id || t('cat_other');
+}
+
+/** Broad intent detection: in the create tab most messages are app ideas. */
+const CREATE_INTENT =
+  /(做|创建|生成|开发|写|帮我|想要|需要|应用|小程序|app|工具|系统|页面|助手|计算器|记账|账单|待办|清单|打卡|游戏|播放|管理|统计|提醒|图片|照片)/i;
+
+/** Feature options derived from the idea text and the chosen category. */
+const FEATURE_RULES: { test: RegExp; options: string[] }[] = [
+  { test: /图片|照片|裁剪|滤镜/, options: ['图片裁剪', '滤镜效果', '批量处理', '导出图片'] },
+  { test: /记账|账单|花销|收支/, options: ['分类统计', '月度图表', '导出 CSV', '预算提醒'] },
+  { test: /待办|任务|清单|todo/i, options: ['优先级', '截止时间', '分类标签', '完成统计'] },
+  { test: /打卡|习惯|坚持/, options: ['连续打卡', '日历视图', '完成率图表', '提醒'] },
+  { test: /番茄|专注|计时/, options: ['番茄钟', '专注统计', '白噪音', '任务记录'] },
+  { test: /游戏|消除|闯关|迷宫/, options: ['关卡设计', '计分排行', '音效', '难度选择'] },
+  { test: /数据|报表|统计|sql/i, options: ['图表展示', '筛选条件', '导出数据', '权限控制'] },
+];
+
+const featureSuggestions = computed(() => {
+  const text = createIdea.value;
+  const out: string[] = [];
+  for (const rule of FEATURE_RULES) {
+    if (rule.test.test(text)) out.push(...rule.options);
+  }
+  if (createCategory.value === 'office') out.push('任务状态流转', '数据导出');
+  else if (createCategory.value === 'life') out.push('数据本地保存', '提醒');
+  else if (createCategory.value === 'family') out.push('儿童友好界面', '家长控制');
+  else if (createCategory.value === 'industry') out.push('角色权限', '操作日志');
+  if (out.length === 0) out.push('简洁界面', '数据自动保存', '移动端适配');
+  return [...new Set(out)].slice(0, 8);
+});
+
+/** The final generation prompt: the user's words + the selected refinements. */
+const composedDescription = computed(() => {
+  const parts = [createIdea.value.trim()];
+  if (createCategory.value) parts.push(`应用类型：${categoryLabel(createCategory.value)}`);
+  if (createFeatures.value.length) parts.push(`需要功能：${createFeatures.value.join('、')}`);
+  if (standalone.value) parts.push('独立部署：使用自己的服务器、数据库和域名');
+  return parts.filter(Boolean).join('\n');
+});
+
+function looksLikeCreateIntent(text: string) {
+  return CREATE_INTENT.test(text.trim());
+}
+
+function scrollChat() {
+  requestAnimationFrame(() => {
+    const el = chatLogEl.value;
+    if (el) el.scrollTop = el.scrollHeight;
+  });
+}
+
+function resetCreate() {
+  createStage.value = 'idle';
+  createIdea.value = '';
+  createCategory.value = '';
+  createFeatures.value = [];
+  standalone.value = false;
+  deployDomain.value = '';
+  deployDatabase.value = '';
+}
+
+function toggleFeature(feature: string) {
+  const set = new Set(createFeatures.value);
+  if (set.has(feature)) set.delete(feature);
+  else set.add(feature);
+  createFeatures.value = [...set];
+}
+
+function chooseCategory(id: string) {
+  createCategory.value = createCategory.value === id ? '' : id;
+}
+
+// Org sharing needs an active organization: never leave "org" selected in the personal space.
+watch(
+  () => store.activeOrg,
+  (org) => {
+    if (!org && share.value === 'org') share.value = 'private';
+  },
+  { immediate: true },
+);
+
+const generateHint = computed(() => {
+  const err = store.generateError;
+  if (!err) return '';
+  if (err === 'login_required') return t('login_required');
+  if (err === 'describe_first') return t('describe_first');
+  if (err === 'job_in_progress') return t('job_in_progress');
+  if (err === 'needs_detail') return t('needs_detail');
+  if (err === 'rejected') return t('job_rejected_hint');
+  return t('generate_failed', { msg: err });
+});
+
+async function submitGenerate() {
+  if (!store.user) {
+    authMode.value = 'login';
+    loginOpen.value = true;
+    return;
+  }
+  const description = composedDescription.value.trim();
+  if (!description) {
+    ElMessage.warning(t('create_need_detail'));
+    return;
+  }
+  const job = await store.startGenerate(description, {
+    share: share.value,
+    standalone: standalone.value,
+    deployDomain: deployDomain.value,
+    deployDatabase: deployDatabase.value,
+  });
+  if (job) {
+    store.pushChatMessage({ role: 'assistant', content: t('create_started') });
+    deployDomain.value = '';
+    deployDatabase.value = '';
+    resetCreate();
+    scrollChat();
+  }
+}
+
+// ---- generation jobs ----
+const JOB_TAG_TYPE: Record<string, string> = {
+  pending: 'info',
+  generating: 'primary',
+  completed: 'success',
+  needs_detail: 'warning',
+  rejected: 'danger',
+  failed: 'danger',
+  canceled: 'info',
+  deleted: 'info',
+};
+
+function jobStatusLabel(status: string) {
+  return t(`job_${status}`);
+}
+
+const editOpen = ref(false);
+const editJob = ref<GenJob | null>(null);
+const editText = ref('');
+
+function openEdit(job: GenJob) {
+  editJob.value = job;
+  editText.value = job.description;
+  editOpen.value = true;
+}
+
+async function submitEdit() {
+  if (!editJob.value) return;
+  const ok = await store.retryJob(editJob.value.id, editText.value);
+  if (ok) {
+    editOpen.value = false;
+    editJob.value = null;
+  }
+}
+
+function startCompleted(job: GenJob) {
+  if (job.app_id) void store.run(job.app_id);
+}
+
+// ---- create: AI generation, with an optional standalone deployment ----
+
+function fmtSize(bytes: number) {
+  if (!bytes) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+}
+
+// ---- version history ----
+const versionsOpen = ref(false);
+const versionsTitle = computed(() => {
+  const app =
+    store.myApps.find((a) => a.id === store.versionsAppId) ||
+    store.storeApps.find((a) => a.id === store.versionsAppId);
+  return app ? `${t('versions')} · ${app.name}` : t('versions');
+});
+function showVersions(app: MarketApp) {
+  versionsOpen.value = true;
+  void store.loadVersions(app.id);
+}
+async function doRollback(version: string) {
+  const ok = await store.rollbackVersion(store.versionsAppId, version);
+  if (ok) ElMessage.success(t('rollback_done'));
+}
+
+/** Delete one of my apps: irreversible, so confirm with an explicit warning first. */
+async function confirmDelete(app: MarketApp) {
+  try {
+    await ElMessageBox.confirm(
+      t('delete_app_confirm', { name: app.name }),
+      t('delete_app_title'),
+      {
+        type: 'warning',
+        confirmButtonText: t('delete'),
+        cancelButtonText: t('close'),
+      },
+    );
+  } catch {
+    return; // cancelled
+  }
+  const ok = await store.deleteApp(app.id);
+  if (ok) ElMessage.success(t('app_deleted'));
+  else ElMessage.error(t('delete_app_failed', { msg: store.error || '' }));
+}
+
+// ---- chat (also the create surface) ----
+const chatText = ref('');
+function submitChat() {
+  const text = chatText.value.trim();
+  if (!text) return;
+  chatText.value = '';
+
+  // Already refining an app idea: every further message extends the description.
+  if (createStage.value === 'options') {
+    createIdea.value = [createIdea.value, text].filter(Boolean).join('\n');
+    store.pushChatMessage({ role: 'user', content: text });
+    store.pushChatMessage({ role: 'assistant', content: t('create_refine_ack') });
+    scrollChat();
+    return;
+  }
+
+  if (looksLikeCreateIntent(text)) {
+    createIdea.value = text;
+    createStage.value = 'options';
+    createCategory.value = '';
+    createFeatures.value = [];
+    store.pushChatMessage({ role: 'user', content: text });
+    store.pushChatMessage({
+      role: 'assistant',
+      content: t('create_recognized', { idea: text }),
+    });
+    scrollChat();
+    return;
+  }
+
+  if (!store.user) {
+    store.pushChatMessage({ role: 'user', content: text });
+    store.pushChatMessage({ role: 'assistant', content: t('login_required') });
+    scrollChat();
+    return;
+  }
+  void store.sendChat(text).then(() => scrollChat());
+  scrollChat();
+}
+// ---- chat history (one conversation per entry) ----
+const sortedChatSessions = computed(() =>
+  [...store.chatSessions].sort((a, b) => b.updated_at - a.updated_at),
+);
+
+function fmtChatTime(ts: number) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function startNewChat() {
+  store.newChat();
+  resetCreate();
+  chatText.value = '';
+  scrollChat();
+}
+
+function openChatSession(id: string) {
+  store.selectChat(id);
+  resetCreate();
+  scrollChat();
+}
+
+async function removeChatSession(id: string) {
+  try {
+    await ElMessageBox.confirm(t('delete_chat_confirm'), t('chat_history'), {
+      type: 'warning',
+      confirmButtonText: t('delete'),
+      cancelButtonText: t('close'),
+    });
+  } catch {
+    return;
+  }
+  store.deleteChat(id);
+  resetCreate();
+}
+
+const chatExamples = computed(() => [
+  t('example_tracker'),
+  t('example_cropper'),
+  t('example_todo'),
+]);
+
+function useExample(text: string) {
+  chatText.value = text;
+  submitChat();
+}
+
+function openAction(action: { type: string; app_id?: string }) {
+  if (action.type === 'open_app' && action.app_id) void store.run(action.app_id);
+}
+function skillLabel(id: string) {
+  return t(`skill_${id}`);
+}
+
+/** Start button: runs here when supported, otherwise asks for the native client. */
+async function start(app: MarketApp) {
+  await store.launch(app);
+}
+
+async function copyClientLink() {
+  const prompt = store.clientPrompt;
+  if (!prompt) return;
+  try {
+    await navigator.clipboard.writeText(prompt.url);
+    ElMessage.success(t('copied'));
+  } catch {
+    ElMessage.info(prompt.url);
+  }
+}
+
+// ---- auth ----
+const loginOpen = ref(false);
+const authMode = ref<'login' | 'register'>('login');
+const authForm = reactive({ username: '', password: '' });
+
+const authTitle = computed(() => (authMode.value === 'login' ? t('login') : t('register')));
+
+// ---- contexts: personal space / organizations ----
+const activeOrgName = computed(
+  () => store.orgs.find((o) => o.id === store.activeOrg)?.name || '',
+);
+
+/** Feishu-style workspace switch: personal space or one of the joined organizations. */
+async function switchWorkspace(id: string) {
+  if (id === store.activeOrg) return;
+  const ok = await store.switchOrg(id);
+  if (!ok) ElMessage.error(t('org_switch_failed'));
+}
+
+const orgOpen = ref(false);
+const orgName = ref('');
+const orgCode = ref('');
+
+async function createOrg() {
+  const name = orgName.value.trim();
+  if (!name) return;
+  const err = await store.createOrganization(name);
+  if (err) {
+    ElMessage.error(t('org_create_failed', { msg: err }));
+    return;
+  }
+  orgName.value = '';
+  ElMessage.success(t('org_created'));
+}
+
+async function joinOrg() {
+  const code = orgCode.value.trim();
+  if (!code) return;
+  const err = await store.joinOrganization(code);
+  if (err) {
+    ElMessage.error(t('org_join_failed', { msg: err }));
+    return;
+  }
+  orgCode.value = '';
+  ElMessage.success(t('org_joined'));
+}
+
+// ---- publishing: submit for review (never publishes directly) ----
+const publishOpen = ref(false);
+const publishTarget = ref<MarketApp | null>(null);
+const publishShare = ref<'public' | 'org'>('public');
+const publishBusy = ref(false);
+
+const APP_STATUS_TAG: Record<string, string> = {
+  draft: 'info',
+  reviewing: 'warning',
+  published: 'success',
+  disabled: 'danger',
+};
+
+function appStatusLabel(status: string) {
+  return t(`app_status_${status}`);
+}
+
+function canPublish(app: MarketApp) {
+  return app.status === 'draft' || app.status === 'disabled';
+}
+
+function shareLabel(scope: string) {
+  if (scope === 'public') return t('share_public');
+  if (scope === 'org') return t('share_org');
+  return t('share_private');
+}
+
+function openPublish(app: MarketApp) {
+  publishTarget.value = app;
+  publishShare.value = store.activeOrg ? 'org' : 'public';
+  publishOpen.value = true;
+}
+
+/** The app record behind a finished generation card (may not be in `myApps` yet). */
+function appForJob(job: GenJob): MarketApp | null {
+  const id = job.app_id;
+  if (!id) return null;
+  return (
+    store.myApps.find((a) => a.id === id) ||
+    (store.lastGenerated?.id === id ? store.lastGenerated : null) ||
+    store.storeApps.find((a) => a.id === id) ||
+    null
+  );
+}
+
+/** Show "publish" only while the app can still be submitted (draft / disabled). */
+function canPublishJob(job: GenJob) {
+  const app = appForJob(job);
+  return !!app && canPublish(app);
+}
+
+/** Publish straight from a finished generation card (the app is already in "My apps"). */
+function publishFromJob(job: GenJob) {
+  const app = appForJob(job);
+  if (app) openPublish(app);
+}
+
+async function submitPublish() {
+  if (!publishTarget.value) return;
+  publishBusy.value = true;
+  try {
+    const ok = await store.publishApp(publishTarget.value, publishShare.value);
+    if (!ok) {
+      ElMessage.error(t('publish_failed', { msg: store.error || '' }));
+      return;
+    }
+    ElMessage.success(t('publish_submitted'));
+    publishOpen.value = false;
+    publishTarget.value = null;
+  } finally {
+    publishBusy.value = false;
+  }
+}
+
+/** Human-readable SSO error returned by the callback (`?sso_error=`). */
+const ssoErrorText = computed(() => {
+  const code = store.ssoError;
+  if (!code) return '';
+  const key = `sso_err_${code}`;
+  const text = t(key);
+  return text === key ? t('sso_failed', { msg: code }) : text;
+});
+
+watch(
+  () => store.ssoError,
+  (code) => {
+    if (code) ElMessage.error(ssoErrorText.value);
+  },
+);
+
+function openAuth(mode: 'login' | 'register' = 'login') {
+  authMode.value = mode;
+  loginOpen.value = true;
+}
+
+async function submitAuth() {
+  const ok =
+    authMode.value === 'login'
+      ? await store.login(authForm.username, authForm.password)
+      : await store.register(authForm.username, authForm.password);
+  if (ok) {
+    loginOpen.value = false;
+    authForm.username = '';
+    authForm.password = '';
+  }
+}
+
+async function doLogout() {
+  await store.logout();
+}
+
+// ---- runner ----
+const runnerOpen = computed({
+  get: () => !!store.runningApp || !!store.runnerError || !!store.runnerFallback,
+  set: (open: boolean) => {
+    if (!open) store.close();
+  },
+});
+
+const runnerTitle = computed(() => store.runningApp?.name || t('run'));
+
+const runnerErrorText = computed(() =>
+  store.runnerError === 'no_web_build'
+    ? t('no_web_build')
+    : t('runner_failed', { msg: store.runnerError }),
+);
+
+// Wasm view apps: `data-action` clicks arrive from the sandboxed iframe as postMessage.
+// The same host bridge runs in every app window (see `runnerHost.ts`).
+const runnerFrame = ref<HTMLIFrameElement | null>(null);
+useRunnerHost(runnerFrame, store);
+
+// ---- misc ----
+
+async function clearAll() {
+  try {
+    await ElMessageBox.confirm(t('confirm_clear'), t('clear_data'), {
+      type: 'warning',
+      confirmButtonText: t('clear_data'),
+      cancelButtonText: t('close'),
+    });
+  } catch {
+    return; // cancelled
+  }
+  await store.clearAll();
+  ElMessage.success(t('cleared'));
+}
+
+function initial(name?: string) {
+  return (name || '?').charAt(0).toUpperCase();
+}
+
+// The shell window restores the default Dock icon; a focused mini app sets its own.
+function restoreDockIcon() {
+  void resetAppDockIcon();
+}
+
+onMounted(() => {
+  window.addEventListener('focus', restoreDockIcon);
+  restoreDockIcon();
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('focus', restoreDockIcon);
+});
+</script>
+
+<template>
+  <el-container class="shell">
+    <el-aside width="80px" class="rail">
+      <div class="rail-brand">A</div>
+      <div class="rail-nav">
+        <button
+          v-for="item in nav"
+          :key="item.key"
+          type="button"
+          class="rail-item"
+          :class="{ on: tab === item.key }"
+          :title="item.label"
+          @click="tab = item.key"
+        >
+          <span class="rail-icon">
+            <svg
+              v-if="item.icon === 'chat'"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            </svg>
+            <svg
+              v-else-if="item.icon === 'apps'"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <rect x="3" y="3" width="7" height="7" rx="2" />
+              <rect x="14" y="3" width="7" height="7" rx="2" />
+              <rect x="3" y="14" width="7" height="7" rx="2" />
+              <rect x="14" y="14" width="7" height="7" rx="2" />
+            </svg>
+            <svg
+              v-else-if="item.icon === 'store'"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z" />
+              <line x1="3" y1="6" x2="21" y2="6" />
+              <path d="M16 10a4 4 0 0 1-8 0" />
+            </svg>
+          </span>
+        </button>
+      </div>
+
+      <div class="rail-bottom">
+        <button
+          type="button"
+          class="rail-item"
+          :class="{ on: tab === 'settings' }"
+          :title="settingsItem.label"
+          @click="tab = 'settings'"
+        >
+          <span class="rail-icon">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <line x1="4" y1="21" x2="4" y2="14" />
+              <line x1="4" y1="10" x2="4" y2="3" />
+              <line x1="12" y1="21" x2="12" y2="12" />
+              <line x1="12" y1="8" x2="12" y2="3" />
+              <line x1="20" y1="21" x2="20" y2="16" />
+              <line x1="20" y1="12" x2="20" y2="3" />
+              <line x1="1" y1="14" x2="7" y2="14" />
+              <line x1="9" y1="8" x2="15" y2="8" />
+              <line x1="17" y1="16" x2="23" y2="16" />
+            </svg>
+          </span>
+        </button>
+
+        <!-- Workspace switch (bottom-left icons, Feishu style) -->
+        <div v-if="store.user" class="side-footer rail-workspace">
+          <el-popover placement="right-end" :width="248" trigger="click" popper-class="workspace-pop">
+            <template #reference>
+              <button class="workspace-switch" type="button">
+                <span class="workspace-avatar">{{ store.activeOrg ? initial(activeOrgName) : '个' }}</span>
+              </button>
+            </template>
+            <div class="workspace-menu">
+              <div class="workspace-menu-title">{{ t('switch_workspace') }}</div>
+              <button
+                class="workspace-item"
+                :class="{ active: !store.activeOrg }"
+                type="button"
+                @click="switchWorkspace('')"
+              >
+                <span class="workspace-avatar small">个</span>
+                <span class="workspace-item-name">{{ t('personal_space') }}</span>
+                <span v-if="!store.activeOrg" class="workspace-check">✓</span>
+              </button>
+              <button
+                v-for="o in store.orgs"
+                :key="o.id"
+                class="workspace-item"
+                :class="{ active: store.activeOrg === o.id }"
+                type="button"
+                @click="switchWorkspace(o.id)"
+              >
+                <span class="workspace-avatar small">{{ initial(o.name) }}</span>
+                <span class="workspace-item-name">{{ o.name }}</span>
+                <span v-if="store.activeOrg === o.id" class="workspace-check">✓</span>
+              </button>
+              <div class="workspace-divider"></div>
+              <button class="workspace-item" type="button" @click="orgOpen = true">
+                <span class="workspace-avatar small add">＋</span>
+                <span class="workspace-item-name">{{ t('org_manage') }}</span>
+              </button>
+            </div>
+          </el-popover>
+        </div>
+      </div>
+    </el-aside>
+
+    <el-aside v-if="tab === 'chat'" width="236px" class="chat-list">
+      <div class="chat-list-head">
+        <span class="chat-list-title">{{ t('chat_history') }}</span>
+        <el-button size="small" type="primary" plain @click="startNewChat">＋ {{ t('new_chat') }}</el-button>
+      </div>
+      <div class="chat-sessions">
+        <div
+          v-for="s in sortedChatSessions"
+          :key="s.id"
+          class="chat-session"
+          :class="{ on: s.id === store.activeChatId }"
+          @click="openChatSession(s.id)"
+        >
+          <div class="session-main">
+            <div class="session-title">{{ s.title || t('new_chat') }}</div>
+            <div class="session-time">{{ fmtChatTime(s.updated_at) }}</div>
+          </div>
+          <button class="session-del" type="button" @click.stop="removeChatSession(s.id)">×</button>
+        </div>
+      </div>
+    </el-aside>
+
+    <el-container>
+      <el-header class="topbar">
+        <span class="title">{{ tabTitle }}</span>
+        <span class="env">
+          <template v-if="store.user">
+            <el-tag size="small" type="success">
+              {{ t('signed_in_as', { name: store.user.name }) }}
+            </el-tag>
+            <el-button size="small" text @click="doLogout">
+              {{ t('logout') }}
+            </el-button>
+          </template>
+          <el-button v-else size="small" type="primary" @click="openAuth('login')">
+            {{ t('login') }}
+          </el-button>
+          <el-tag size="small" type="info">{{ store.platform }}</el-tag>
+          <el-tag size="small" type="success">{{ store.renderer }}</el-tag>
+        </span>
+      </el-header>
+
+      <el-main class="content">
+        <!-- Chat: conversation + inline app creation -->
+        <template v-if="tab === 'chat'">
+          <div class="chat-page">
+            <div v-if="store.usage" class="quota-bar chat-quota">
+              <span>{{ t('quota_apps') }} {{ store.usage.apps_used }}/{{ store.usage.apps_limit || '∞' }}</span>
+              <span>{{ t('quota_disk') }} {{ fmtSize(store.usage.disk_used) }}/{{ store.usage.disk_limit ? fmtSize(store.usage.disk_limit) : '∞' }}</span>
+              <span>{{ t('quota_db') }} {{ fmtSize(store.usage.db_used) }}/{{ store.usage.db_limit ? fmtSize(store.usage.db_limit) : '∞' }}</span>
+              <span v-if="store.usage.points">{{ t('quota_points') }} {{ store.usage.points }}</span>
+              <el-button v-if="store.usage.plan === 'free'" size="small" text type="primary" @click="store.claimAdBonus()">{{ t('watch_ad') }}</el-button>
+              <el-button size="small" text type="warning" @click="ElMessage.info(t('upgrade_hint'))">{{ t('upgrade') }}</el-button>
+            </div>
+
+            <div ref="chatLogEl" class="chat-log">
+              <div
+                v-if="store.chatMessages.length === 0 && createStage !== 'options' && store.jobs.length === 0"
+                class="chat-intro"
+              >
+                <h3>{{ t('chat_intro_title') }}</h3>
+                <p>{{ t('chat_intro_sub') }}</p>
+                <div class="chat-examples">
+                  <button
+                    v-for="ex in chatExamples"
+                    :key="ex"
+                    type="button"
+                    class="example-chip"
+                    @click="useExample(ex)"
+                  >
+                    {{ ex }}
+                  </button>
+                </div>
+              </div>
+              <div
+                v-for="(msg, index) in store.chatMessages"
+                :key="index"
+                class="bubble-row"
+                :class="msg.role"
+              >
+                <div class="bubble">{{ msg.content }}</div>
+                <div v-if="msg.skills && msg.skills.length" class="skill-row">
+                  <span class="skill-hint">{{ t('skills_enabled') }}</span>
+                  <el-tag v-for="s in msg.skills" :key="s" size="small" type="success" effect="plain">
+                    {{ skillLabel(s) }}
+                  </el-tag>
+                </div>
+                <el-button
+                  v-if="msg.action && msg.action.type === 'open_app' && msg.action.app_id"
+                  size="small"
+                  type="primary"
+                  class="bubble-action"
+                  @click="openAction(msg.action)"
+                >
+                  {{ t('open_app') }}
+                </el-button>
+              </div>
+
+              <div v-if="createStage === 'options'" class="create-options">
+                <div class="opt-title">{{ t('create_pick_category') }}</div>
+                <div class="opt-chips">
+                  <el-tag
+                    v-for="id in CATEGORY_IDS"
+                    :key="id"
+                    :type="createCategory === id ? 'success' : 'info'"
+                    :effect="createCategory === id ? 'dark' : 'plain'"
+                    @click="chooseCategory(id)"
+                  >
+                    {{ categoryLabel(id) }}
+                  </el-tag>
+                </div>
+
+                <div class="opt-title">{{ t('create_suggestions') }}</div>
+                <div class="opt-chips">
+                  <el-tag
+                    v-for="f in featureSuggestions"
+                    :key="f"
+                    :type="createFeatures.includes(f) ? 'success' : 'info'"
+                    :effect="createFeatures.includes(f) ? 'dark' : 'plain'"
+                    @click="toggleFeature(f)"
+                  >
+                    {{ f }}
+                  </el-tag>
+                </div>
+
+                <div class="create-row">
+                  <el-radio-group v-model="share" size="small">
+                    <el-radio label="private">{{ t('share_private') }}</el-radio>
+                    <el-radio v-if="store.activeOrg" label="org">{{ t('share_org') }}</el-radio>
+                    <el-radio label="public">{{ t('share_public') }}</el-radio>
+                  </el-radio-group>
+                  <el-button
+                    type="primary"
+                    :loading="store.generating"
+                    :disabled="!!store.activeJob"
+                    class="generate-btn"
+                    @click="submitGenerate"
+                  >
+                    {{ store.activeJob ? t('job_generating') : t('generate') }}
+                  </el-button>
+                  <el-button size="small" text @click="resetCreate">{{ t('create_reset') }}</el-button>
+                </div>
+
+                <div class="create-row">
+                  <el-checkbox v-model="standalone">{{ t('standalone_app') }}</el-checkbox>
+                  <span class="create-hint">{{ t('standalone_hint') }}</span>
+                </div>
+                <div v-if="standalone" class="standalone-fields">
+                  <el-input v-model="deployDomain" :placeholder="t('standalone_domain_ph')" />
+                  <el-input v-model="deployDatabase" :placeholder="t('standalone_db_ph')" />
+                </div>
+                <p class="create-hint">{{ t('create_refine_hint') }}</p>
+              </div>
+
+              <div v-if="store.jobs.length" class="chat-jobs">
+                <h4 class="chat-jobs-title">{{ t('jobs_title') }}</h4>
+                <div class="job-list">
+                  <el-card
+                    v-for="job in store.jobs"
+                    :key="job.id"
+                    class="job-card"
+                    :class="{ 'job-card-muted': job.status === 'deleted' }"
+                    shadow="never"
+                  >
+                    <div class="job-head">
+                      <el-tag size="small" :type="JOB_TAG_TYPE[job.status] || 'info'">
+                        {{ jobStatusLabel(job.status) }}
+                      </el-tag>
+                      <el-tag v-if="job.category" size="small" type="success" effect="plain">
+                        {{ categoryLabel(job.category) }}
+                      </el-tag>
+                      <span class="job-time">{{ job.updated_at || job.created_at }}</span>
+                    </div>
+                    <p class="job-desc">{{ job.description }}</p>
+                    <p v-if="job.message" class="job-message">{{ job.message }}</p>
+                    <div v-if="job.status === 'pending' || job.status === 'generating'" class="job-progress">
+                      <el-progress :percentage="job.percent || 0" :stroke-width="6" :show-text="false" striped striped-flow />
+                      <div class="job-progress-meta">
+                        <span>{{ t(`stage_${job.stage || 'generating_code'}`) }}</span>
+                        <span v-if="job.eta_seconds" class="job-eta">{{ t('eta_seconds', { s: job.eta_seconds }) }}</span>
+                      </div>
+                    </div>
+                    <div class="actions">
+                      <el-button v-if="job.status === 'pending' || job.status === 'generating'" size="small" @click="store.cancelJob(job.id)">
+                        {{ t('stop') }}
+                      </el-button>
+                      <el-button v-if="['needs_detail', 'rejected', 'failed', 'canceled'].includes(job.status)" size="small" type="primary" @click="openEdit(job)">
+                        {{ t('edit_retry') }}
+                      </el-button>
+                      <el-button v-if="job.status === 'completed' && job.app_id" size="small" type="primary" @click="startCompleted(job)">
+                        {{ t('run') }}
+                      </el-button>
+                      <el-button v-if="job.status === 'completed' && job.app_id && canPublishJob(job)" size="small" type="success" plain @click="publishFromJob(job)">
+                        {{ t('publish') }}
+                      </el-button>
+                      <el-button v-if="job.status !== 'deleted'" size="small" text type="danger" @click="store.deleteJob(job.id)">
+                        {{ t('delete') }}
+                      </el-button>
+                    </div>
+                  </el-card>
+                </div>
+              </div>
+
+              <el-alert
+                v-if="store.chatError"
+                :title="store.chatError === 'login_required' ? t('login_required') : store.chatError"
+                type="error"
+                :closable="false"
+                show-icon
+              />
+              <el-alert
+                v-if="generateHint"
+                :title="generateHint"
+                type="error"
+                :closable="false"
+                show-icon
+                class="create-alert"
+              />
+            </div>
+
+            <div class="chat-input">
+              <el-input
+                v-model="chatText"
+                type="textarea"
+                :rows="2"
+                resize="vertical"
+                :placeholder="t('chat_placeholder')"
+                @keydown.meta.enter="submitChat"
+                @keydown.ctrl.enter="submitChat"
+              />
+              <el-button type="primary" :loading="store.chatBusy" @click="submitChat">
+                {{ t('send') }}
+              </el-button>
+            </div>
+          </div>
+        </template>
+
+
+
+        <!-- My Apps: apps I created + apps I favorited -->
+        <template v-else-if="tab === 'desktop'">
+          <template v-if="store.user">
+            <el-empty v-if="store.myApps.length === 0" :description="t('my_apps_empty')" />
+            <template v-else>
+              <template v-if="store.myCreated.length > 0">
+                <h3 class="section-title">{{ t('my_created') }}</h3>
+                <div class="grid">
+                  <el-card
+                    v-for="app in store.myCreated"
+                    :key="app.id"
+                    class="app-card"
+                    shadow="hover"
+                  >
+                    <div class="card-head">
+                      <div class="icon">{{ initial(app.name) }}</div>
+                      <div class="meta">
+                        <div class="name">{{ app.name }}</div>
+                        <div class="tags">
+                          <el-tag size="small" type="info">{{ categoryLabel(app.category) }}</el-tag>
+                          <el-tag size="small" type="info" effect="plain">v{{ app.version }}</el-tag>
+                          <el-tag
+                            v-if="app.pending_version"
+                            size="small"
+                            type="warning"
+                            effect="dark"
+                          >
+                            v{{ app.pending_version }} · {{ t('app_status_reviewing') }}
+                          </el-tag>
+                          <el-tag
+                            v-if="app.status"
+                            size="small"
+                            :type="APP_STATUS_TAG[app.status] || 'info'"
+                            effect="dark"
+                          >
+                            {{ appStatusLabel(app.status) }}
+                          </el-tag>
+                          <el-tag
+                            v-for="p in app.platforms"
+                            :key="p"
+                            size="small"
+                            type="success"
+                            effect="plain"
+                          >
+                            {{ platformLabel(p) }}
+                          </el-tag>
+                        </div>
+                      </div>
+                    </div>
+                    <p class="desc">{{ app.description }}</p>
+                    <el-alert
+                      v-if="app.review_note && (app.status === 'draft' || app.status === 'disabled')"
+                      :title="t(`app_note_${app.status}`, { note: app.review_note })"
+                      :type="app.status === 'disabled' ? 'error' : 'warning'"
+                      :closable="false"
+                      show-icon
+                      class="review-note"
+                    />
+                    <div class="actions">
+                      <el-button size="small" type="primary" @click="start(app)">
+                        {{ store.canRunHere(app) ? t('run') : t('open_on_desktop') }}
+                      </el-button>
+                      <el-button size="small" @click="store.showAppDetail(app.id)">
+                        {{ t('detail') }}
+                      </el-button>
+                      <el-button
+                        v-if="canPublish(app)"
+                        size="small"
+                        type="success"
+                        plain
+                        @click="openPublish(app)"
+                      >
+                        {{ t('publish') }}
+                      </el-button>
+                      <el-button
+                        v-if="!store.isDesktopShell"
+                        size="small"
+                        text
+                        type="primary"
+                        @click="store.openOnDesktop(app)"
+                      >
+                        {{ t('open_in_desktop') }}
+                      </el-button>
+                      <el-button
+                        v-if="app.deployment !== 'external'"
+                        size="small"
+                        @click="showVersions(app)"
+                      >
+                        {{ t('versions') }}
+                      </el-button>
+                      <el-button size="small" type="danger" plain @click="confirmDelete(app)">
+                        {{ t('delete_app_title') }}
+                      </el-button>
+                    </div>
+                  </el-card>
+                </div>
+              </template>
+
+              <template v-if="store.myFavorites.length > 0">
+                <h3 class="section-title">{{ t('my_favorites') }}</h3>
+                <div class="grid">
+                  <el-card
+                    v-for="app in store.myFavorites"
+                    :key="app.id"
+                    class="app-card"
+                    shadow="hover"
+                  >
+                    <div class="card-head">
+                      <div class="icon">{{ initial(app.name) }}</div>
+                      <div class="meta">
+                        <div class="name">{{ app.name }}</div>
+                        <div class="tags">
+                          <el-tag size="small" type="info">{{ categoryLabel(app.category) }}</el-tag>
+                          <el-tag size="small" type="info" effect="plain">v{{ app.version }}</el-tag>
+                          <el-tag
+                            v-if="app.pending_version"
+                            size="small"
+                            type="warning"
+                            effect="dark"
+                          >
+                            v{{ app.pending_version }} · {{ t('app_status_reviewing') }}
+                          </el-tag>
+                          <el-tag
+                            v-for="p in app.platforms"
+                            :key="p"
+                            size="small"
+                            type="success"
+                            effect="plain"
+                          >
+                            {{ platformLabel(p) }}
+                          </el-tag>
+                        </div>
+                      </div>
+                    </div>
+                    <p class="desc">{{ app.description }}</p>
+                    <div class="actions">
+                      <el-button size="small" type="primary" @click="start(app)">
+                        {{ store.canRunHere(app) ? t('run') : t('open_on_desktop') }}
+                      </el-button>
+                      <el-button
+                        v-if="!store.isDesktopShell"
+                        size="small"
+                        text
+                        type="primary"
+                        @click="store.openOnDesktop(app)"
+                      >
+                        {{ t('open_in_desktop') }}
+                      </el-button>
+                      <el-button size="small" @click="store.showAppDetail(app.id)">
+                        {{ t('detail') }}
+                      </el-button>
+                      <el-button size="small" @click="store.uninstall(app.id)">
+                        {{ t('uninstall') }}
+                      </el-button>
+                    </div>
+                  </el-card>
+                </div>
+              </template>
+            </template>
+          </template>
+          <template v-else>
+            <el-empty v-if="store.installed.length === 0" :description="t('no_apps')" />
+            <div v-else class="grid">
+              <el-card
+                v-for="app in store.installed"
+                :key="app.id"
+                class="app-card"
+                shadow="hover"
+              >
+                <div class="card-head">
+                  <div class="icon">{{ initial(app.name) }}</div>
+                  <div class="meta">
+                    <div class="name">{{ app.name }}</div>
+                    <el-tag size="small" type="info">{{ categoryLabel(app.category) }}</el-tag>
+                  </div>
+                </div>
+                <p class="desc">{{ app.description }}</p>
+                <div class="actions">
+                  <el-button size="small" type="primary" @click="store.run(app.id)">
+                    {{ t('run') }}
+                  </el-button>
+                  <el-button size="small" @click="store.showAppDetail(app.id)">
+                    {{ t('detail') }}
+                  </el-button>
+                  <el-button size="small" @click="store.uninstall(app.id)">
+                    {{ t('uninstall') }}
+                  </el-button>
+                </div>
+              </el-card>
+            </div>
+          </template>
+        </template>
+
+        <!-- App list: browse, filter, sort, favorite, start -->
+        <template v-else-if="tab === 'store'">
+          <div class="store-head">
+            <el-input
+              v-model="store.search"
+              :placeholder="t('search_placeholder')"
+              clearable
+              class="search"
+            />
+            <el-button :loading="store.loading" @click="store.loadStore()">
+              {{ t('search') }}
+            </el-button>
+          </div>
+
+          <div class="sort-bar">
+            <el-tag
+              v-for="opt in sortOptions"
+              :key="opt.value"
+              class="platform-chip"
+              :type="store.sortMode === opt.value ? 'warning' : 'info'"
+              :effect="store.sortMode === opt.value ? 'dark' : 'plain'"
+              @click="store.sortMode = opt.value"
+            >
+              {{ t(opt.label) }}
+            </el-tag>
+          </div>
+
+          <div class="platform-bar">
+            <el-tag
+              v-for="opt in platformOptions"
+              :key="opt.value"
+              class="platform-chip"
+              :type="store.platformFilter === opt.value ? 'primary' : 'info'"
+              :effect="store.platformFilter === opt.value ? 'dark' : 'plain'"
+              @click="setPlatform(opt.value)"
+            >
+              {{ opt.label }}
+            </el-tag>
+          </div>
+
+          <el-empty v-if="store.loading" :description="t('loading')" />
+          <el-empty
+            v-else-if="store.error"
+            :description="t('store_failed', { msg: store.error })"
+          />
+          <el-empty
+            v-else-if="store.sortedStore.length === 0"
+            :description="
+              store.search || store.platformFilter !== 'all' ? t('no_result') : t('store_empty')
+            "
+          />
+          <div v-else class="grid">
+            <el-card
+              v-for="app in store.sortedStore"
+              :key="app.id"
+              class="app-card"
+              shadow="hover"
+            >
+              <div class="card-head">
+                <div class="icon">{{ initial(app.name) }}</div>
+                <div class="meta">
+                  <div class="name">{{ app.name }}</div>
+                  <div class="tags">
+                    <el-tag size="small" type="info">{{ categoryLabel(app.category) }}</el-tag>
+                    <el-tag size="small" type="info" effect="plain">v{{ app.version }}</el-tag>
+                    <el-tag
+                      v-if="app.pending_version"
+                      size="small"
+                      type="warning"
+                      effect="dark"
+                    >
+                      v{{ app.pending_version }} · {{ t('app_status_reviewing') }}
+                    </el-tag>
+                    <el-tag
+                      v-for="p in app.platforms"
+                      :key="p"
+                      size="small"
+                      type="success"
+                      effect="plain"
+                    >
+                      {{ platformLabel(p) }}
+                    </el-tag>
+                    <el-tag v-if="!store.canRunHere(app)" size="small" type="danger" effect="plain">
+                      {{ t('open_on_desktop') }}
+                    </el-tag>
+                  </div>
+                </div>
+              </div>
+              <p class="desc">{{ app.description }}</p>
+              <div class="actions">
+                <el-button size="small" type="primary" @click="start(app)">
+                  {{ store.canRunHere(app) ? t('open') : t('open_on_desktop') }}
+                </el-button>
+                <el-button
+                  v-if="!store.isDesktopShell"
+                  size="small"
+                  text
+                  type="primary"
+                  @click="store.openOnDesktop(app)"
+                >
+                  {{ t('open_in_desktop') }}
+                </el-button>
+                <el-button size="small" @click="store.showAppDetail(app.id)">
+                  {{ t('detail') }}
+                </el-button>
+                <el-button
+                  size="small"
+                  :type="store.isFavorite(app.id) ? 'warning' : 'default'"
+                  @click="store.toggleFavorite(app)"
+                >
+                  {{ store.isFavorite(app.id) ? t('favorited') : t('favorite') }}
+                </el-button>
+              </div>
+            </el-card>
+          </div>
+        </template>
+
+        <!-- Settings -->
+        <template v-else>
+          <el-card class="settings" shadow="never">
+            <el-form label-width="140px" label-position="left">
+              <el-form-item :label="t('backend_url')">
+                <div>
+                  <div class="muted">{{ store.backendUrl }}</div>
+                  <div class="create-hint">{{ t('backend_fixed') }}</div>
+                </div>
+              </el-form-item>
+              <el-form-item :label="t('language')">
+                <el-select v-model="langDraft" style="width: 180px">
+                  <el-option label="English" value="en" />
+                  <el-option label="中文" value="zh" />
+                </el-select>
+              </el-form-item>
+              <el-form-item :label="t('platform')">
+                <span>{{ store.platform }}</span>
+              </el-form-item>
+              <el-form-item :label="t('renderer')">
+                <span>{{ store.renderer }}</span>
+              </el-form-item>
+              <el-form-item>
+                <el-button type="danger" plain @click="clearAll">{{ t('clear_data') }}</el-button>
+              </el-form-item>
+            </el-form>
+          </el-card>
+        </template>
+      </el-main>
+    </el-container>
+
+    <!-- Organizations: create / join (one account, many workspaces) -->
+    <el-dialog v-model="orgOpen" :title="t('org_title')" width="440px">
+      <p class="org-hint">{{ t('org_hint') }}</p>
+      <el-input v-model="orgName" :placeholder="t('org_name_ph')" class="org-input" />
+      <el-button type="primary" class="org-action" @click="createOrg">
+        {{ t('org_create') }}
+      </el-button>
+      <el-divider>{{ t('or') }}</el-divider>
+      <el-input v-model="orgCode" :placeholder="t('org_code_ph')" class="org-input" />
+      <el-button class="org-action" @click="joinOrg">{{ t('org_join') }}</el-button>
+      <div v-if="store.orgs.length" class="org-list">
+        <div class="org-list-title">{{ t('org_list_title') }}</div>
+        <div v-for="o in store.orgs" :key="o.id" class="org-row">
+          <span>{{ o.name }}</span>
+          <span class="org-code">{{ o.join_code }}</span>
+        </div>
+      </div>
+    </el-dialog>
+
+    <!-- App detail: type, intro, status, and the user message that produced it -->
+    <el-drawer v-model="store.detailOpen" :title="t('app_detail')" size="420px">
+      <div v-if="store.detailBusy">
+        <el-empty :description="t('loading')" />
+      </div>
+      <el-empty v-else-if="!store.detail?.app" :description="t('detail_failed')" />
+      <div v-else class="app-detail">
+        <div class="detail-row">
+          <span>{{ t('app_name') }}</span>
+          <b>{{ store.detail.app.name }}</b>
+        </div>
+        <div class="detail-row">
+          <span>{{ t('app_type') }}</span>
+          <b>{{ categoryLabel(store.detail.app.category) }} · {{ store.detail.app.kind }}</b>
+        </div>
+        <div class="detail-row">
+          <span>{{ t('app_intro') }}</span>
+          <p>{{ store.detail.app.description || '—' }}</p>
+        </div>
+        <div class="detail-row">
+          <span>{{ t('app_status') }}</span>
+          <b>{{ appStatusLabel(store.detail.app.status) }}</b>
+        </div>
+        <div class="detail-row">
+          <span>{{ t('share_scope') }}</span>
+          <b>{{ shareLabel(store.detail.app.share) }}</b>
+        </div>
+        <div class="detail-row">
+          <span>{{ t('app_platforms') }}</span>
+          <b>{{ (store.detail.app.platforms || []).map(platformLabel).join(' / ') || '—' }}</b>
+        </div>
+        <div class="detail-row">
+          <span>{{ t('app_created') }}</span>
+          <b>{{ store.detail.app.created_at }}</b>
+        </div>
+        <div v-if="store.detail.messages && store.detail.messages.length" class="detail-row">
+          <span>{{ t('user_messages') }}</span>
+          <ol class="detail-messages">
+            <li v-for="(m, i) in store.detail.messages" :key="i">{{ m }}</li>
+          </ol>
+        </div>
+        <div v-else-if="store.detail.source_prompt" class="detail-row">
+          <span>{{ t('user_message') }}</span>
+          <p class="detail-prompt">{{ store.detail.source_prompt }}</p>
+        </div>
+      </div>
+    </el-drawer>
+
+    <!-- Publish: submit for review (reviewed by an admin before it becomes visible) -->
+    <el-dialog v-model="publishOpen" :title="t('publish_title')" width="420px">
+      <p class="org-hint">{{ t('publish_hint') }}</p>
+      <el-radio-group v-model="publishShare">
+        <el-radio label="public">{{ t('publish_public') }}</el-radio>
+        <el-radio v-if="store.activeOrg" label="org">
+          {{ t('publish_org') }} · {{ activeOrgName }}
+        </el-radio>
+      </el-radio-group>
+      <template #footer>
+        <el-button @click="publishOpen = false">{{ t('close') }}</el-button>
+        <el-button type="primary" :loading="publishBusy" @click="submitPublish">
+          {{ t('publish_submit') }}
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- Sign-in / register -->
+    <el-dialog v-model="loginOpen" :title="authTitle" width="380px">
+      <el-form label-position="top" @submit.prevent>
+        <el-form-item :label="t('username')">
+          <el-input v-model="authForm.username" autocomplete="username" />
+        </el-form-item>
+        <el-form-item :label="t('password')">
+          <el-input
+            v-model="authForm.password"
+            type="password"
+            show-password
+            :placeholder="t('password_hint')"
+            autocomplete="current-password"
+            @keyup.enter="submitAuth"
+          />
+        </el-form-item>
+        <el-alert
+          v-if="store.authError"
+          :title="t('auth_failed', { msg: store.authError })"
+          type="error"
+          :closable="false"
+          show-icon
+        />
+      </el-form>
+      <el-alert
+        v-if="ssoErrorText"
+        :title="ssoErrorText"
+        type="error"
+        :closable="false"
+        show-icon
+        class="sso-alert"
+      />
+      <div v-if="store.sso.enabled" class="sso-block">
+        <el-divider>{{ t('or') }}</el-divider>
+        <el-button v-if="!store.isDesktopShell" class="sso-btn" @click="store.loginWithSso()">
+          {{ store.sso.name || t('enterprise_login') }}
+        </el-button>
+        <p v-else class="sso-hint">{{ t('sso_desktop_hint') }}</p>
+      </div>
+      <template #footer>
+        <el-button text @click="authMode = authMode === 'login' ? 'register' : 'login'">
+          {{ authMode === 'login' ? t('auth_switch_register') : t('auth_switch_login') }}
+        </el-button>
+        <el-button type="primary" :loading="store.authBusy" @click="submitAuth">
+          {{ authTitle }}
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- Version history / rollback: dialog so the list (and the user's message) stays readable -->
+    <el-dialog v-model="versionsOpen" :title="versionsTitle" width="640px" class="versions-dialog">
+      <el-empty v-if="store.versions.length === 0" :description="t('versions_empty')" />
+      <div v-else class="version-list">
+        <div v-for="v in store.versions" :key="v.version" class="version-row">
+          <div class="version-info">
+            <div class="version-name">
+              v{{ v.version }}
+              <span class="version-time">{{ v.created_at }}</span>
+            </div>
+            <div v-if="v.changelog" class="version-meta">
+              {{ t('version_changelog') }}：{{ v.changelog }}
+            </div>
+            <div v-if="v.change" class="version-change">
+              {{ t('version_change') }}：{{ v.change }}
+            </div>
+            <div v-if="v.prompt" class="version-prompt">
+              <span class="version-prompt-label">{{ t('version_prompt') }}</span>
+              <p>{{ v.prompt }}</p>
+            </div>
+            <div class="version-meta">{{ fmtSize(v.bytes) }}</div>
+          </div>
+          <el-button size="small" @click="doRollback(v.version)">{{ t('rollback') }}</el-button>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="versionsOpen = false">{{ t('close') }}</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- App runtime: generated apps are self-contained HTML, isolated in a sandboxed iframe -->
+    <el-dialog
+      v-model="runnerOpen"
+      fullscreen
+      :title="runnerTitle"
+      class="runner-dialog"
+      destroy-on-close
+    >
+      <div v-if="store.runnerLoading" class="runner-state">
+        <el-empty :description="t('loading_app')" />
+      </div>
+      <div v-else-if="store.runnerError" class="runner-state">
+        <div>
+          <el-empty :description="runnerErrorText" />
+          <el-button
+            v-if="store.runnerAppId"
+            type="primary"
+            plain
+            @click="store.openLegacy(store.runnerAppId)"
+          >
+            {{ t('run_legacy') }}
+          </el-button>
+        </div>
+      </div>
+      <iframe
+        v-else-if="store.runnerFallback"
+        class="runner-frame"
+        :src="store.runnerFallback"
+      />
+      <iframe
+        v-else-if="store.runningApp && store.runningApp.mode === 'external'"
+        class="runner-frame"
+        :src="store.runningApp.url"
+        sandbox="allow-scripts allow-forms allow-modals allow-popups allow-same-origin"
+        referrerpolicy="no-referrer"
+      />
+      <iframe
+        v-else-if="store.runningApp"
+        ref="runnerFrame"
+        class="runner-frame"
+        :srcdoc="store.runningApp.html"
+        sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"
+        allow="clipboard-read; clipboard-write; fullscreen"
+      />
+    </el-dialog>
+
+    <!-- Edit a generation request and retry -->
+    <el-dialog v-model="editOpen" :title="t('edit_description')" width="480px">
+      <el-input v-model="editText" type="textarea" :rows="6" resize="vertical" />
+      <el-alert
+        v-if="generateHint"
+        :title="generateHint"
+        type="error"
+        :closable="false"
+        show-icon
+        class="create-alert"
+      />
+      <template #footer>
+        <el-button @click="editOpen = false">{{ t('close') }}</el-button>
+        <el-button type="primary" :loading="store.generating" @click="submitEdit">
+          {{ t('save_and_retry') }}
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- Native client hand-off: the app targets a platform the browser cannot run -->
+    <el-dialog
+      :model-value="!!store.clientPrompt"
+      :title="t('need_client_title')"
+      width="440px"
+      @update:model-value="store.closeClientPrompt()"
+    >
+      <p class="client-body">
+        {{
+          t('need_client_body', {
+            name: store.clientPrompt?.app.name || '',
+            platforms: (store.clientPrompt?.app.platforms || []).map(platformLabel).join(' / '),
+          })
+        }}
+      </p>
+      <p class="client-hint">{{ t('need_client_hint') }}</p>
+      <el-input :model-value="store.clientPrompt?.url || ''" readonly />
+      <template #footer>
+        <el-button @click="store.closeClientPrompt()">{{ t('close') }}</el-button>
+        <el-button type="primary" @click="copyClientLink">{{ t('copy_link') }}</el-button>
+      </template>
+    </el-dialog>
+  </el-container>
+</template>
+
+<style scoped>
+.shell {
+  height: 100vh;
+}
+
+.rail {
+  background: #111827;
+  color: #e5e7eb;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  padding: 10px 8px;
+  gap: 8px;
+}
+
+.rail-brand {
+  height: 40px;
+  margin-bottom: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: #2563eb;
+  color: #fff;
+  font-size: 18px;
+  font-weight: 800;
+}
+
+.rail-nav {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.rail-item {
+  width: 52px;
+  height: 52px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 14px;
+  cursor: pointer;
+}
+
+.rail-icon {
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  background: #1f2937;
+  color: #9ca3af;
+  transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+}
+
+.rail-icon svg {
+  width: 20px;
+  height: 20px;
+  display: block;
+}
+
+.rail-item:hover .rail-icon {
+  background: #374151;
+  color: #e5e7eb;
+}
+
+.rail-item.on .rail-icon {
+  background: #2563eb;
+  color: #fff;
+}
+
+.rail-bottom {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.rail-workspace {
+  margin-top: 4px;
+  padding: 0;
+  border: 0;
+}
+
+.rail-workspace .workspace-switch {
+  justify-content: center;
+  padding: 6px;
+}
+
+.chat-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: #fff;
+  border-right: 1px solid #e5e7eb;
+}
+
+.chat-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.chat-list-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #374151;
+}
+
+.chat-sessions {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chat-session {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.chat-session:hover {
+  background: #f3f4f6;
+}
+
+.chat-session.on {
+  background: #eff6ff;
+}
+
+.session-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.session-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: #111827;
+}
+
+.session-time {
+  margin-top: 2px;
+  font-size: 11px;
+  color: #9ca3af;
+}
+
+.session-del {
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #9ca3af;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.session-del:hover {
+  background: #fee2e2;
+  color: #dc2626;
+}
+
+.chat-intro {
+  padding: 24px;
+  border: 1px dashed #d1d5db;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.chat-intro h3 {
+  margin: 0 0 6px;
+  font-size: 16px;
+}
+
+.chat-intro p {
+  margin: 0 0 14px;
+  color: #6b7280;
+  font-size: 13px;
+}
+
+.chat-examples {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.example-chip {
+  padding: 8px 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 999px;
+  background: #f9fafb;
+  color: #374151;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.example-chip:hover {
+  border-color: #2563eb;
+  background: #eff6ff;
+  color: #2563eb;
+}
+
+.side {
+  background: #111827;
+  color: #e5e7eb;
+  display: flex;
+  flex-direction: column;
+}
+
+.brand {
+  height: 60px;
+  display: flex;
+  align-items: center;
+  padding: 0 20px;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #fff;
+}
+
+.nav {
+  border-right: none;
+  background: transparent;
+  --el-menu-text-color: #d1d5db;
+  --el-menu-hover-bg-color: #1f2937;
+  --el-menu-active-color: #ffffff;
+}
+
+.nav :deep(.el-menu-item.is-active) {
+  background: #2563eb;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: #fff;
+  border-bottom: 1px solid #e5e7eb;
+}
+
+.title {
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.env {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.content {
+  background: #f5f7fa;
+  padding: 20px;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 16px;
+}
+
+.app-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: #2563eb;
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  flex: 0 0 auto;
+}
+
+.meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tags {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.desc {
+  color: #6b7280;
+  font-size: 13px;
+  line-height: 1.5;
+  margin: 10px 0 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 58px;
+}
+
+.review-note {
+  margin-top: 8px;
+}
+
+.app-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.detail-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.detail-row > span {
+  color: #9ca3af;
+  font-size: 12px;
+}
+
+.detail-row > p {
+  margin: 0;
+  line-height: 1.6;
+  color: #374151;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.detail-prompt {
+  background: #f9fafb;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.actions :deep(.el-button) {
+  flex: 0 0 auto;
+}
+
+.store-head {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.platform-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.sort-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.job-progress {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.job-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.job-eta {
+  color: #9ca3af;
+}
+.platform-chip {
+  cursor: pointer;
+  user-select: none;
+}
+
+.section-title {
+  margin: 8px 0 12px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #374151;
+}
+
+.client-body {
+  margin: 0 0 8px;
+  line-height: 1.6;
+}
+.client-hint {
+  margin: 0 0 12px;
+  color: #6b7280;
+  font-size: 13px;
+}
+
+/* ---- enterprise login (SSO) ---- */
+.org-picker {
+  width: 150px;
+}
+
+.org-hint {
+  margin: 0 0 12px;
+  color: #6b7280;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.org-input {
+  width: 100%;
+}
+
+.org-action {
+  width: 100%;
+  margin-top: 10px;
+}
+
+.org-list {
+  margin-top: 16px;
+  border-top: 1px solid #e5e7eb;
+  padding-top: 12px;
+}
+
+.org-list-title {
+  font-size: 12px;
+  color: #9ca3af;
+  margin-bottom: 8px;
+}
+
+.org-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+  padding: 6px 0;
+}
+
+.org-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #2563eb;
+  letter-spacing: 0.08em;
+}
+.sso-block {
+  margin-top: 6px;
+}
+
+.sso-btn {
+  width: 100%;
+}
+
+.sso-hint {
+  margin: 4px 0 0;
+  color: #6b7280;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.sso-alert {
+  margin-top: 12px;
+}
+
+.search {
+  max-width: 360px;
+}
+
+.settings {
+  max-width: 640px;
+}
+
+/* ---- create ---- */
+.create {
+  max-width: 860px;
+}
+
+.create-title {
+  margin: 0 0 6px;
+  font-size: 20px;
+}
+
+.create-sub {
+  margin: 0 0 16px;
+  color: #6b7280;
+  font-size: 13px;
+}
+
+.create-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.create-chat {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.create-chat-log {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 480px;
+  overflow-y: auto;
+  padding: 4px 2px;
+}
+
+.create-chat-intro {
+  padding: 14px 16px;
+  border: 1px dashed #d1d5db;
+  border-radius: 12px;
+  background: #f9fafb;
+  color: #6b7280;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.create-options {
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  padding: 14px;
+  background: #fff;
+}
+
+.opt-title {
+  font-size: 12px;
+  color: #6b7280;
+  margin: 2px 0 8px;
+}
+
+.opt-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.opt-chips .el-tag {
+  cursor: pointer;
+}
+
+.standalone-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.standalone-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.standalone-fields .el-input {
+  flex: 1 1 260px;
+}
+
+.pick {
+  width: 160px;
+}
+
+.generate-btn {
+  margin-left: auto;
+  min-width: 140px;
+}
+
+.create-alert {
+  margin-top: 14px;
+}
+
+.create-hint {
+  align-self: center;
+  color: #9ca3af;
+  font-size: 12px;
+}
+
+.muted {
+  color: #6b7280;
+  font-size: 13px;
+}
+
+.create-modes {
+  margin-bottom: 12px;
+}
+
+.quota-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 12px;
+  margin-bottom: 14px;
+  background: #f9fafb;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  font-size: 12px;
+  color: #4b5563;
+}
+
+.external-form {
+  max-width: 560px;
+}
+
+/* ---- general chat ---- */
+.chat-page {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: calc(100vh - 120px);
+  max-width: 1000px;
+}
+
+.chat-quota {
+  margin: 0;
+  padding: 0 2px;
+}
+
+.chat-jobs {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px dashed #e5e7eb;
+}
+
+.chat-jobs-title {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #6b7280;
+}
+
+.chat-shell {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 140px);
+  max-width: 900px;
+}
+
+.chat-log {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.bubble-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 78%;
+}
+
+.bubble-row.user {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+.bubble-row.assistant {
+  align-self: flex-start;
+}
+
+.bubble {
+  padding: 10px 14px;
+  border-radius: 12px;
+  line-height: 1.6;
+  font-size: 14px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: #fff;
+  border: 1px solid #e5e7eb;
+}
+
+.bubble-row.user .bubble {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #fff;
+}
+
+.skill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.skill-hint {
+  font-size: 12px;
+  color: #9ca3af;
+}
+
+.bubble-action {
+  align-self: flex-start;
+}
+
+.chat-input {
+  display: flex;
+  gap: 12px;
+  align-items: flex-end;
+  padding-top: 12px;
+  border-top: 1px solid #e5e7eb;
+}
+
+.chat-input .el-textarea {
+  flex: 1;
+}
+
+/* ---- version history ---- */
+.version-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.version-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+}
+
+.version-info {
+  min-width: 0;
+}
+
+.version-name {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.version-meta {
+  margin-top: 2px;
+  font-size: 12px;
+  color: #9ca3af;
+}
+
+.version-change {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #6b7280;
+  word-break: break-word;
+}
+
+.version-time {
+  margin-left: 8px;
+  font-size: 12px;
+  color: #9ca3af;
+  font-weight: 400;
+}
+
+.version-prompt {
+  margin-top: 8px;
+  padding: 8px 10px;
+  background: #f9fafb;
+  border: 1px solid #eef0f3;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #374151;
+  max-height: 160px;
+  overflow: auto;
+}
+
+.version-prompt-label {
+  display: block;
+  font-size: 11px;
+  color: #9ca3af;
+  margin-bottom: 4px;
+}
+
+.version-prompt p {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.5;
+}
+
+.detail-messages {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #374151;
+  max-height: 220px;
+  overflow: auto;
+}
+
+/* ---- generation jobs ---- */
+.jobs {
+  margin-top: 22px;
+}
+
+.job-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.job-card {
+  border: 1px solid #e5e7eb;
+}
+
+.job-card-muted {
+  opacity: 0.55;
+}
+
+.job-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.job-time {
+  margin-left: auto;
+  color: #9ca3af;
+  font-size: 12px;
+}
+
+.job-desc {
+  margin: 10px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #111827;
+  word-break: break-word;
+}
+
+.job-message {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: #b45309;
+}
+
+.result {
+  margin-top: 18px;
+}
+
+/* ---- runner ---- */
+.runner-state {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.runner-frame {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+  background: #fff;
+}
+
+:deep(.runner-dialog .el-dialog__body) {
+  padding: 0;
+  height: calc(100vh - 55px);
+  overflow: hidden;
+}
+
+/* ---- Feishu-style workspace switch (bottom-left) ---- */
+.side-footer {
+  margin-top: auto;
+  padding: 10px;
+  border-top: 1px solid #1f2937;
+}
+
+.workspace-switch {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #e5e7eb;
+  cursor: pointer;
+  text-align: left;
+}
+
+.workspace-switch:hover {
+  background: #1f2937;
+}
+
+.workspace-avatar {
+  width: 30px;
+  height: 30px;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: #2563eb;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.workspace-avatar.small {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.workspace-avatar.add {
+  background: #e5e7eb;
+  color: #374151;
+}
+
+.workspace-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.workspace-chevron {
+  color: #9ca3af;
+  font-size: 12px;
+}
+
+.workspace-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.workspace-menu-title {
+  padding: 4px 8px 8px;
+  font-size: 12px;
+  color: #9ca3af;
+}
+
+.workspace-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #111827;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.workspace-item:hover {
+  background: #f3f4f6;
+}
+
+.workspace-item.active {
+  background: #eff6ff;
+}
+
+.workspace-item-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-check {
+  color: #2563eb;
+  font-weight: 700;
+}
+
+.workspace-divider {
+  height: 1px;
+  margin: 6px 4px;
+  background: #e5e7eb;
+}
+</style>

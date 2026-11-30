@@ -1,6 +1,17 @@
 # syntax=docker/dockerfile:1
 # aiapp-mb Web service multi-stage build: Rust compilation + MoonBit toolchain + front-end static assets
 
+# ---------- Web UI stage (Vue 3) ----------
+# Builds the web shell served at `/` (market + create + runner). Without it the server
+# falls back to the legacy embedded page, so this stage is part of the default image.
+FROM node:20-bookworm-slim AS web
+
+WORKDIR /web
+COPY crates/vue/frontend/package.json crates/vue/frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY crates/vue/frontend/ ./
+RUN npm run build
+
 # ---------- Build stage ----------
 FROM rust:1.83-bookworm AS builder
 
@@ -19,7 +30,7 @@ RUN mkdir -p /tmp/warm && cd /tmp/warm && \
 
 WORKDIR /build
 COPY . .
-RUN cargo build --release -p aiapp-web
+RUN cargo build --release -p aiapp-server
 
 # ---------- Runtime stage ----------
 FROM debian:bookworm-slim
@@ -34,19 +45,24 @@ ENV PATH="/root/.moon/bin:${PATH}"
 ENV MOON_HOME=/data/moon
 
 WORKDIR /app
-COPY --from=builder /build/target/release/aiapp-web /app/bin/aiapp-web
-COPY --from=builder /build/crates/aiapp-web/src/templates /app/templates
+COPY --from=builder /build/target/release/aiapp-server /app/bin/aiapp-server
+COPY --from=builder /build/crates/server/src/templates /app/templates
+COPY --from=web /web/dist /app/web
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 
 # Runtime configuration defaults (overridable via environment variables)
 ENV HOST=0.0.0.0
 ENV PORT=8080
 ENV STATIC_DIR=/app/templates
+# Built Vue web UI served at `/` (create + run + market).
+ENV WEB_DIR=/app/web
+# All mutable state (SQLite database + artifact storage + build projects) lives under DATA_DIR,
+# mounted from a volume — never inside the image/source tree.
+ENV DATA_DIR=/data
 ENV STORAGE_BACKEND=local
-ENV STORAGE_LOCAL_ROOT=/data/storage
 ENV AIAPP_BACKEND=mock
 
 EXPOSE 8080
 VOLUME ["/data"]
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
-CMD ["/app/bin/aiapp-web"]
+CMD ["/app/bin/aiapp-server"]

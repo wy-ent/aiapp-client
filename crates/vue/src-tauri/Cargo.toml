@@ -1,0 +1,42 @@
+[package]
+name = "aiapp-container"
+version = "0.1.0"
+description = "aiapp PC/web shell — Tauri 2 window hosting the Vue 3 client (desktop: macOS/Windows/Linux)"
+edition = "2021"
+rust-version = "1.75"
+
+# The shell has its own dependency tree (Tauri + platform SDKs); keep it out of the
+# `aiapp-client` Cargo workspace so `cargo build` there never pulls desktop/mobile toolchains.
+[workspace]
+
+[lib]
+# Desktop-only shell: PC/web. Mobile is native (mobile/ios, mobile/android), so no
+# staticlib/cdylib targets are needed here.
+name = "aiapp_container_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-shell = "2"
+# `aiapp://open?app=<id>` — browsers hand an app off to the desktop client.
+tauri-plugin-deep-link = "2"
+# Route a second `aiapp://` launch into the running instance (Windows / Linux).
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+url = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+aiapp-format = { git = "https://github.com/wy-ent/aiapp-lib.git" }
+aiapp-render = { git = "https://github.com/wy-ent/aiapp-lib.git" }
+
+# macOS Dock icon: one process has a single Dock icon, so the shell updates it to the
+# focused mini app's icon (NSApplication.setApplicationIconImage).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage"] }
+objc2-foundation = { version = "0.3", features = ["NSData"] }
+
+[profile.release]
+strip = true

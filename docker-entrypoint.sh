@@ -28,4 +28,4 @@ if [ -z "$MOON_HOME" ]; then
   export MOON_HOME=/data/moon
 fi
 
-exec /app/bin/aiapp-web "$@"
+exec /app/bin/aiapp-server "$@"

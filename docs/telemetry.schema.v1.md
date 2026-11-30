@@ -55,4 +55,4 @@
 
 - Adding an event type: append to this file + `aiapp-pro-server/src/saas.rs::EVENT_TYPES`.
 - Changing fields: bump `schema_version` (the Pro side can keep parsing older-version events for a while).
-- Open-source side implementation: `aiapp-mb/crates/aiapp-web/src/telemetry.rs`.
+- Open-source side implementation: `aiapp-mb/crates/server/src/telemetry.rs`.

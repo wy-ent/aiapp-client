@@ -1,0 +1,1034 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref } from 'vue';
+import {
+  ElButton,
+  ElCheckbox,
+  ElDialog,
+  ElForm,
+  ElFormItem,
+  ElInput,
+  ElMessage,
+  ElMessageBox,
+  ElOption,
+  ElSelect,
+  ElTable,
+  ElTableColumn,
+  ElTag,
+} from 'element-plus';
+
+interface AdminUser {
+  id: string;
+  name: string;
+  role: string;
+  status: string;
+  apps_generated: number;
+  launches: number;
+  incentive: number;
+}
+interface AdminApp {
+  id: string;
+  name: string;
+  description: string;
+  owner: string;
+  category: string;
+  share: string;
+  status: string;
+  kind: string;
+  version: string;
+  pending_version?: string;
+  platforms: string[];
+  tags: string[];
+  launches: number;
+  report: string;
+  review_note: string;
+  created_at: string;
+}
+interface Stats {
+  total_apps: number;
+  published: number;
+  reviewing: number;
+  disabled: number;
+  total_launches: number;
+  total_users: number;
+  active_users: number;
+  total_incentive: number;
+  top_apps: AdminApp[];
+  users: AdminUser[];
+}
+interface Alert {
+  id: string;
+  source: string;
+  ref_id: string;
+  user_id: string;
+  text: string;
+  terms: string;
+  status: string;
+  created_at: string;
+}
+interface SsoConfig {
+  enabled: boolean;
+  display_name: string;
+  issuer: string;
+  client_id: string;
+  scopes: string;
+  allowed_domains: string[];
+  admin_groups: string[];
+  default_role: string;
+  auto_create: boolean;
+  org: string;
+  plan: string;
+  secret_set?: boolean;
+  redirect_uri?: string;
+}
+
+const CATEGORIES: [string, string][] = [
+  ['tool', '工具'],
+  ['office', '办公'],
+  ['entertainment', '娱乐'],
+  ['game', '游戏'],
+  ['family', '家庭'],
+  ['life', '生活'],
+  ['industry', '行业'],
+  ['other', '其他'],
+];
+
+const menus = [
+  { key: 'stats', label: '概览' },
+  { key: 'apps', label: '应用审核' },
+  { key: 'users', label: '用户管理' },
+  { key: 'alerts', label: '内容预警' },
+  { key: 'prompt', label: '生成提示词' },
+  { key: 'sso', label: '企业登录' },
+] as const;
+
+const me = ref<AdminUser | null>(null);
+const loginOpen = ref(false);
+const loginBusy = ref(false);
+const loginError = ref('');
+const loginForm = reactive({ username: '', password: '' });
+
+const panel = ref<(typeof menus)[number]['key']>('stats');
+
+const stats = ref<Stats | null>(null);
+const apps = ref<AdminApp[]>([]);
+const users = ref<AdminUser[]>([]);
+const alerts = ref<Alert[]>([]);
+const openAlerts = ref(0);
+
+const appStatus = ref('all');
+const appCategory = ref('');
+const appSearch = ref('');
+
+const promptText = ref('');
+const promptVersion = ref('');
+
+const sso = ref<SsoConfig>({
+  enabled: false,
+  display_name: '',
+  issuer: '',
+  client_id: '',
+  scopes: '',
+  allowed_domains: [],
+  admin_groups: [],
+  default_role: 'user',
+  auto_create: true,
+  org: 'main',
+  plan: 'free',
+  secret_set: false,
+  redirect_uri: '',
+});
+const ssoSecret = ref('');
+const ssoDomains = ref('');
+const ssoGroups = ref('');
+
+const detailOpen = ref(false);
+const detailApp = ref<AdminApp | null>(null);
+const detailMessages = ref<string[]>([]);
+const detailAlerts = ref<Alert[]>([]);
+
+const editOpen = ref(false);
+const editForm = reactive({ id: '', name: '', description: '', tags: '', platforms: '' });
+
+async function api<T = any>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    credentials: 'include',
+    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok || (data && data.ok === false)) {
+    throw new Error(data?.error || data?.message || `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+function errText(e: unknown) {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function catLabel(id: string) {
+  return CATEGORIES.find(([k]) => k === id)?.[1] || id || '其他';
+}
+function statusLabel(status: string) {
+  return ({ draft: '草稿', reviewing: '审核中', published: '已发布', disabled: '已停用' } as Record<string, string>)[status] || status;
+}
+function statusType(status: string) {
+  return ({ draft: 'info', reviewing: 'warning', published: 'success', disabled: 'danger' } as Record<string, string>)[status] || 'info';
+}
+function shareLabel(share: string) {
+  return ({ private: '个人', org: '企业内', public: '公开' } as Record<string, string>)[share] || share;
+}
+function ownerName(id: string) {
+  return users.value.find((u) => u.id === id)?.name || id;
+}
+function risk(id: string) {
+  return alerts.value.some((a) => a.status === 'open' && a.ref_id === id);
+}
+
+const statCards = computed(() => [
+  { label: '应用总数', value: stats.value?.total_apps ?? 0 },
+  { label: '审核中', value: stats.value?.reviewing ?? 0 },
+  { label: '用户总数', value: stats.value?.total_users ?? 0 },
+  { label: '总启动次数', value: stats.value?.total_launches ?? 0 },
+]);
+
+const filteredApps = computed(() => {
+  const q = appSearch.value.trim().toLowerCase();
+  return apps.value.filter((a) => {
+    if (appStatus.value !== 'all' && a.status !== appStatus.value) return false;
+    if (appCategory.value && a.category !== appCategory.value) return false;
+    if (q && !(`${a.name} ${a.description || ''}`.toLowerCase().includes(q))) return false;
+    return true;
+  });
+});
+
+async function loadStats() {
+  stats.value = await api<Stats>('/api/admin/stats');
+}
+async function loadApps() {
+  const [a, u, al] = await Promise.all([
+    api<{ apps: AdminApp[] }>('/api/admin/apps'),
+    api<{ users: AdminUser[] }>('/api/admin/users'),
+    api<{ alerts: Alert[]; open_count: number }>('/api/admin/alerts'),
+  ]);
+  apps.value = a.apps || [];
+  users.value = u.users || [];
+  alerts.value = al.alerts || [];
+  openAlerts.value = al.open_count || 0;
+}
+async function loadUsers() {
+  users.value = (await api<{ users: AdminUser[] }>('/api/admin/users')).users || [];
+}
+async function loadAlerts() {
+  const d = await api<{ alerts: Alert[]; open_count: number }>('/api/admin/alerts');
+  alerts.value = d.alerts || [];
+  openAlerts.value = d.open_count || 0;
+}
+async function loadPrompt() {
+  const d = await api<{ prompt: string; version: string }>('/api/admin/prompt');
+  promptText.value = d.prompt || '';
+  promptVersion.value = d.version || '';
+}
+function assignSso(cfg: SsoConfig) {
+  sso.value = { ...sso.value, ...cfg };
+  ssoDomains.value = (cfg.allowed_domains || []).join(', ');
+  ssoGroups.value = (cfg.admin_groups || []).join(', ');
+  ssoSecret.value = '';
+}
+async function loadSso() {
+  const d = await api<{ config: SsoConfig }>('/api/admin/sso');
+  assignSso(d.config);
+}
+
+async function loadPanel() {
+  try {
+    if (panel.value === 'stats') await loadStats();
+    else if (panel.value === 'apps') await loadApps();
+    else if (panel.value === 'users') await loadUsers();
+    else if (panel.value === 'alerts') await loadAlerts();
+    else if (panel.value === 'prompt') await loadPrompt();
+    else if (panel.value === 'sso') await loadSso();
+  } catch (e) {
+    ElMessage.error(errText(e));
+  }
+}
+
+function setPanel(key: (typeof menus)[number]['key']) {
+  panel.value = key;
+  void loadPanel();
+}
+
+async function init() {
+  try {
+    const d = await api<{ ok: boolean; user?: AdminUser }>('/api/auth/me');
+    if (d.user && d.user.role === 'admin') {
+      me.value = d.user;
+      loginOpen.value = false;
+      await loadPanel();
+      return;
+    }
+  } catch {
+    // not logged in
+  }
+  loginOpen.value = true;
+}
+
+async function doLogin() {
+  loginError.value = '';
+  if (!loginForm.username.trim() || !loginForm.password) {
+    loginError.value = '请输入用户名和密码';
+    return;
+  }
+  loginBusy.value = true;
+  try {
+    const d = await api<{ user?: AdminUser }>('/api/auth/login', 'POST', {
+      username: loginForm.username.trim(),
+      password: loginForm.password,
+    });
+    if (!d.user || d.user.role !== 'admin') throw new Error('需要管理员权限');
+    me.value = d.user;
+    loginOpen.value = false;
+    loginForm.password = '';
+    await loadPanel();
+  } catch (e) {
+    loginError.value = errText(e);
+  } finally {
+    loginBusy.value = false;
+  }
+}
+
+async function logout() {
+  try {
+    await api('/api/auth/logout', 'POST');
+  } catch {
+    // ignore
+  }
+  me.value = null;
+  loginOpen.value = true;
+}
+
+async function review(app: AdminApp, action: 'approve' | 'reject') {
+  let note = '';
+  if (action === 'reject') {
+    try {
+      const r = await ElMessageBox.prompt('请填写驳回原因（可留空）', '驳回应用', {
+        inputPlaceholder: '原因',
+        confirmButtonText: '确定',
+        cancelButtonText: '取消',
+      });
+      note = r.value || '';
+    } catch {
+      return;
+    }
+  }
+  try {
+    await api('/api/admin/app/review', 'POST', { id: app.id, action, note });
+    ElMessage.success('操作成功');
+    await Promise.all([loadApps(), loadStats()]);
+  } catch (e) {
+    ElMessage.error(errText(e));
+  }
+}
+
+async function changeStatus(app: AdminApp, action: 'unpublish' | 'disable' | 'enable' | 'publish') {
+  let note = '';
+  if (action === 'unpublish') {
+    try {
+      const r = await ElMessageBox.prompt('下架原因会展示给应用所有者', '下架应用', {
+        inputPlaceholder: '原因',
+        confirmButtonText: '确定',
+        cancelButtonText: '取消',
+      });
+      note = r.value || '';
+    } catch {
+      return;
+    }
+    if (!note.trim()) {
+      ElMessage.warning('下架必须填写原因');
+      return;
+    }
+  }
+  try {
+    await api('/api/admin/app/status', 'POST', { id: app.id, action, note });
+    ElMessage.success('操作成功');
+    await Promise.all([loadApps(), loadStats()]);
+  } catch (e) {
+    ElMessage.error(errText(e));
+  }
+}
+
+async function removeApp(app: AdminApp) {
+  try {
+    await ElMessageBox.confirm(`确定删除「${app.name}」？该操作不可恢复。`, '删除应用', {
+      type: 'warning',
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+    });
+  } catch {
+    return;
+  }
+  try {
+    await api('/api/admin/app/delete', 'POST', { id: app.id });
+    ElMessage.success('已删除');
+    await Promise.all([loadApps(), loadStats()]);
+  } catch (e) {
+    ElMessage.error(errText(e));
+  }
+}
+
+function openEdit(app: AdminApp) {
+  editForm.id = app.id;
+  editForm.name = app.name;
+  editForm.description = app.description || '';
+  editForm.tags = (app.tags || []).join(', ');
+  editForm.platforms = (app.platforms || []).join(', ');
+  editOpen.value = true;
+}
+async function submitEdit() {
+  try {
+    await api('/api/admin/app/edit', 'POST', {
+      id: editForm.id,
+      name: editForm.name,
+      description: editForm.description,
+      tags: editForm.tags.split(',').map((s) => s.trim()).filter(Boolean),
+      platforms: editForm.platforms.split(',').map((s) => s.trim()).filter(Boolean),
+    });
+    editOpen.value = false;
+    ElMessage.success('已保存');
+    await loadApps();
+  } catch (e) {
+    ElMessage.error(errText(e));
+  }
+}
+
+async function openDetail(app: AdminApp) {
+  try {
+    if (!alerts.value.length) await loadAlerts();
+    const d = await api<{ app?: AdminApp; messages?: string[]; source_prompt?: string }>(
+      `/api/app/${encodeURIComponent(app.id)}`,
+    );
+    detailApp.value = d.app || app;
+    detailMessages.value =
+      d.messages && d.messages.length ? d.messages : d.source_prompt ? [d.source_prompt] : [];
+    detailAlerts.value = alerts.value.filter((a) => a.ref_id === app.id);
+    detailOpen.value = true;
+  } catch (e) {
+    ElMessage.error(errText(e));
+  }
+}
+
+async function toggleUser(user: AdminUser) {
+  try {
+    await api('/api/admin/user/toggle', 'POST', {
+      id: user.id,
+      action: user.status === 'active' ? 'disable' : 'enable',
+    });
+    ElMessage.success('操作成功');
+    await loadUsers();
+    if (panel.value === 'stats') await loadStats();
+  } catch (e) {
+    ElMessage.error(errText(e));
+  }
+}
+
+async function resolveAlert(alert: Alert) {
+  try {
+    await api('/api/admin/alert/resolve', 'POST', { id: alert.id });
+    ElMessage.success('已处理');
+    await loadAlerts();
+  } catch (e) {
+    ElMessage.error(errText(e));
+  }
+}
+
+async function savePrompt() {
+  try {
+    const d = await api<{ prompt: string }>('/api/admin/prompt', 'POST', { prompt: promptText.value });
+    promptText.value = d.prompt || promptText.value;
+    ElMessage.success('已保存并生效');
+    await loadPrompt();
+  } catch (e) {
+    ElMessage.error(errText(e));
+  }
+}
+async function resetPrompt() {
+  try {
+    await ElMessageBox.confirm('恢复内置默认提示词？当前编辑会被覆盖。', '恢复默认', {
+      type: 'warning',
+      confirmButtonText: '恢复',
+      cancelButtonText: '取消',
+    });
+  } catch {
+    return;
+  }
+  try {
+    const d = await api<{ prompt: string }>('/api/admin/prompt/reset', 'POST');
+    promptText.value = d.prompt || '';
+    ElMessage.success('已恢复默认');
+    await loadPrompt();
+  } catch (e) {
+    ElMessage.error(errText(e));
+  }
+}
+
+async function saveSso() {
+  try {
+    const d = await api<{ config: SsoConfig }>('/api/admin/sso', 'POST', {
+      enabled: sso.value.enabled,
+      display_name: sso.value.display_name,
+      issuer: sso.value.issuer,
+      client_id: sso.value.client_id,
+      client_secret: ssoSecret.value,
+      scopes: sso.value.scopes,
+      allowed_domains: ssoDomains.value.split(',').map((s) => s.trim()).filter(Boolean),
+      admin_groups: ssoGroups.value.split(',').map((s) => s.trim()).filter(Boolean),
+      default_role: sso.value.default_role,
+      auto_create: sso.value.auto_create,
+      org: sso.value.org,
+      plan: sso.value.plan,
+    });
+    assignSso(d.config);
+    ElMessage.success('已保存');
+  } catch (e) {
+    ElMessage.error(errText(e));
+  }
+}
+async function testSso() {
+  try {
+    const d = await api<{ ok: boolean; authorization_endpoint?: string; error?: string }>(
+      '/api/admin/sso/test',
+      'POST',
+      { issuer: sso.value.issuer },
+    );
+    if (d.ok) ElMessage.success(`连接成功：${d.authorization_endpoint || ''}`);
+    else ElMessage.error(d.error || '连接失败');
+  } catch (e) {
+    ElMessage.error(errText(e));
+  }
+}
+
+onMounted(init);
+</script>
+
+<template>
+  <div class="admin-shell">
+    <header class="admin-header">
+      <div class="brand">aiapp 管理后台</div>
+      <div class="header-right">
+        <span v-if="me" class="who">{{ me.name }}</span>
+        <el-button v-if="me" size="small" text @click="logout">退出</el-button>
+      </div>
+    </header>
+
+    <div class="admin-body">
+      <aside class="admin-menu">
+        <button
+          v-for="m in menus"
+          :key="m.key"
+          type="button"
+          class="menu-item"
+          :class="{ on: panel === m.key }"
+          @click="setPanel(m.key)"
+        >
+          {{ m.label }}
+          <span v-if="m.key === 'alerts' && openAlerts" class="badge">{{ openAlerts }}</span>
+        </button>
+      </aside>
+
+      <main class="admin-main">
+        <template v-if="panel === 'stats'">
+          <div class="stats-grid">
+            <div v-for="s in statCards" :key="s.label" class="stat">
+              <div class="num">{{ s.value }}</div>
+              <div class="label">{{ s.label }}</div>
+            </div>
+          </div>
+          <div class="card">
+            <h3>热门应用</h3>
+            <el-table :data="stats?.top_apps || []" size="small">
+              <el-table-column prop="name" label="应用" min-width="160" />
+              <el-table-column label="状态" width="100">
+                <template #default="{ row }">
+                  <el-tag size="small" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column prop="launches" label="启动" width="90" />
+            </el-table>
+          </div>
+          <div class="card">
+            <h3>用户</h3>
+            <el-table :data="stats?.users || []" size="small">
+              <el-table-column prop="name" label="用户" min-width="140" />
+              <el-table-column prop="role" label="角色" width="90" />
+              <el-table-column prop="status" label="状态" width="90" />
+              <el-table-column prop="apps_generated" label="生成应用" width="110" />
+              <el-table-column prop="launches" label="启动" width="90" />
+            </el-table>
+          </div>
+        </template>
+
+        <template v-else-if="panel === 'apps'">
+          <div class="card">
+            <div class="toolbar">
+              <el-select v-model="appStatus" size="small" style="width: 130px">
+                <el-option label="全部状态" value="all" />
+                <el-option label="审核中" value="reviewing" />
+                <el-option label="已发布" value="published" />
+                <el-option label="草稿" value="draft" />
+                <el-option label="已停用" value="disabled" />
+              </el-select>
+              <el-select v-model="appCategory" size="small" style="width: 130px">
+                <el-option label="全部类型" value="" />
+                <el-option v-for="[k, l] in CATEGORIES" :key="k" :label="l" :value="k" />
+              </el-select>
+              <el-input v-model="appSearch" size="small" placeholder="搜索应用名 / 描述" style="width: 220px" clearable />
+              <el-button size="small" @click="loadApps">刷新</el-button>
+              <span class="muted">{{ filteredApps.length }}/{{ apps.length }}</span>
+            </div>
+
+            <el-table :data="filteredApps" size="small">
+              <el-table-column label="应用" min-width="220">
+                <template #default="{ row }">
+                  <div class="app-name">{{ row.name }}</div>
+                  <div class="muted">{{ row.id }} · {{ ownerName(row.owner) }}</div>
+                  <div class="muted ellipsis">{{ row.description }}</div>
+                </template>
+              </el-table-column>
+              <el-table-column label="状态" width="130">
+                <template #default="{ row }">
+                  <el-tag size="small" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag>
+                  <div class="muted">
+                    v{{ row.version }}<span v-if="row.pending_version"> → v{{ row.pending_version }}</span>
+                  </div>
+                  <div v-if="risk(row.id)" class="risk">⚠ 内容风险</div>
+                </template>
+              </el-table-column>
+              <el-table-column label="类型 / 共享" width="120">
+                <template #default="{ row }">
+                  <el-tag size="small" type="info">{{ catLabel(row.category) }}</el-tag>
+                  <div class="muted">{{ shareLabel(row.share) }}</div>
+                </template>
+              </el-table-column>
+              <el-table-column label="平台" width="120">
+                <template #default="{ row }">
+                  <span class="muted">{{ (row.platforms || []).join(' / ') || '—' }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column prop="launches" label="启动" width="80" />
+              <el-table-column prop="review_note" label="审核意见" width="140" show-overflow-tooltip />
+              <el-table-column label="操作" width="320" fixed="right">
+                <template #default="{ row }">
+                  <div class="actions">
+                    <el-button size="small" @click="openDetail(row)">详情</el-button>
+                    <el-button v-if="row.status === 'reviewing'" size="small" type="success" @click="review(row, 'approve')">
+                      通过
+                    </el-button>
+                    <el-button v-if="row.status === 'reviewing'" size="small" type="danger" @click="review(row, 'reject')">
+                      驳回
+                    </el-button>
+                    <el-button v-if="row.status === 'published'" size="small" type="warning" @click="changeStatus(row, 'unpublish')">
+                      下架
+                    </el-button>
+                    <el-button v-if="row.status === 'published'" size="small" @click="changeStatus(row, 'disable')">
+                      停用
+                    </el-button>
+                    <el-button v-if="row.status === 'disabled'" size="small" type="success" @click="changeStatus(row, 'enable')">
+                      恢复
+                    </el-button>
+                    <el-button v-if="row.status === 'draft'" size="small" type="success" @click="changeStatus(row, 'publish')">
+                      上架
+                    </el-button>
+                    <el-button size="small" @click="openEdit(row)">编辑</el-button>
+                    <el-button size="small" type="danger" plain @click="removeApp(row)">删除</el-button>
+                  </div>
+                </template>
+              </el-table-column>
+            </el-table>
+          </div>
+        </template>
+
+        <template v-else-if="panel === 'users'">
+          <div class="card">
+            <el-table :data="users" size="small">
+              <el-table-column prop="name" label="用户" min-width="140" />
+              <el-table-column prop="role" label="角色" width="90" />
+              <el-table-column prop="status" label="状态" width="90" />
+              <el-table-column prop="apps_generated" label="生成应用" width="110" />
+              <el-table-column prop="launches" label="启动" width="90" />
+              <el-table-column prop="incentive" label="激励" width="90" />
+              <el-table-column label="操作" width="110">
+                <template #default="{ row }">
+                  <el-button
+                    size="small"
+                    :type="row.status === 'active' ? 'danger' : 'success'"
+                    @click="toggleUser(row)"
+                  >
+                    {{ row.status === 'active' ? '停用' : '启用' }}
+                  </el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+          </div>
+        </template>
+
+        <template v-else-if="panel === 'alerts'">
+          <div class="card">
+            <div class="toolbar">
+              <span>未处理：{{ openAlerts }}</span>
+              <el-button size="small" @click="loadAlerts">刷新</el-button>
+            </div>
+            <el-table :data="alerts" size="small">
+              <el-table-column prop="created_at" label="时间" width="170" />
+              <el-table-column prop="source" label="来源" width="100" />
+              <el-table-column label="命中词" width="140">
+                <template #default="{ row }">
+                  <el-tag size="small" type="danger">{{ row.terms }}</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="文本" min-width="260">
+                <template #default="{ row }">
+                  <div class="alert-text">{{ row.text }}</div>
+                </template>
+              </el-table-column>
+              <el-table-column prop="ref_id" label="关联" width="120" />
+              <el-table-column label="状态" width="100">
+                <template #default="{ row }">
+                  <el-tag size="small" :type="row.status === 'open' ? 'danger' : 'success'">
+                    {{ row.status === 'open' ? '未处理' : '已处理' }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="操作" width="90">
+                <template #default="{ row }">
+                  <el-button v-if="row.status === 'open'" size="small" @click="resolveAlert(row)">处理</el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+          </div>
+        </template>
+
+        <template v-else-if="panel === 'prompt'">
+          <div class="card">
+            <div class="toolbar">
+              <el-tag size="small" type="info">版本 {{ promptVersion }}</el-tag>
+              <el-button size="small" @click="loadPrompt">刷新</el-button>
+            </div>
+            <el-input v-model="promptText" type="textarea" :rows="18" />
+            <div class="toolbar" style="margin-top: 10px">
+              <el-button size="small" type="primary" @click="savePrompt">保存并生效</el-button>
+              <el-button size="small" @click="resetPrompt">恢复默认</el-button>
+            </div>
+          </div>
+        </template>
+
+        <template v-else-if="panel === 'sso'">
+          <div class="card">
+            <el-form label-width="150px" label-position="left">
+              <el-form-item label="启用企业登录"><el-checkbox v-model="sso.enabled" /></el-form-item>
+              <el-form-item label="显示名称"><el-input v-model="sso.display_name" /></el-form-item>
+              <el-form-item label="Issuer"><el-input v-model="sso.issuer" placeholder="https://idp.example.com" /></el-form-item>
+              <el-form-item label="Client ID"><el-input v-model="sso.client_id" /></el-form-item>
+              <el-form-item label="Client Secret">
+                <el-input
+                  v-model="ssoSecret"
+                  type="password"
+                  :placeholder="sso.secret_set ? '已设置，留空表示不修改' : '未设置'"
+                />
+              </el-form-item>
+              <el-form-item label="Scopes"><el-input v-model="sso.scopes" /></el-form-item>
+              <el-form-item label="允许邮箱域"><el-input v-model="ssoDomains" placeholder="example.com, foo.com" /></el-form-item>
+              <el-form-item label="管理员组"><el-input v-model="ssoGroups" placeholder="aiapp-admins" /></el-form-item>
+              <el-form-item label="默认角色"><el-input v-model="sso.default_role" /></el-form-item>
+              <el-form-item label="自动创建账号"><el-checkbox v-model="sso.auto_create" /></el-form-item>
+              <el-form-item label="归属组织"><el-input v-model="sso.org" /></el-form-item>
+              <el-form-item label="默认套餐"><el-input v-model="sso.plan" /></el-form-item>
+              <el-form-item v-if="sso.redirect_uri" label="回调地址">
+                <span class="muted">{{ sso.redirect_uri }}</span>
+              </el-form-item>
+            </el-form>
+            <div class="toolbar">
+              <el-button size="small" type="primary" @click="saveSso">保存</el-button>
+              <el-button size="small" @click="testSso">测试连接</el-button>
+              <el-button size="small" @click="loadSso">刷新</el-button>
+            </div>
+          </div>
+        </template>
+      </main>
+    </div>
+
+    <el-dialog v-model="loginOpen" title="管理员登录" width="380px" :close-on-click-modal="false" :show-close="false">
+      <el-form label-position="top" @submit.prevent>
+        <el-form-item label="用户名"><el-input v-model="loginForm.username" autocomplete="username" /></el-form-item>
+        <el-form-item label="密码">
+          <el-input
+            v-model="loginForm.password"
+            type="password"
+            show-password
+            autocomplete="current-password"
+            @keyup.enter="doLogin"
+          />
+        </el-form-item>
+      </el-form>
+      <p v-if="loginError" class="error">{{ loginError }}</p>
+      <template #footer>
+        <el-button type="primary" :loading="loginBusy" @click="doLogin">登录</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="detailOpen" title="应用详情" width="720px">
+      <div v-if="detailApp" class="detail">
+        <div class="detail-row"><span>应用</span><b>{{ detailApp.name }}</b></div>
+        <div class="detail-row"><span>类型</span><b>{{ catLabel(detailApp.category) }} · {{ detailApp.kind }}</b></div>
+        <div class="detail-row"><span>状态</span><b>{{ statusLabel(detailApp.status) }} · v{{ detailApp.version }}</b></div>
+        <div class="detail-row"><span>共享</span><b>{{ shareLabel(detailApp.share) }}</b></div>
+        <div class="detail-row"><span>所有者</span><b>{{ ownerName(detailApp.owner) }}</b></div>
+        <div class="detail-row"><span>介绍</span><p>{{ detailApp.description || '—' }}</p></div>
+        <h4>用户消息</h4>
+        <ol class="msgs">
+          <li v-for="(m, i) in detailMessages" :key="i">{{ m }}</li>
+          <li v-if="!detailMessages.length" class="muted">暂无</li>
+        </ol>
+        <h4>内容预警</h4>
+        <ul class="alerts">
+          <li v-for="a in detailAlerts" :key="a.id">
+            <el-tag size="small" type="danger">{{ a.terms }}</el-tag> {{ a.text }}
+          </li>
+          <li v-if="!detailAlerts.length" class="muted">暂无</li>
+        </ul>
+      </div>
+    </el-dialog>
+
+    <el-dialog v-model="editOpen" title="编辑应用" width="520px">
+      <el-form label-position="top">
+        <el-form-item label="名称"><el-input v-model="editForm.name" /></el-form-item>
+        <el-form-item label="介绍"><el-input v-model="editForm.description" type="textarea" :rows="3" /></el-form-item>
+        <el-form-item label="标签（逗号分隔）"><el-input v-model="editForm.tags" /></el-form-item>
+        <el-form-item label="平台（逗号分隔）"><el-input v-model="editForm.platforms" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="editOpen = false">取消</el-button>
+        <el-button type="primary" @click="submitEdit">保存</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<style scoped>
+.admin-shell {
+  min-height: 100vh;
+  background: #f5f7fa;
+}
+.admin-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  height: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 20px;
+  background: #111827;
+  color: #fff;
+}
+.brand {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.who {
+  font-size: 13px;
+  color: #d1d5db;
+}
+.admin-body {
+  display: flex;
+  gap: 16px;
+  max-width: 1360px;
+  margin: 0 auto;
+  padding: 16px;
+}
+.admin-menu {
+  width: 190px;
+  flex: 0 0 auto;
+  height: fit-content;
+  position: sticky;
+  top: 72px;
+  padding: 8px;
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+}
+.menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #374151;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.menu-item:hover {
+  background: #f3f4f6;
+}
+.menu-item.on {
+  background: #2563eb;
+  color: #fff;
+}
+.badge {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: #ef4444;
+  color: #fff;
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+}
+.admin-main {
+  flex: 1;
+  min-width: 0;
+}
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.stat {
+  padding: 16px;
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+}
+.stat .num {
+  font-size: 24px;
+  font-weight: 700;
+  color: #111827;
+}
+.stat .label {
+  margin-top: 4px;
+  color: #6b7280;
+  font-size: 12px;
+}
+.card {
+  padding: 16px;
+  margin-bottom: 16px;
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+}
+.card h3 {
+  margin: 0 0 12px;
+  font-size: 15px;
+}
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.muted {
+  color: #6b7280;
+  font-size: 12px;
+}
+.app-name {
+  font-weight: 600;
+  font-size: 13px;
+}
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.risk {
+  margin-top: 4px;
+  color: #dc2626;
+  font-size: 12px;
+}
+.alert-text {
+  max-height: 70px;
+  overflow: auto;
+  word-break: break-word;
+  font-size: 12px;
+  color: #374151;
+}
+.detail-row {
+  display: flex;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid #f3f4f6;
+  font-size: 13px;
+}
+.detail-row > span {
+  width: 70px;
+  flex: 0 0 auto;
+  color: #6b7280;
+}
+.detail-row p {
+  margin: 0;
+}
+.detail h4 {
+  margin: 16px 0 6px;
+  font-size: 13px;
+}
+.msgs {
+  margin: 0;
+  padding-left: 20px;
+  font-size: 13px;
+  line-height: 1.6;
+  max-height: 200px;
+  overflow: auto;
+}
+.alerts {
+  margin: 0;
+  padding-left: 0;
+  list-style: none;
+  font-size: 13px;
+  max-height: 180px;
+  overflow: auto;
+}
+.alerts li {
+  margin: 6px 0;
+}
+.error {
+  margin: 8px 0 0;
+  color: #dc2626;
+  font-size: 13px;
+}
+@media (max-width: 900px) {
+  .stats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .admin-body {
+    flex-direction: column;
+  }
+  .admin-menu {
+    width: 100%;
+    position: static;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .menu-item {
+    width: auto;
+  }
+}
+</style>
