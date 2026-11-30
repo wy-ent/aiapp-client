@@ -171,6 +171,8 @@ export interface AppDetail {
   source_prompt?: string | null;
   /** Owner / admin only: every user message that touched this app, oldest first. */
   messages?: string[];
+  /** True when the stored description is literally a chat message (older generated apps). */
+  description_is_prompt?: boolean;
   error?: string | null;
 }
 

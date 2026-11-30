@@ -446,7 +446,12 @@ const activeOrgName = computed(
 async function switchWorkspace(id: string) {
   if (id === store.activeOrg) return;
   const ok = await store.switchOrg(id);
-  if (!ok) ElMessage.error(t('org_switch_failed'));
+  if (!ok) {
+    ElMessage.error(t('org_switch_failed'));
+    return;
+  }
+  const name = id ? store.orgs.find((o) => o.id === id)?.name || id : t('personal_space');
+  ElMessage.success(t('workspace_switched', { name }));
 }
 
 const orgOpen = ref(false);
@@ -1327,12 +1332,6 @@ onBeforeUnmount(() => {
         <template v-else>
           <el-card class="settings" shadow="never">
             <el-form label-width="140px" label-position="left">
-              <el-form-item :label="t('backend_url')">
-                <div>
-                  <div class="muted">{{ store.backendUrl }}</div>
-                  <div class="create-hint">{{ t('backend_fixed') }}</div>
-                </div>
-              </el-form-item>
               <el-form-item :label="t('language')">
                 <el-select v-model="langDraft" style="width: 180px">
                   <el-option label="English" value="en" />
@@ -1389,7 +1388,7 @@ onBeforeUnmount(() => {
           <b>{{ categoryLabel(store.detail.app.category) }} · {{ store.detail.app.kind }}</b>
         </div>
         <div class="detail-row">
-          <span>{{ t('app_intro') }}</span>
+          <span>{{ store.detail.description_is_prompt ? t('requirement_text') : t('app_intro') }}</span>
           <p>{{ store.detail.app.description || '—' }}</p>
         </div>
         <div class="detail-row">

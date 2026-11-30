@@ -548,6 +548,9 @@ struct AppDetailResponse {
     /// Owner / admin only: every user message that touched this app, oldest first.
     #[serde(default)]
     messages: Vec<String>,
+    /// True when the stored description is literally a chat message (older generated apps).
+    #[serde(default)]
+    description_is_prompt: bool,
     error: Option<String>,
 }
 
@@ -1382,6 +1385,7 @@ async fn app_detail(
                         mock_content: None,
                         source_prompt: None,
                         messages: Vec::new(),
+                        description_is_prompt: false,
                         error: Some("No access to this app (not public and not yours)".into()),
                     });
                 }
@@ -1401,6 +1405,7 @@ async fn app_detail(
                     mock_content: None,
                     source_prompt: None,
                     messages: Vec::new(),
+                    description_is_prompt: false,
                     error: Some("App not found".into()),
                 });
             }
@@ -1439,12 +1444,17 @@ async fn app_detail(
         &app.name,
         params.lang.as_deref().unwrap_or(""),
     ));
+    let description_is_prompt = source_prompt
+        .as_deref()
+        .map(|p| p.trim() == app.description.trim())
+        .unwrap_or(false);
     Json(AppDetailResponse {
         ok: true,
         app: Some(app),
         mock_content,
         source_prompt,
         messages,
+        description_is_prompt,
         error: None,
     })
 }
@@ -1779,6 +1789,13 @@ async fn generate_experience(
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
+    // Prefer the model's one-line summary as the app intro; the raw chat message is kept as
+    // version/conversation history instead of being shown as the app description.
+    let intro = if summary.trim().is_empty() {
+        description.to_string()
+    } else {
+        summary.trim().to_string()
+    };
     let html = match body.get("html").and_then(|v| v.as_str()) {
         Some(h) if !h.trim().is_empty() => h.to_string(),
         _ => return error_response("生成服务没有返回页面内容".into()),
@@ -1818,7 +1835,7 @@ async fn generate_experience(
     let app_entry = MarketApp {
         id: app_id.clone(),
         name,
-        description: description.to_string(),
+        description: intro,
         tags: {
             let mut tags = vec!["AI 生成".into(), "体验版".into()];
             if standalone {
