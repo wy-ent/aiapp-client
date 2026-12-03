@@ -50,7 +50,15 @@ function pickPreset(preset: (typeof MODEL_PRESETS)[number]) {
   error.value = '';
 }
 
+function requireKey(): boolean {
+  if (aiApiKey.value.trim() || aiHasKey.value) return true;
+  error.value = t('need_api_key');
+  ElMessage.error(t('need_api_key'));
+  return false;
+}
+
 async function fetchModels() {
+  if (!requireKey()) return;
   loadingModels.value = true;
   error.value = '';
   try {
@@ -64,6 +72,7 @@ async function fetchModels() {
       ElMessage.success(t('models_fetched', { n: res.models.length }));
     } else {
       error.value = res.error || t('models_failed');
+      ElMessage.error(error.value);
     }
   } finally {
     loadingModels.value = false;
@@ -71,6 +80,7 @@ async function fetchModels() {
 }
 
 async function testConnection() {
+  if (!requireKey()) return;
   aiTesting.value = true;
   error.value = '';
   try {
@@ -83,6 +93,7 @@ async function testConnection() {
       ElMessage.success(t('test_ok'));
     } else {
       error.value = res.error || t('test_failed');
+      ElMessage.error(error.value);
     }
   } finally {
     aiTesting.value = false;

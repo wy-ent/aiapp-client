@@ -273,6 +273,13 @@ watch(
   { immediate: true },
 );
 
+const chatErrorText = computed(() => {
+  if (!store.chatError) return '';
+  if (store.chatError === 'login_required') return t('login_required');
+  if (store.chatError === 'model_setup_required') return t('model_setup_required');
+  return store.chatError;
+});
+
 const generateHint = computed(() => {
   const err = store.generateError;
   if (!err) return '';
@@ -433,16 +440,12 @@ function submitChat() {
     return;
   }
 
-  if (!store.user) {
-    store.pushChatMessage({ role: 'user', content: text });
-    store.pushChatMessage({
-      role: 'assistant',
-      content: operate ? t('login_to_use') : t('login_required'),
-    });
+  void store.sendChat(text).then(() => {
+    if (store.chatError === 'login_required') {
+      store.pushChatMessage({ role: 'assistant', content: t('login_to_use') });
+    }
     scrollChat();
-    return;
-  }
-  void store.sendChat(text).then(() => scrollChat());
+  });
   scrollChat();
 }
 // ---- chat history (one conversation per entry) ----
@@ -1194,7 +1197,7 @@ onBeforeUnmount(() => {
 
               <el-alert
                 v-if="store.chatError"
-                :title="store.chatError === 'login_required' ? t('login_required') : store.chatError"
+                :title="chatErrorText"
                 type="error"
                 :closable="false"
                 show-icon
@@ -1540,57 +1543,67 @@ onBeforeUnmount(() => {
 
         <!-- Settings -->
         <template v-else>
-          <el-card class="settings" shadow="never">
-            <el-form label-width="140px" label-position="left">
-              <el-form-item :label="t('language')">
-                <el-select v-model="langDraft" style="width: 180px">
-                  <el-option label="English" value="en" />
-                  <el-option label="中文" value="zh" />
-                </el-select>
-              </el-form-item>
-              <el-form-item :label="t('edition')">
-                <el-radio-group v-model="edition" @change="switchEdition">
-                  <el-radio-button label="standalone">{{ t('edition_standalone') }}</el-radio-button>
-                  <el-radio-button label="team">{{ t('edition_team') }}</el-radio-button>
-                </el-radio-group>
-                <div class="edition-hint">{{ t('edition_hint') }}</div>
-              </el-form-item>
-              <el-divider>{{ t('ai_settings') }}</el-divider>
-            </el-form>
+          <div class="settings-page">
+            <section class="settings-section">
+              <h3>{{ t('settings_general') }}</h3>
+              <p class="section-desc">{{ t('settings_general_desc') }}</p>
+              <el-form label-width="120px" label-position="left">
+                <el-form-item :label="t('language')">
+                  <el-select v-model="langDraft" style="width: 180px">
+                    <el-option label="English" value="en" />
+                    <el-option label="中文" value="zh" />
+                  </el-select>
+                </el-form-item>
+                <el-form-item :label="t('edition')">
+                  <el-radio-group v-model="edition" @change="switchEdition">
+                    <el-radio-button label="standalone">{{ t('edition_standalone') }}</el-radio-button>
+                    <el-radio-button label="team">{{ t('edition_team') }}</el-radio-button>
+                  </el-radio-group>
+                  <div class="edition-hint">{{ t('edition_hint') }}</div>
+                </el-form-item>
+              </el-form>
+            </section>
 
-            <ModelSettings />
+            <section class="settings-section">
+              <h3>{{ t('ai_settings') }}</h3>
+              <p class="section-desc">{{ t('settings_model_desc') }}</p>
+              <ModelSettings />
+            </section>
 
-            <el-divider>{{ t('config_file') }}</el-divider>
-            <div class="config-head">
-              <p class="config-path">{{ configPath }}</p>
-              <div class="config-head-actions">
-                <el-button size="small" @click="openConfigFile">{{ t('open_config_file') }}</el-button>
-                <el-button size="small" @click="showOnboarding = true">{{ t('restart_guide') }}</el-button>
+            <section class="settings-section">
+              <h3>{{ t('config_file') }}</h3>
+              <p class="section-desc">{{ t('settings_config_desc') }}</p>
+              <div class="config-head">
+                <p class="config-path">{{ configPath }}</p>
+                <div class="config-head-actions">
+                  <el-button size="small" @click="openConfigFile">{{ t('open_config_file') }}</el-button>
+                  <el-button size="small" @click="showOnboarding = true">{{ t('restart_guide') }}</el-button>
+                </div>
               </div>
-            </div>
-            <el-input
-              v-model="configText"
-              type="textarea"
-              :rows="9"
-              spellcheck="false"
-              class="config-editor"
-            />
-            <div class="config-actions">
-              <el-button :loading="configSaving" @click="saveConfigFile">{{ t('save') }}</el-button>
-            </div>
+              <el-input
+                v-model="configText"
+                type="textarea"
+                :rows="9"
+                spellcheck="false"
+                class="config-editor"
+              />
+              <div class="config-actions">
+                <el-button type="primary" :loading="configSaving" @click="saveConfigFile">
+                  {{ t('save') }}
+                </el-button>
+              </div>
+            </section>
 
-            <el-form label-width="140px" label-position="left" style="margin-top: 16px">
-              <el-form-item :label="t('platform')">
-                <span>{{ store.platform }}</span>
-              </el-form-item>
-              <el-form-item :label="t('renderer')">
-                <span>{{ store.renderer }}</span>
-              </el-form-item>
-              <el-form-item>
-                <el-button type="danger" plain @click="clearAll">{{ t('clear_data') }}</el-button>
-              </el-form-item>
-            </el-form>
-          </el-card>
+            <section class="settings-section">
+              <h3>{{ t('settings_system') }}</h3>
+              <p class="section-desc">{{ t('settings_system_desc') }}</p>
+              <div class="system-grid">
+                <div><span>{{ t('platform') }}</span><b>{{ store.platform }}</b></div>
+                <div><span>{{ t('renderer') }}</span><b>{{ store.renderer }}</b></div>
+              </div>
+              <el-button type="danger" plain @click="clearAll">{{ t('clear_data') }}</el-button>
+            </section>
+          </div>
         </template>
       </el-main>
     </el-container>
@@ -2937,6 +2950,35 @@ onBeforeUnmount(() => {
 }
 
 .edition-hint { margin-top: 6px; color: #98a2b3; font-size: 12px; }
+.settings-page {
+  max-width: 860px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.settings-section {
+  background: #fff;
+  border: 1px solid #eaecf0;
+  border-radius: 14px;
+  padding: 22px 24px;
+}
+.settings-section h3 { margin: 0 0 4px; font-size: 16px; }
+.section-desc { margin: 0 0 18px; color: #667085; font-size: 13px; line-height: 1.6; }
+.system-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.system-grid div {
+  display: flex;
+  justify-content: space-between;
+  padding: 10px 12px;
+  background: #f9fafb;
+  border-radius: 8px;
+  font-size: 13px;
+}
 .config-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .config-head-actions { display: flex; gap: 8px; }
 .config-path {
