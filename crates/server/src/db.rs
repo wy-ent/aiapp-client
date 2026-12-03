@@ -24,6 +24,8 @@ use crate::{config::AppConfig, AppUser, AppVersion, ContentAlert, GenJob, Market
 #[derive(Clone)]
 pub struct Database {
     pool: Option<AnyPool>,
+    /// True when the pool talks to PostgreSQL (affects schema introspection and upserts).
+    is_pg: bool,
 }
 
 impl Database {
@@ -101,10 +103,10 @@ impl Database {
             .await
         {
             Ok(pool) => {
-                let db = Database { pool: Some(pool) };
+                let db = Database { pool: Some(pool), is_pg };
                 if let Err(e) = db.migrate().await {
                     eprintln!("[db] Migration failed, persistence not enabled: {e}");
-                    Database { pool: None }
+                    Database { pool: None, is_pg }
                 } else {
                     println!("[db] Connected to {driver} ({url}), persistence enabled");
                     db
@@ -112,7 +114,7 @@ impl Database {
             }
             Err(e) => {
                 eprintln!("[db] Failed to connect to {driver}, persistence not enabled: {e}");
-                Database { pool: None }
+                Database { pool: None, is_pg }
             }
         }
     }
@@ -311,8 +313,8 @@ impl Database {
         .execute(pool)
         .await?;
         let _ = sqlx::query(
-            "INSERT OR IGNORE INTO favorites_ctx (user_id, app_id, ctx, created_at) \
-             SELECT user_id, app_id, '', created_at FROM favorites",
+            "INSERT INTO favorites_ctx (user_id, app_id, ctx, created_at) \
+             SELECT user_id, app_id, '', created_at FROM favorites ON CONFLICT DO NOTHING",
         )
         .execute(pool)
         .await;
@@ -333,8 +335,8 @@ impl Database {
         .execute(pool)
         .await?;
         let _ = sqlx::query(
-            "INSERT OR IGNORE INTO app_data_ctx (user_id, app_id, ctx, data, updated_at) \
-             SELECT user_id, app_id, '', data, updated_at FROM app_data",
+            "INSERT INTO app_data_ctx (user_id, app_id, ctx, data, updated_at) \
+             SELECT user_id, app_id, '', data, updated_at FROM app_data ON CONFLICT DO NOTHING",
         )
         .execute(pool)
         .await;
@@ -721,16 +723,31 @@ impl Database {
     /// Idempotently add a column to a table: SQLite's `ALTER TABLE ADD COLUMN` does not support
     /// `IF NOT EXISTS`, so this probes via `PRAGMA table_info` and only ALTERs when the column is missing.
     async fn ensure_column(&self, pool: &AnyPool, table: &str, column: &str, ddl: &str) {
-        let exists = match sqlx::query(&format!("PRAGMA table_info({table})"))
-            .fetch_all(pool)
+        let exists = if self.is_pg {
+            match sqlx::query(
+                "SELECT column_name FROM information_schema.columns \
+                 WHERE table_name = ? AND column_name = ?",
+            )
+            .bind(table)
+            .bind(column)
+            .fetch_optional(pool)
             .await
-        {
-            Ok(rows) => rows.iter().any(|r| {
-                r.try_get::<String, _>("name")
-                    .map(|n| n == column)
-                    .unwrap_or(false)
-            }),
-            Err(_) => false,
+            {
+                Ok(row) => row.is_some(),
+                Err(_) => false,
+            }
+        } else {
+            match sqlx::query(&format!("PRAGMA table_info({table})"))
+                .fetch_all(pool)
+                .await
+            {
+                Ok(rows) => rows.iter().any(|r| {
+                    r.try_get::<String, _>("name")
+                        .map(|n| n == column)
+                        .unwrap_or(false)
+                }),
+                Err(_) => false,
+            }
         };
         if exists {
             return;
@@ -874,7 +891,7 @@ impl Database {
             None => return,
         };
         let installed = serde_json::to_string(&u.installed).unwrap_or_else(|_| "[]".into());
-        let _ = sqlx::query(
+        match sqlx::query(
             r#"INSERT INTO users
                (id,name,role,status,apps_generated,launches,incentive,org,created_at,password_hash,installed,ai_api_key,ai_base_url,ai_model,plan,ad_bonus)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -903,7 +920,11 @@ impl Database {
         .bind(&u.plan)
         .bind(u.ad_bonus as i64)
         .execute(pool)
-        .await;
+        .await
+        {
+            Ok(_) => {}
+            Err(e) => eprintln!("[db] save_user failed: {e}"),
+        };
     }
 
     /// Find a user by username (including password hash), used for login verification.
