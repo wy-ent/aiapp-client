@@ -4,6 +4,8 @@
 
 # aiapp
 
+> New contributors: start with [MAINTAINING.md](MAINTAINING.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+
 > **Cross-platform AI app platform client · Say one sentence, get a working app.**
 > Repository: [https://github.com/wy-ent/aiapp-client](https://github.com/wy-ent/aiapp-client)
 

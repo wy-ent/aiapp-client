@@ -4,6 +4,8 @@
 
 # aiapp
 
+> 新贡献者先读 [MAINTAINING.md](MAINTAINING.md) 和 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
 > **跨平台AI应用平台客户端.说一句话，生成一个能用的应用。**
 > 仓库地址：[https://github.com/wy-ent/aiapp-client](https://github.com/wy-ent/aiapp-client)
 
