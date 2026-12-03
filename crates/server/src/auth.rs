@@ -178,6 +178,17 @@ impl FromRequestParts<Arc<AppState>> for OptionalAuth {
                 role: claims.role,
                 ctx: claims.ctx,
             }))),
+            Err(_) if state.single_user => {
+                let id = state
+                    .users
+                    .lock()
+                    .await
+                    .iter()
+                    .find(|u| u.role == "admin")
+                    .map(|u| u.id.clone())
+                    .unwrap_or_else(|| "u_admin".into());
+                Ok(OptionalAuth(Some(AuthUser { id, role: "admin".into(), ctx: String::new() })))
+            }
             Err(_) => Ok(OptionalAuth(None)),
         }
     }

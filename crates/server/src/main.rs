@@ -171,6 +171,12 @@ pub(crate) struct AppVersion {
     pub(crate) version: String,
     pub(crate) html: Option<String>,
     pub(crate) source: String,
+    /// Compiled WASM artifact key (storage backend) captured with this version.
+    #[serde(default)]
+    pub(crate) wasm: Option<String>,
+    /// `aiapp.json` snapshot captured with this version.
+    #[serde(default)]
+    pub(crate) manifest: String,
     pub(crate) changelog: String,
     pub(crate) created_at: String,
     /// User message to the AI that produced this version (conversation context).
@@ -887,6 +893,7 @@ pub async fn router() -> Router {
         .route("/api/quota/ad-bonus", post(claim_ad_bonus))
         // —— Version history / rollback ——
         .route("/api/app/:id/versions", get(list_app_versions))
+        .route("/api/app/:id/versions/:version/export", get(export_version))
         .route("/api/app/:id/rollback", post(rollback_app))
         // —— External app (own server + domain + database) ——
         .route("/api/app/external", post(create_external_app))
@@ -2076,6 +2083,8 @@ async fn generate_experience(
         &app_entry.version,
         &app_entry.source,
         app_entry.html.as_deref(),
+        app_entry.wasm.as_deref(),
+        &manifest_for(&app_entry, &app_entry.version),
         "初始版本",
         description,
     )
@@ -2761,6 +2770,8 @@ async fn record_version(state: &AppState, app: &MarketApp, changelog: &str) {
         &app.version,
         &app.source,
         app.html.as_deref(),
+        app.wasm.as_deref(),
+        &manifest_for(app, &app.version),
         changelog,
         "",
     )
@@ -2774,6 +2785,8 @@ async fn record_version_ex(
     version: &str,
     source: &str,
     html: Option<&str>,
+    wasm: Option<&str>,
+    manifest: &str,
     changelog: &str,
     prompt: &str,
 ) {
@@ -2784,11 +2797,27 @@ async fn record_version_ex(
             version: version.to_string(),
             html: html.map(|s| s.to_string()),
             source: source.to_string(),
+            wasm: wasm.map(|s| s.to_string()),
+            manifest: manifest.to_string(),
             changelog: changelog.to_string(),
             created_at: now_secs(),
             prompt: prompt.to_string(),
         })
         .await;
+}
+
+/// Minimal `aiapp.json` snapshot for a version (enough to re-open/export the app).
+fn manifest_for(app: &MarketApp, version: &str) -> String {
+    serde_json::json!({
+        "id": app.id,
+        "name": app.name,
+        "version": version,
+        "platforms": app.platforms,
+        "capabilities": app.capabilities,
+        "template": app.template,
+        "kind": app.kind,
+    })
+    .to_string()
 }
 
 /// Drop a staged update that was rejected (or made irrelevant by an unpublish).
@@ -2869,6 +2898,44 @@ fn change_summary(current: &str, previous: &str) -> String {
 }
 
 /// Version history (owner or anyone allowed to open the app).
+/// GET /api/app/:id/versions/:version/export — full snapshot (source + wasm + manifest + html).
+async fn export_version(
+    State(state): State<Arc<AppState>>,
+    auth: auth::OptionalAuth,
+    Path((id, version)): Path<(String, String)>,
+) -> Json<serde_json::Value> {
+    let allowed = {
+        let market = state.market.lock().await;
+        market.iter().find(|a| a.id == id).map(|a| {
+            let is_owner = auth
+                .0
+                .as_ref()
+                .map(|u| a.owner == u.id && a.org == u.ctx)
+                .unwrap_or(false);
+            let is_admin = auth.0.as_ref().map(|u| u.role == "admin").unwrap_or(false);
+            is_owner || is_admin || a.share == "public"
+        }).unwrap_or(false)
+    };
+    if !allowed {
+        return Json(json!({ "ok": false, "error": "no_access" }));
+    }
+    let Some(v) = state.db.get_version(&id, &version).await else {
+        return Json(json!({ "ok": false, "error": "version_not_found" }));
+    };
+    Json(json!({
+        "ok": true,
+        "app_id": v.app_id,
+        "version": v.version,
+        "source": v.source,
+        "html": v.html,
+        "wasm": v.wasm,
+        "manifest": v.manifest,
+        "changelog": v.changelog,
+        "created_at": v.created_at,
+        "prompt": v.prompt,
+    }))
+}
+
 async fn list_app_versions(
     State(state): State<Arc<AppState>>,
     auth: auth::OptionalAuth,
@@ -2975,12 +3042,13 @@ async fn rollback_app(
                     app.pending_template = app.template.clone();
                     app.pending_created_at = now_secs();
                     app.pending_html = snapshot.html.clone();
-                    app.pending_wasm = None;
+                    app.pending_wasm = snapshot.wasm.clone();
                     app.pending_prompt = format!("回滚到 v{}", req.version);
                     app.review_note = "回滚版本等待审核".into();
                 } else {
                     app.html = snapshot.html.clone();
                     app.source = snapshot.source.clone();
+                    app.wasm = snapshot.wasm.clone();
                     app.version = bump_version(&app.version);
                     app.created_at = now_secs();
                     app.review_note.clear();
@@ -3001,6 +3069,8 @@ async fn rollback_app(
                     &app.pending_version,
                     &app.pending_source,
                     app.pending_html.as_deref(),
+                    app.pending_wasm.as_deref(),
+                    &manifest_for(&app, &app.pending_version),
                     &format!("回滚到 v{}（待审核）", req.version),
                     &app.pending_prompt,
                 )
@@ -3012,6 +3082,8 @@ async fn rollback_app(
                     &app.version,
                     &app.source,
                     app.html.as_deref(),
+                    app.wasm.as_deref(),
+                    &manifest_for(&app, &app.version),
                     &format!("回滚到 v{}", req.version),
                     "",
                 )
@@ -3559,6 +3631,8 @@ async fn generate_sync(
                     &app_result.pending_version,
                     &app_result.pending_source,
                     app_result.pending_html.as_deref(),
+                    app_result.pending_wasm.as_deref(),
+                    &manifest_for(&app_result, &app_result.pending_version),
                     "更新（待审核）",
                     &description,
                 )
@@ -3570,6 +3644,8 @@ async fn generate_sync(
                     &app_result.version,
                     &app_result.source,
                     app_result.html.as_deref(),
+                    app_result.wasm.as_deref(),
+                    &manifest_for(&app_result, &app_result.version),
                     "更新",
                     &description,
                 )
@@ -3581,6 +3657,8 @@ async fn generate_sync(
                     &app_result.version,
                     &app_result.source,
                     app_result.html.as_deref(),
+                    app_result.wasm.as_deref(),
+                    &manifest_for(&app_result, &app_result.version),
                     "初始版本",
                     &description,
                 )

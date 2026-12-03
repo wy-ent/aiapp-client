@@ -388,6 +388,10 @@ impl Database {
         // Version records keep the user message that produced them (conversation context).
         self.ensure_column(pool, "app_versions", "prompt", "TEXT NOT NULL DEFAULT ''")
             .await;
+        // Full snapshots: keep the compiled artifact and manifest with every version.
+        self.ensure_column(pool, "app_versions", "wasm", "TEXT").await;
+        self.ensure_column(pool, "app_versions", "manifest", "TEXT NOT NULL DEFAULT ''")
+            .await;
 
         // Admin-managed settings (enterprise SSO config, future storage keys, ...).
         // Secrets are encrypted before they reach this table.
@@ -484,17 +488,19 @@ impl Database {
             None => return,
         };
         let _ = sqlx::query(
-            r#"INSERT INTO app_versions (app_id, version, html, source, changelog, created_at, prompt)
-               VALUES (?,?,?,?,?,?,?)
+            r#"INSERT INTO app_versions (app_id, version, html, source, wasm, manifest, changelog, created_at, prompt)
+               VALUES (?,?,?,?,?,?,?,?,?)
                ON CONFLICT (app_id, version) DO UPDATE SET
-                 html=excluded.html, source=excluded.source,
-                 changelog=excluded.changelog, created_at=excluded.created_at,
-                 prompt=excluded.prompt"#,
+                 html=excluded.html, source=excluded.source, wasm=excluded.wasm,
+                 manifest=excluded.manifest, changelog=excluded.changelog,
+                 created_at=excluded.created_at, prompt=excluded.prompt"#,
         )
         .bind(&v.app_id)
         .bind(&v.version)
         .bind(&v.html)
         .bind(&v.source)
+        .bind(&v.wasm)
+        .bind(&v.manifest)
         .bind(&v.changelog)
         .bind(&v.created_at)
         .bind(&v.prompt)
@@ -509,7 +515,7 @@ impl Database {
             None => return Vec::new(),
         };
         let rows = sqlx::query(
-            "SELECT app_id, version, html, source, changelog, created_at, prompt \
+            "SELECT app_id, version, html, source, wasm, manifest, changelog, created_at, prompt \
              FROM app_versions WHERE app_id = ? ORDER BY created_at DESC, version DESC",
         )
         .bind(app_id)
@@ -522,6 +528,8 @@ impl Database {
                 version: r.try_get("version").unwrap_or_default(),
                 html: r.try_get("html").ok().flatten(),
                 source: r.try_get("source").unwrap_or_default(),
+                wasm: r.try_get("wasm").ok().flatten(),
+                manifest: r.try_get("manifest").unwrap_or_default(),
                 changelog: r.try_get("changelog").unwrap_or_default(),
                 created_at: r.try_get("created_at").unwrap_or_default(),
                 prompt: r.try_get("prompt").unwrap_or_default(),
@@ -533,7 +541,7 @@ impl Database {
     pub async fn get_version(&self, app_id: &str, version: &str) -> Option<AppVersion> {
         let pool = self.pool.as_ref()?;
         let row = sqlx::query(
-            "SELECT app_id, version, html, source, changelog, created_at, prompt \
+            "SELECT app_id, version, html, source, wasm, manifest, changelog, created_at, prompt \
              FROM app_versions WHERE app_id = ? AND version = ?",
         )
         .bind(app_id)
@@ -546,6 +554,8 @@ impl Database {
             version: row.try_get("version").unwrap_or_default(),
             html: row.try_get("html").ok().flatten(),
             source: row.try_get("source").unwrap_or_default(),
+            wasm: row.try_get("wasm").ok().flatten(),
+            manifest: row.try_get("manifest").unwrap_or_default(),
             changelog: row.try_get("changelog").unwrap_or_default(),
             created_at: row.try_get("created_at").unwrap_or_default(),
             prompt: row.try_get("prompt").unwrap_or_default(),
