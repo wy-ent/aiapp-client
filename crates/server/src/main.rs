@@ -20,6 +20,7 @@ mod config;
 mod cos;
 mod db;
 mod license;
+mod mail;
 mod moon;
 mod seed;
 mod sso;
@@ -792,6 +793,9 @@ pub async fn router() -> Router {
         telemetry,
         jobs: Arc::new(Mutex::new(jobs)),
     });
+
+    // License expiry reminders (no-op when SMTP is not configured).
+    mail::spawn_license_notifier(state.clone());
 
     // Startup pre-build: compile main.wasm for seed samples without artifacts and write them to the
     // storage backend (local directory / COS per config). The first run blocks until done (concurrent

@@ -415,6 +415,16 @@ impl Database {
         self.ensure_column(pool, "app_versions", "manifest", "TEXT NOT NULL DEFAULT ''")
             .await;
 
+        // License lifecycle notifications (deduplicated by license + event).
+        sqlx::query(self.sql(
+            r#"CREATE TABLE IF NOT EXISTS license_notifications (
+                id      TEXT PRIMARY KEY,
+                sent_at TEXT NOT NULL DEFAULT ''
+            )"#,
+        ))
+        .execute(pool)
+        .await?;
+
         // Admin-managed settings (enterprise SSO config, future storage keys, ...).
         // Secrets are encrypted before they reach this table.
         sqlx::query(self.sql(
@@ -1030,6 +1040,36 @@ impl Database {
             .await
             .ok()??;
         row.try_get("value").ok()
+    }
+
+    /// Whether a license notification was already sent.
+    pub async fn has_notification(&self, id: &str) -> bool {
+        let pool = match self.pool.as_ref() {
+            Some(p) => p,
+            None => return false,
+        };
+        sqlx::query(self.sql("SELECT 1 FROM license_notifications WHERE id = ?"))
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Mark a license notification as sent.
+    pub async fn mark_notification(&self, id: &str) {
+        let pool = match self.pool.as_ref() {
+            Some(p) => p,
+            None => return,
+        };
+        let _ = sqlx::query(self.sql(
+            "INSERT INTO license_notifications (id, sent_at) VALUES (?, ?) ON CONFLICT (id) DO NOTHING",
+        ))
+        .bind(id)
+        .bind(crate::chrono_now())
+        .execute(pool)
+        .await;
     }
 
     /// Read one admin setting (stored as-is; secrets are already encrypted by the caller).
