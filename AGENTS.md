@@ -1,6 +1,6 @@
 # Project Agents.md Guide
 
-> **Read first**: For the full project overview and commercialization (open-source/closed-source) description, see [PROJECT_DESCRIPTION.md](./PROJECT_DESCRIPTION.md) (any AI collaborator should start there).
+> **Read first**: For the full project overview, see [README.md](./README.md) (any AI collaborator should start there).
 
 This is a [MoonBit](https://docs.moonbitlang.com) project.
 

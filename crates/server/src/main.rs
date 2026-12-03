@@ -19,6 +19,7 @@ mod auth;
 mod config;
 mod cos;
 mod db;
+mod license;
 mod moon;
 mod seed;
 mod sso;
@@ -42,7 +43,23 @@ use tokio::sync::Mutex;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
 
-use aiapp_gen::{generate_source_with_prompt, write_project, GenConfig, TEMPLATES};
+use aiapp_gen::{generate_source_with_prompt, write_project, GenConfig};
+
+
+/// Start the service.
+#[tokio::main]
+async fn main() {
+    let app = router().await;
+    let cfg = config::AppConfig::from_env();
+    let addr = SocketAddr::from((cfg.host, cfg.port));
+    println!("aiapp-mb started: http://{}", addr);
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("Failed to bind port; check the HOST/PORT config");
+    axum::serve(listener, app)
+        .await
+        .expect("Service exited abnormally");
+}
 
 /// An app market entry.
 #[derive(Clone, Serialize, Deserialize)]
@@ -303,6 +320,8 @@ fn default_plan() -> String {
 #[derive(Clone)]
 struct AppState {
     workdir: PathBuf,
+    /// 运行时数据目录（license.txt 等落在这里）。
+    data_dir: PathBuf,
     market: Arc<Mutex<Vec<MarketApp>>>,
     users: Arc<AppStateUsers>,
     /// The currently active "generate app" skill prompt.
@@ -413,19 +432,6 @@ struct GenerateResponse {
     build_result: Option<String>,
     error: Option<String>,
     app: Option<MarketApp>,
-}
-
-/// Template list response.
-#[derive(Serialize)]
-struct TemplatesResponse {
-    templates: Vec<TemplateInfo>,
-}
-
-#[derive(Serialize)]
-struct TemplateInfo {
-    name: &'static str,
-    description: &'static str,
-    image: String,
 }
 
 /// Market list response.
@@ -758,6 +764,7 @@ pub async fn router() -> Router {
     let telemetry = telemetry::from_env();
     let state = Arc::new(AppState {
         workdir,
+        data_dir: cfg.data_dir.clone(),
         market,
         users,
         prompt,
@@ -814,10 +821,6 @@ pub async fn router() -> Router {
         }
     }
 
-    // Template image directory: defaults to ./templates relative to CWD, overridable via STATIC_DIR (/app/templates in containers)
-    let static_dir = cfg.static_dir.clone();
-    let serve_static = ServeDir::new(static_dir);
-
     // Built Vue web UI (`npm --prefix crates/vue/frontend run build`). When present it serves `/`;
     // otherwise the legacy embedded page stays as the market + runner.
     let _ = WEB_DIR.set(cfg.web_dir.clone());
@@ -848,7 +851,7 @@ pub async fn router() -> Router {
         .route("/legacy", get(serve_index))
         // —— Separate admin site (admin console lives on its own page, not in the user UI) ——
         .route("/admin", get(serve_admin))
-        .route("/api/templates", get(list_templates))
+        .route("/api/license", get(get_license_status))
         // —— Auth ——
         .route("/api/auth/register", post(register))
         .route("/api/auth/login", post(login))
@@ -902,6 +905,7 @@ pub async fn router() -> Router {
         // —— Admin (requires admin role) ——
         .route("/api/admin/users", get(admin_users))
         .route("/api/admin/user/toggle", post(admin_user_toggle))
+        .route("/api/admin/user/role", post(admin_user_role))
         .route("/api/admin/apps", get(admin_apps))
         .route("/api/admin/app/review", post(admin_app_review))
         .route("/api/admin/app/status", post(admin_app_status))
@@ -920,7 +924,6 @@ pub async fn router() -> Router {
         // —— Static ——
         .route("/static/sql-wasm.js", get(sql_wasm_js))
         .route("/static/sql-wasm.wasm", get(sql_wasm_wasm))
-        .nest_service("/static/templates", serve_static)
         // Unmatched non-API paths fall back to the SPA home page to avoid blank screens
         .fallback(spa_fallback);
 
@@ -1036,19 +1039,6 @@ fn no_cache_html(body: String) -> Response {
         header::HeaderValue::from_static("no-cache, no-store, must-revalidate"),
     );
     res
-}
-
-/// List available templates.
-async fn list_templates() -> Json<TemplatesResponse> {
-    let templates = TEMPLATES
-        .iter()
-        .map(|(name, description)| TemplateInfo {
-            name,
-            description,
-            image: format!("/static/templates/{}.png", name),
-        })
-        .collect();
-    Json(TemplatesResponse { templates })
 }
 
 /// Get the app market list: public apps + org-shared apps of the same org + the current user's own apps.
@@ -1365,7 +1355,7 @@ async fn app_detail(
     let my_role = auth.0.as_ref().map(|a| a.role.clone());
     let my_ctx = auth.0.as_ref().map(|a| a.ctx.clone()).unwrap_or_default();
 
-    let app = {
+    let mut app = {
         let mut market = state.market.lock().await;
         match market.iter_mut().find(|a| a.id == id) {
             Some(a) => {
@@ -1422,32 +1412,43 @@ async fn app_detail(
     state
         .telemetry
         .report("app_launch", json!({ "template": app.template }));
-    // The user message behind this app: visible to its owner and to admins (review context).
-    let can_see_prompt = (my_id.as_deref() == Some(app.owner.as_str()) && app.org == my_ctx)
-        || my_role.as_deref() == Some("admin");
-    let mut messages: Vec<String> = Vec::new();
-    let source_prompt = if can_see_prompt {
+    // Conversation history is private: only admins receive it (review context).
+    let is_admin = my_role.as_deref() == Some("admin");
+    let (latest_prompt, admin_messages) = {
         let jobs = state.jobs.lock().await;
         let mut related: Vec<&GenJob> = jobs.iter().filter(|j| j.app_id == app.id).collect();
         related.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-        messages = related
-            .iter()
-            .map(|j| j.description.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        related.last().map(|j| j.description.clone())
+        let messages = if is_admin {
+            related
+                .iter()
+                .map(|j| j.description.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (related.last().map(|j| j.description.clone()), messages)
+    };
+    let mut messages: Vec<String> = admin_messages;
+    let source_prompt = if is_admin {
+        latest_prompt.clone()
     } else {
         None
     };
+    let description_is_prompt = latest_prompt
+        .as_deref()
+        .map(|p| p.trim() == app.description.trim())
+        .unwrap_or(false);
+    // Legacy apps stored the raw chat message as the description. Hide it from everyone except
+    // admins instead of exposing private conversation text in the detail view.
+    if description_is_prompt && !is_admin {
+        app.description.clear();
+    }
     let mock_content = Some(mock_app_content(
         &app.template,
         &app.name,
         params.lang.as_deref().unwrap_or(""),
     ));
-    let description_is_prompt = source_prompt
-        .as_deref()
-        .map(|p| p.trim() == app.description.trim())
-        .unwrap_or(false);
     Json(AppDetailResponse {
         ok: true,
         app: Some(app),
@@ -2198,6 +2199,9 @@ async fn generate(
     auth: auth::AuthUser,
     Json(req): Json<GenerateRequest>,
 ) -> Json<serde_json::Value> {
+    if let Err(e) = license::gate(&state.data_dir) {
+        return Json(json!({ "ok": false, "error": e }));
+    }
     {
         let jobs = state.jobs.lock().await;
         if let Some(active) = jobs
@@ -3783,13 +3787,8 @@ async fn build_and_store_wasm(state: &Arc<AppState>, app: &MarketApp) -> bool {
     let src = if !app.source.trim().is_empty() {
         app.source.clone()
     } else {
-        match aiapp_gen::templates::get_template_source(&app.template, &app.name) {
-            Some(s) => s,
-            None => {
-                eprintln!("[seed] Sample {id}: cannot get template source, skipping pre-build");
-                return false;
-            }
-        }
+        eprintln!("[seed] Sample {id}: empty source, skipping pre-build");
+        return false;
     };
     let build_dir = state.workdir.join(format!("run_{id}"));
     let _ = std::fs::remove_dir_all(&build_dir);
@@ -4752,17 +4751,58 @@ async fn admin_prompt_reset(
     })
 }
 
-/// Start the service.
-#[tokio::main]
-async fn main() {
-    let app = router().await;
-    let cfg = config::AppConfig::from_env();
-    let addr = SocketAddr::from((cfg.host, cfg.port));
-    println!("aiapp-mb started: http://{}", addr);
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("Failed to bind port; check the HOST/PORT config");
-    axum::serve(listener, app)
-        .await
-        .expect("Service exited abnormally");
+/// `GET /api/license`：当前授权状态（只验签，不签发）。
+async fn get_license_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let s = license::status(&state.data_dir);
+    Json(json!({
+        "ok": true,
+        "enforced": license::enforced(),
+        "license": {
+            "valid": s.valid,
+            "reason": s.reason,
+            "company": s.company,
+            "sku": s.sku,
+            "seats": s.seats,
+            "expire_at": s.expire_at,
+            "features": s.features,
+        }
+    }))
 }
+
+/// `POST /api/admin/user/role`：修改用户角色（仅管理员）。
+async fn admin_user_role(
+    State(state): State<Arc<AppState>>,
+    _admin: auth::AdminUser,
+    Json(req): Json<UserRoleReq>,
+) -> Json<serde_json::Value> {
+    let role = req.role.trim();
+    if !matches!(role, "admin" | "ops" | "finance" | "support" | "user") {
+        return Json(json!({ "ok": false, "error": "未知角色" }));
+    }
+
+    let snapshot = {
+        let mut users = state.users.lock().await;
+        match users.iter_mut().find(|u| u.id == req.id) {
+            Some(u) => {
+                if u.id == "u_admin" && role != "admin" {
+                    return Json(json!({ "ok": false, "error": "内置管理员不可降级" }));
+                }
+                u.role = role.to_string();
+                u.clone()
+            }
+            None => return Json(json!({ "ok": false, "error": "用户不存在" })),
+        }
+    };
+
+    state.db.save_user(&snapshot).await;
+    Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct UserRoleReq {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    role: String,
+}
+

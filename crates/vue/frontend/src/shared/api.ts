@@ -199,7 +199,6 @@ const ROUTES = {
     `/api/app/${encodeURIComponent(id)}${lang ? `?lang=${encodeURIComponent(lang)}` : ''}`,
   wasm: (id: string) => `/api/app/${encodeURIComponent(id)}/wasm`,
   data: (id: string) => `/api/app/${encodeURIComponent(id)}/data`,
-  templates: '/api/templates',
   myApps: '/api/my-apps',
   favorites: '/api/favorites',
   favorite: '/api/favorite',

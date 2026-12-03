@@ -550,6 +550,7 @@ impl Database {
         })
     }
 
+    /// Insert or update one order (all mutable fields).
     /// All generation jobs, oldest first (bounded by the caller).
     pub async fn load_jobs(&self) -> Vec<GenJob> {
         let pool = match self.pool.as_ref() {

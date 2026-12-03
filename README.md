@@ -1,44 +1,68 @@
 <p align="right">
-  <a href="README.zh-CN.md">中文</a> | <strong>English</strong>
+  <strong>English</strong> | <a href="README.zh-CN.md">中文</a>
 </p>
 
-# aiapp-client
+# aiapp
 
-User-facing module of the aiapp ecosystem — one backend interface, one client codebase for every platform.
+> **Cross-platform AI app platform client · Say one sentence, get a working app.**
+> Repository: [https://github.com/wy-ent/aiapp-client](https://github.com/wy-ent/aiapp-client)
 
-## Architecture
+aiapp is a tool that generates applications from natural language.
+
+Describe what you need — "a table to track customer follow-ups", "a dashboard showing weekly defect rates" — and it generates an app you can open and use right away. No coding, no server setup.
+
+The result is not a code snippet. It is a complete, runnable package: double-click to open, store data, share with colleagues.
+
+It is built for people who need small tools at work but have no engineering resources: shop-floor supervisors, admin staff, sales, teachers, small business owners.
+
+---
+
+## The problem it solves
+
+Most people have a handful of "Excel barely works but it hurts" routines:
+
+- Manually merging shift reports every week, pasting until midnight
+- Customer records scattered across chat, spreadsheets and notebooks — gone when someone leaves
+- A simple intake form that IT can only deliver in three months
+
+These needs are too small for custom development and too specific for off-the-shelf software. aiapp fills that gap: **say one sentence, use it five minutes later.**
+
+---
+
+## What it does
+
+**Generate** — describe the need in plain language and get a runnable app; keep refining by conversation ("add a date filter", "auto-sum the amount"); every app is a standalone file you can export, back up, or send to someone.
+
+**Run** — the same app opens in a browser, the macOS / Windows desktop client, Android / iOS, and HarmonyOS. Car head units and TV boxes run it directly when the system is Android-based; non-Android systems will be covered later by the custom-drawn engine. Generate once, run everywhere.
+
+**Continue on another device** — a form half-filled on the desktop opens on your phone at exactly that row; a daily report board built on the laptop can be pushed to the meeting-room screen in one click. Progress, data and position travel with you — the session is migrated, not restarted.
+
+**Manage** — my apps (view, run, edit, export), a marketplace for apps others shared, and a team space for sharing inside an organization.
+
+---
+
+## How it works for a user
 
 ```
-aiapp-client
-├── crates/server         Backend: unified HTTP interface + embedded web market frontend
-├── crates/vue            PC client (browser + desktop, one UI)
-│   ├── frontend/         Vue 3 + Vite (HostApi bridge / API client / Pinia / i18n / layouts)
-│   └── src-tauri/        Tauri 2 shell: one native window per app, `aiapp://` web hand-off
-├── mobile/               Native mobile
-│   ├── ios/              SwiftUI app (Model / Views / Bridge) + AiappHostBridge (C-ABI)
-│   ├── android/          Jetpack Compose app (data / ui / bridge) + AiappHostBridge (JNI)
-│   └── include/          C-ABI header
-├── crates/aiapp-host     CLI runtime (inspect / validate / debug .aiapp packages)
-└── cmd/ + moon.mod       MoonBit source code for generated apps
+Describe the need in one sentence
+      ↓
+Generate the app (UI and logic written automatically)
+      ↓
+Open it in the client and try it
+      ↓
+Keep talking until satisfied
+      ↓
+Export as a standalone app, or share with colleagues
 ```
 
-Layering rules:
+Three steps: **say it, try it, use it.**
 
-- **One backend interface**: every client (web, desktop, mobile) calls the `/api/*` routes of `crates/server`.
-- **Web is one codebase**: Vue 3 + Element Plus in the browser; desktop ships native shells
-  built with Tauri 2 (Vue 3 + system WebView); app runtime area hosts HTML apps inside a sandboxed iframe with `script-src 'none'`.
-  Native shells (SwiftUI / WinUI 3) are an optional fallback for deep system integration.
-- **Native mobile**: SwiftUI (iOS) / Jetpack Compose (Android) reuse the same backend interface and the
-  same HostApi contract (storage / notification / log / platform). App content runs in a WKWebView /
-  WebView hosting the shared renderer; local `.aiapp` packages go through `aiapp-host-bridge`
-  (Rust runtime, C-ABI / JNI).
-- **Runtime data outside the code**: SQLite, WASM artifacts and build projects all live under `DATA_DIR`
-  (default `./data`, git-ignored). The source tree stays read-only; deployments mount that one directory.
+---
 
 ## Quick Start
 
 ```bash
-# 1. Start the backend (unified interface + web market) → http://localhost:8080
+# 1. Backend (unified API + web marketplace) → http://localhost:8080
 #    Default admin: admin / admin123
 cargo run -p aiapp-server
 ```
@@ -59,21 +83,13 @@ npm run dev      # native window; every app opens in its own window
 npm run build    # bundle (.app / .msi) — install it to register the aiapp:// scheme
 ```
 
-The web market can start an installed desktop app: “Open in desktop app” fires
-`aiapp://open?app=<id>&backend=<url>`, which opens (or focuses) that app's native window.
-The scheme only resolves from a **bundled** client, not from `npm run dev`.
-
 ```bash
 # 4. Native mobile
 # iOS: create an App target in Xcode and add the sources under mobile/ios/AiappClient
-#      (link libaiapp_host_bridge when running local packages offline)
-# Android: open mobile/android in Android Studio (generates the Gradle wrapper on first sync)
 cd mobile/android && ./gradlew :app:assembleDebug
 ```
 
-The same `frontend/` can also be served statically (pure web mode); `bridge.ts` then uses the browser adapter.
-
-### Docker Compose
+Docker Compose:
 
 ```bash
 docker compose up -d
@@ -85,20 +101,63 @@ docker compose up -d
 - [MoonBit toolchain](https://docs.moonbitlang.com) (auto-installed on first run)
 - SQLite (default, zero config) or PostgreSQL (set `DATABASE_URL`)
 
+---
+
+## Technical overview
+
+### App package
+
+Generated output is a self-contained single-file app (an `.aiapp` package with an `aiapp.json` manifest plus the app code). Typically a few KB to tens of KB, with no external CDN and no backend required to run.
+
+### Runtime
+
+Apps are hosted by a container: system WebView on desktop, native WebView on mobile, a plain browser tab on web. The container supplies storage, notifications and other base capabilities; the app only cares about UI and logic.
+
+### Generation pipeline
+
+Natural language → generated project source → compile → package into an app bundle. Core language is MoonBit; the host container is Rust.
+
+### Layout
+
+```
+aiapp-client
+├── crates/server         Backend: unified HTTP interface + embedded web market frontend
+├── crates/vue            PC client (browser + desktop, one UI)
+│   ├── frontend/         Vue 3 + Vite (HostApi bridge / API client / Pinia / i18n / layouts)
+│   └── src-tauri/        Tauri 2 shell: one native window per app, `aiapp://` web hand-off
+├── mobile/               Native mobile
+│   ├── ios/              SwiftUI app (Model / Views / Bridge) + AiappHostBridge (C-ABI)
+│   ├── android/          Jetpack Compose app (data / ui / bridge) + AiappHostBridge (JNI)
+│   └── include/          C-ABI header
+├── crates/aiapp-host     CLI runtime (inspect / validate / debug .aiapp packages)
+└── cmd/ + moon.mod       MoonBit source code for generated apps
+```
+
+Layering rules:
+
+- **One backend interface**: every client (web, desktop, mobile) calls the `/api/*` routes of `crates/server`.
+- **Web is one codebase**: Vue 3 + Element Plus in the browser; desktop ships native shells built with Tauri 2 (Vue 3 + system WebView); app runtime area hosts HTML apps inside a sandboxed iframe.
+- **Native mobile**: SwiftUI (iOS) / Jetpack Compose (Android) reuse the same backend interface and the same HostApi contract (storage / notification / log / platform).
+- **Runtime data outside the code**: SQLite, WASM artifacts and build projects all live under `DATA_DIR` (default `./data`, git-ignored). The source tree stays read-only; deployments mount that one directory.
+
+---
+
 ## Configuration
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HOST` | `0.0.0.0` | Listen address |
 | `PORT` | `8080` | Listen port |
-| `DATA_DIR` | `./data` | Runtime data dir (database / artifacts / build projects); point it at a mounted volume when deployed |
+| `DATA_DIR` | `./data` | Runtime data dir (database / artifacts / build projects) |
 | `DATABASE_URL` | `sqlite://<DATA_DIR>/aiapp.db` | Database connection |
-| `AUTH_SECRET` | — | JWT signing secret (required in production); also encrypts the SSO client secret |
-| `PUBLIC_BASE_URL` | — | Public base URL (SSO callback, share links); required behind a reverse proxy |
+| `AUTH_SECRET` | — | JWT signing secret (required in production) |
+| `PUBLIC_BASE_URL` | — | Public base URL (SSO callback, share links) |
 | `ADMIN_PASSWORD` | `admin123` | Default admin password (change in production) |
 | `STORAGE_BACKEND` | `local` | Artifact storage: `local`, `cos`, `oss` |
 | `STORAGE_LOCAL_ROOT` | `<DATA_DIR>/storage` | Artifact root for the `local` backend |
-| `STATIC_DIR` | `./templates` | Market template thumbnails (image path `/app/templates` in containers) |
+| `AIAPP_LICENSE` | — | License token (or place `license.txt` in `DATA_DIR`) |
+| `AIAPP_LICENSE_PUBKEY` | — | Ed25519 public key used to verify the license |
+| `AIAPP_ENFORCE_LICENSE` | `false` | When `true`, generation requires a valid license |
 
 ## Dependencies
 
@@ -108,9 +167,25 @@ This project depends on crates from [aiapp-lib](https://github.com/wy-ent/aiapp-
 - `aiapp-build` — WASM build toolchain
 - `aiapp-format` — `.aiapp` package format
 - `aiapp-engine` — WASM runtime
-- `aiapp-render` — rendering layer + HostApi contract (mirrored 1:1 by `bridge.ts`, iOS
-  `WebAppBridge.swift` and Android `WebAppBridge.kt`)
+- `aiapp-render` — rendering layer + HostApi contract (mirrored 1:1 by `bridge.ts`, iOS `WebAppBridge.swift` and Android `WebAppBridge.kt`)
+
+## Status
+
+The project is at the **prototype** stage; the core pipeline works end to end:
+
+- ✅ Natural-language generation with directly runnable output
+- ✅ Web and desktop clients
+- ✅ Marketplace, my apps, team space
+- ✅ App package format and validation
+- 🚧 Mobile adaptation in progress
+- 🚧 Generation quality still being improved
+
+The current goal is to **validate that "one sentence is enough to build a usable tool" actually holds** — not to be feature-complete.
+
+## Contributing
+
+Issues and pull requests are welcome. Please describe the scenario you are targeting — real use cases drive this project more than feature lists.
 
 ## License
 
-Apache-2.0
+Apache-2.0. Copyright (c) 2026 成都无影网络有限公司. See `LICENSE` and `NOTICE`.

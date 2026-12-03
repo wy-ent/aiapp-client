@@ -41,9 +41,6 @@ pub struct AppConfig {
     pub storage_backend: String,
     /// Root directory for the `local` backend, default `<DATA_DIR>/storage`.
     pub storage_local_root: PathBuf,
-    /// Frontend static-asset directory (template thumbnails, etc.), overridable at runtime via `STATIC_DIR`,
-    /// defaulting to `./templates` relative to the current working directory.
-    pub static_dir: PathBuf,
 
     /// Built Vue frontend directory (`WEB_DIR`). When it contains `index.html`, the web UI is served
     /// from it at `/`; otherwise the legacy embedded page (`index.html`) is used.
@@ -117,10 +114,6 @@ impl AppConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("storage"));
 
-        let static_dir = std::env::var("STATIC_DIR")
-            .map(|s| PathBuf::from(s.trim().to_string()))
-            .unwrap_or_else(|_| PathBuf::from("templates"));
-
         // Vue build output: `npm --prefix crates/vue/frontend run build` produces `dist/`.
         // Missing build → the legacy embedded page keeps serving the market/runner.
         let web_dir = std::env::var("WEB_DIR")
@@ -146,8 +139,8 @@ impl AppConfig {
         let env_opt = |k: &str| std::env::var(k).ok().filter(|s| !s.trim().is_empty());
 
         // JWT secret: must be explicitly configured in production, otherwise use an insecure default and warn
-        let auth_secret = env_opt("AUTH_SECRET")
-            .unwrap_or_else(|| "dev-insecure-secret-change-me".to_string());
+        let auth_secret =
+            env_opt("AUTH_SECRET").unwrap_or_else(|| "dev-insecure-secret-change-me".to_string());
         if auth_secret == "dev-insecure-secret-change-me" {
             eprintln!(
                 "[auth] Warning: AUTH_SECRET is not set; using an insecure default. In production, configure a strong random secret via the environment variable."
@@ -176,7 +169,6 @@ impl AppConfig {
             data_dir,
             storage_backend,
             storage_local_root,
-            static_dir,
             web_dir,
             auth_secret,
             admin_username,

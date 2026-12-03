@@ -30,7 +30,7 @@ import {
   ElTag,
 } from 'element-plus';
 import 'element-plus/dist/index.css';
-import { useAppStore, type SortMode, type TabKey } from '../stores/app';
+import { useAppStore, type ChatDraft, type SortMode, type TabKey } from '../stores/app';
 import type { GenJob, MarketApp } from '../shared/api';
 import type { Lang } from '../i18n';
 import { resetAppDockIcon } from '../shared/desktop';
@@ -117,9 +117,19 @@ function categoryLabel(id?: string) {
   return id && (CATEGORY_IDS as readonly string[]).includes(id) ? t(`cat_${id}`) : id || t('cat_other');
 }
 
-/** Broad intent detection: in the create tab most messages are app ideas. */
+/** Broad intent detection for app creation. */
 const CREATE_INTENT =
   /(做|创建|生成|开发|写|帮我|想要|需要|应用|小程序|app|工具|系统|页面|助手|计算器|记账|账单|待办|清单|打卡|游戏|播放|管理|统计|提醒|图片|照片)/i;
+
+/** Operating an existing app (open / use / list / favorite), not creating a new one. */
+const OPERATE_INTENT =
+  /(打开|运行|启动|使用|查看|列出|显示|收藏|取消收藏|删除|卸载|切换到|进入|记一笔|打卡|记录一下|看看|我的应用|我收藏)/;
+
+function looksLikeOperateIntent(text: string) {
+  const value = text.trim();
+  // A creation request can contain words like “打开/查看”; the create verb wins.
+  return OPERATE_INTENT.test(value) && !/(做|创建|生成|开发|写一)/.test(value);
+}
 
 /** Feature options derived from the idea text and the chosen category. */
 const FEATURE_RULES: { test: RegExp; options: string[] }[] = [
@@ -176,6 +186,71 @@ function resetCreate() {
   deployDatabase.value = '';
 }
 
+/** Save the in-progress create options with the active conversation. */
+function persistCreateDraft() {
+  if (createStage.value !== 'options') {
+    store.setActiveDraft(null);
+    return;
+  }
+  const draft: ChatDraft = {
+    idea: createIdea.value,
+    stage: 'options',
+    category: createCategory.value,
+    features: [...createFeatures.value],
+    share: share.value,
+    standalone: standalone.value,
+    deployDomain: deployDomain.value,
+    deployDatabase: deployDatabase.value,
+  };
+  store.setActiveDraft(draft);
+}
+
+/** Restore the create options that belong to the active conversation. */
+function restoreCreateDraft() {
+  const draft = store.getActiveDraft() as ChatDraft | null;
+  if (!draft || draft.stage !== 'options') {
+    resetCreate();
+    return;
+  }
+  createIdea.value = draft.idea || '';
+  createStage.value = 'options';
+  createCategory.value = draft.category || '';
+  createFeatures.value = [...(draft.features || [])];
+  share.value = draft.share || 'private';
+  standalone.value = !!draft.standalone;
+  deployDomain.value = draft.deployDomain || '';
+  deployDatabase.value = draft.deployDatabase || '';
+}
+
+/** Leave create mode and clear its saved draft. */
+function cancelCreate() {
+  resetCreate();
+  store.setActiveDraft(null);
+}
+
+watch(
+  () => [
+    createStage.value,
+    createIdea.value,
+    createCategory.value,
+    createFeatures.value.slice(),
+    share.value,
+    standalone.value,
+    deployDomain.value,
+    deployDatabase.value,
+  ],
+  () => persistCreateDraft(),
+  { deep: true },
+);
+
+watch(
+  () => store.activeChatId,
+  () => {
+    restoreCreateDraft();
+    scrollChat();
+  },
+);
+
 function toggleFeature(feature: string) {
   const set = new Set(createFeatures.value);
   if (set.has(feature)) set.delete(feature);
@@ -228,7 +303,7 @@ async function submitGenerate() {
     store.pushChatMessage({ role: 'assistant', content: t('create_started') });
     deployDomain.value = '';
     deployDatabase.value = '';
-    resetCreate();
+    cancelCreate();
     scrollChat();
   }
 }
@@ -325,8 +400,11 @@ function submitChat() {
   if (!text) return;
   chatText.value = '';
 
+  const operate = looksLikeOperateIntent(text);
+  if (operate) cancelCreate();
+
   // Already refining an app idea: every further message extends the description.
-  if (createStage.value === 'options') {
+  if (!operate && createStage.value === 'options') {
     createIdea.value = [createIdea.value, text].filter(Boolean).join('\n');
     store.pushChatMessage({ role: 'user', content: text });
     store.pushChatMessage({ role: 'assistant', content: t('create_refine_ack') });
@@ -334,7 +412,7 @@ function submitChat() {
     return;
   }
 
-  if (looksLikeCreateIntent(text)) {
+  if (!operate && looksLikeCreateIntent(text)) {
     createIdea.value = text;
     createStage.value = 'options';
     createCategory.value = '';
@@ -350,7 +428,10 @@ function submitChat() {
 
   if (!store.user) {
     store.pushChatMessage({ role: 'user', content: text });
-    store.pushChatMessage({ role: 'assistant', content: t('login_required') });
+    store.pushChatMessage({
+      role: 'assistant',
+      content: operate ? t('login_to_use') : t('login_required'),
+    });
     scrollChat();
     return;
   }
@@ -370,15 +451,17 @@ function fmtChatTime(ts: number) {
 }
 
 function startNewChat() {
+  persistCreateDraft();
   store.newChat();
-  resetCreate();
+  cancelCreate();
   chatText.value = '';
   scrollChat();
 }
 
 function openChatSession(id: string) {
+  persistCreateDraft();
   store.selectChat(id);
-  resetCreate();
+  restoreCreateDraft();
   scrollChat();
 }
 
@@ -393,7 +476,7 @@ async function removeChatSession(id: string) {
     return;
   }
   store.deleteChat(id);
-  resetCreate();
+  restoreCreateDraft();
 }
 
 const chatExamples = computed(() => [
@@ -401,6 +484,18 @@ const chatExamples = computed(() => [
   t('example_cropper'),
   t('example_todo'),
 ]);
+
+/** Hints for using existing apps, not creating new ones. */
+const operateExamples = computed(() => {
+  const named = store.myApps
+    .slice(0, 2)
+    .map((a) => a.name)
+    .filter(Boolean)
+    .map((name) => t('example_open_named', { name }));
+  const list = named.length ? named : [t('example_open_any')];
+  list.push(t('example_open_list'), t('example_favorites'));
+  return [...new Set(list)].slice(0, 4);
+});
 
 function useExample(text: string) {
   chatText.value = text;
@@ -452,6 +547,7 @@ async function switchWorkspace(id: string) {
   }
   const name = id ? store.orgs.find((o) => o.id === id)?.name || id : t('personal_space');
   ElMessage.success(t('workspace_switched', { name }));
+  restoreCreateDraft();
 }
 
 const orgOpen = ref(false);
@@ -841,16 +937,33 @@ onBeforeUnmount(() => {
               >
                 <h3>{{ t('chat_intro_title') }}</h3>
                 <p>{{ t('chat_intro_sub') }}</p>
-                <div class="chat-examples">
-                  <button
-                    v-for="ex in chatExamples"
-                    :key="ex"
-                    type="button"
-                    class="example-chip"
-                    @click="useExample(ex)"
-                  >
-                    {{ ex }}
-                  </button>
+                <div class="example-group">
+                  <div class="example-title">{{ t('example_group_create') }}</div>
+                  <div class="chat-examples">
+                    <button
+                      v-for="ex in chatExamples"
+                      :key="ex"
+                      type="button"
+                      class="example-chip"
+                      @click="useExample(ex)"
+                    >
+                      {{ ex }}
+                    </button>
+                  </div>
+                </div>
+                <div class="example-group">
+                  <div class="example-title">{{ t('example_group_operate') }}</div>
+                  <div class="chat-examples">
+                    <button
+                      v-for="ex in operateExamples"
+                      :key="ex"
+                      type="button"
+                      class="example-chip"
+                      @click="useExample(ex)"
+                    >
+                      {{ ex }}
+                    </button>
+                  </div>
                 </div>
               </div>
               <div
@@ -919,7 +1032,7 @@ onBeforeUnmount(() => {
                   >
                     {{ store.activeJob ? t('job_generating') : t('generate') }}
                   </el-button>
-                  <el-button size="small" text @click="resetCreate">{{ t('create_reset') }}</el-button>
+                  <el-button size="small" text @click="cancelCreate">{{ t('create_reset') }}</el-button>
                 </div>
 
                 <div class="create-row">
@@ -1388,8 +1501,9 @@ onBeforeUnmount(() => {
           <b>{{ categoryLabel(store.detail.app.category) }} · {{ store.detail.app.kind }}</b>
         </div>
         <div class="detail-row">
-          <span>{{ store.detail.description_is_prompt ? t('requirement_text') : t('app_intro') }}</span>
-          <p>{{ store.detail.app.description || '—' }}</p>
+          <span>{{ t('app_intro') }}</span>
+          <p v-if="store.detail.app.description">{{ store.detail.app.description }}</p>
+          <p v-else class="detail-empty">{{ t('legacy_no_intro') }}</p>
         </div>
         <div class="detail-row">
           <span>{{ t('app_status') }}</span>
@@ -1406,16 +1520,6 @@ onBeforeUnmount(() => {
         <div class="detail-row">
           <span>{{ t('app_created') }}</span>
           <b>{{ store.detail.app.created_at }}</b>
-        </div>
-        <div v-if="store.detail.messages && store.detail.messages.length" class="detail-row">
-          <span>{{ t('user_messages') }}</span>
-          <ol class="detail-messages">
-            <li v-for="(m, i) in store.detail.messages" :key="i">{{ m }}</li>
-          </ol>
-        </div>
-        <div v-else-if="store.detail.source_prompt" class="detail-row">
-          <span>{{ t('user_message') }}</span>
-          <p class="detail-prompt">{{ store.detail.source_prompt }}</p>
         </div>
       </div>
     </el-drawer>
@@ -1805,6 +1909,16 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.example-group {
+  margin-top: 12px;
+}
+
+.example-title {
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: #9ca3af;
 }
 
 .example-chip {
@@ -2436,6 +2550,10 @@ onBeforeUnmount(() => {
   white-space: pre-wrap;
   word-break: break-word;
   line-height: 1.5;
+}
+
+.detail-empty {
+  color: #9ca3af;
 }
 
 .detail-messages {

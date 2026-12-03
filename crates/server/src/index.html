@@ -3510,9 +3510,6 @@ function openStandalone() {
   if (standaloneId) { renderStandalone(standaloneId); return; }
   renderTaskbar();
   await loadSession();
-  const tres = await fetch('/api/templates');
-  const tdata = await tres.json();
-  templates = tdata.templates || [];
   populateCategorySelects();
   loadMarket();
   loadMyApps();

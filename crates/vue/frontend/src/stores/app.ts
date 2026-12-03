@@ -59,12 +59,25 @@ export interface ChatMessage {
 }
 
 /** One conversation in the chat history list. */
+/** In-progress create options for one conversation (so switching chats restores them). */
+export interface ChatDraft {
+  idea: string;
+  stage: 'idle' | 'options';
+  category: string;
+  features: string[];
+  share: string;
+  standalone: boolean;
+  deployDomain: string;
+  deployDatabase: string;
+}
+
 export interface ChatSession {
   id: string;
   title: string;
   messages: ChatMessage[];
   created_at: number;
   updated_at: number;
+  draft?: ChatDraft | null;
 }
 
 export type TabKey = 'desktop' | 'store' | 'settings' | 'chat';
@@ -581,6 +594,7 @@ export const useAppStore = defineStore('app', () => {
       messages: [],
       created_at: now,
       updated_at: now,
+      draft: null,
     };
   }
 
@@ -598,6 +612,20 @@ export const useAppStore = defineStore('app', () => {
     return first ? Array.from(first.content.trim()).slice(0, 30).join('') : '';
   }
 
+  function normalizeDraft(raw: any): ChatDraft | null {
+    if (!raw || typeof raw !== 'object') return null;
+    return {
+      idea: String(raw.idea || ''),
+      stage: raw.stage === 'options' ? 'options' : 'idle',
+      category: String(raw.category || ''),
+      features: Array.isArray(raw.features) ? raw.features.map(String).slice(0, 20) : [],
+      share: String(raw.share || 'private'),
+      standalone: !!raw.standalone,
+      deployDomain: String(raw.deployDomain || ''),
+      deployDatabase: String(raw.deployDatabase || ''),
+    };
+  }
+
   function normalizeSession(raw: any): ChatSession {
     const now = Date.now();
     return {
@@ -606,7 +634,19 @@ export const useAppStore = defineStore('app', () => {
       messages: Array.isArray(raw?.messages) ? raw.messages.slice(-200) : [],
       created_at: Number(raw?.created_at) || now,
       updated_at: Number(raw?.updated_at) || now,
+      draft: normalizeDraft(raw?.draft),
     };
+  }
+
+  function getActiveDraft(): ChatDraft | null {
+    return activeChatSession()?.draft || null;
+  }
+
+  function setActiveDraft(draft: ChatDraft | null) {
+    const session = activeChatSession();
+    if (!session) return;
+    session.draft = draft;
+    void saveChatHistory();
   }
 
   function ensureChatSession() {
@@ -711,6 +751,7 @@ export const useAppStore = defineStore('app', () => {
       // Keep one empty conversation instead of leaving the list empty.
       session.messages = [];
       session.title = '';
+      session.draft = null;
       session.updated_at = Date.now();
       chatMessages.value = session.messages;
       void saveChatHistory();
@@ -1657,6 +1698,8 @@ export const useAppStore = defineStore('app', () => {
     newChat,
     selectChat,
     deleteChat,
+    getActiveDraft,
+    setActiveDraft,
     open,
     openLegacy,
     dispatchAction,

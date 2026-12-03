@@ -46,14 +46,12 @@ ENV MOON_HOME=/data/moon
 
 WORKDIR /app
 COPY --from=builder /build/target/release/aiapp-server /app/bin/aiapp-server
-COPY --from=builder /build/crates/server/src/templates /app/templates
 COPY --from=web /web/dist /app/web
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 
 # Runtime configuration defaults (overridable via environment variables)
 ENV HOST=0.0.0.0
 ENV PORT=8080
-ENV STATIC_DIR=/app/templates
 # Built Vue web UI served at `/` (create + run + market).
 ENV WEB_DIR=/app/web
 # All mutable state (SQLite database + artifact storage + build projects) lives under DATA_DIR,

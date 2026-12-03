@@ -216,9 +216,9 @@ mobile/android/
 - **我的应用**（`/api/my-apps`）：返回「我创建 + 我启动过」的应用，附 `mine` 布尔标记。前端据此渲染：自己创建的显示更新/发布/分享/删除；仅启动过的显示「🗑 卸载」。
 - **卸载**（`POST /api/uninstall`，需登录）：从当前用户的 `installed` 移除该应用并落库（不在「我的应用」中则报错）。前端卸载成功后同步清理本机数据——浏览器 SQLite 中该 `app_id` 的全部记录、IndexedDB 键 `tv_<id>`（影音片单）、localStorage `mem_best`（记忆翻牌纪录）；确认弹窗明确提示数据不可恢复、可先备份。
 
-### 遥测上报（为 Pro 分成 / 计费预留）
+### 遥测上报
 
-开源侧（企业部署）只负责**产生匿名使用事件**并上报闭源 Pro 服务（`telemetry.rs`，`POST {PRO}/v1/telemetry`），不接触企业隐私数据；字段用 versioned schema（`docs/telemetry.schema.v1.md`）约定。上报失败静默，不影响主流程。
+企业部署侧只负责**产生匿名使用事件**并上报 Pro 服务（`telemetry.rs`，`POST {PRO}/v1/telemetry`），不接触企业隐私数据；字段用 versioned schema（`docs/telemetry.schema.v1.md`）约定。上报失败静默，不影响主流程。
 
 ## aiapp-format / aiapp-engine / aiapp-host / aiapp-host-bridge（Phase 2 开源部分）
 
@@ -311,7 +311,7 @@ key 约定：`apps/{id}/main.wasm` 等。
 
 ## 后续演进
 
-- 真实 OpenAI 兼容后端接入（`AIAPP_BACKEND=openai` 预留，需打通 aiapp-gen 的 openai 路径到 web 生成流；当前真实生成走闭源 Pro `aiapp-gen-pro` + `aiapp-pro-server`）。
+- 真实 OpenAI 兼容后端接入（`AIAPP_BACKEND=openai` 预留，需打通 aiapp-gen 的 openai 路径到 web 生成流；当前真实生成走 Pro 服务 `aiapp-gen-pro` + `aiapp-pro-server`）。
 - 阿里云 OSS 存储后端接入（COS 已完成）。
 - 宿主 App（iOS/Android）：`aiapp-host-bridge`（C-ABI）已就绪，复用本后端 API 拉取 `.aiapp` 包，在端侧实现同一套 WIT 宿主能力（`aiapp-host` 桌面版为参考实现）；待端侧工程（Swift / Kotlin 脚手架）接入。
 - 独立 App 生成（Phase 3）：`aiapp pack` 已落地 Capacitor（移动）壳工程生成 + 品牌定制；后续可直接跑 `npx cap build android` 产出安装包。桌面客户端为原生工程（Xcode / WinUI 3 项目，由 `aiapp pack` 生成）自行签名发布。

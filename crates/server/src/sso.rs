@@ -173,7 +173,8 @@ pub async fn load_config(state: &AppState) -> SsoConfig {
     };
     let stored_secret = state.db.get_setting(SECRET_KEY).await;
     let secret = match stored_secret {
-        Some(encrypted) => decrypt_secret(&state.auth_secret, &encrypted).unwrap_or_else(|| cfg.client_secret.clone()),
+        Some(encrypted) => decrypt_secret(&state.auth_secret, &encrypted)
+            .unwrap_or_else(|| cfg.client_secret.clone()),
         None => cfg.client_secret.clone(),
     };
     if secret.trim().is_empty() {
@@ -194,18 +195,20 @@ fn master_key(auth_secret: &str) -> [u8; 32] {
     key
 }
 
-fn encrypt_secret(auth_secret: &str, plain: &str) -> Option<String> {
+pub(crate) fn encrypt_secret(auth_secret: &str, plain: &str) -> Option<String> {
     let key = master_key(auth_secret);
     let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
     let mut nonce = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let ciphertext = cipher.encrypt(Nonce::from_slice(&nonce), plain.as_bytes()).ok()?;
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), plain.as_bytes())
+        .ok()?;
     let mut blob = nonce.to_vec();
     blob.extend_from_slice(&ciphertext);
     Some(format!("v1:{}", STANDARD.encode(blob)))
 }
 
-fn decrypt_secret(auth_secret: &str, stored: &str) -> Option<String> {
+pub(crate) fn decrypt_secret(auth_secret: &str, stored: &str) -> Option<String> {
     let b64 = stored.strip_prefix("v1:")?;
     let blob = STANDARD.decode(b64).ok()?;
     if blob.len() <= 12 {
@@ -213,7 +216,9 @@ fn decrypt_secret(auth_secret: &str, stored: &str) -> Option<String> {
     }
     let key = master_key(auth_secret);
     let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
-    let plain = cipher.decrypt(Nonce::from_slice(&blob[..12]), &blob[12..]).ok()?;
+    let plain = cipher
+        .decrypt(Nonce::from_slice(&blob[..12]), &blob[12..])
+        .ok()?;
     String::from_utf8(plain).ok()
 }
 
@@ -261,7 +266,8 @@ async fn discover(issuer: &str) -> Result<Endpoints, String> {
     let endpoints = Endpoints {
         authorization_endpoint: str_at("authorization_endpoint")
             .ok_or("discovery document has no authorization_endpoint")?,
-        token_endpoint: str_at("token_endpoint").ok_or("discovery document has no token_endpoint")?,
+        token_endpoint: str_at("token_endpoint")
+            .ok_or("discovery document has no token_endpoint")?,
         userinfo_endpoint: str_at("userinfo_endpoint"),
     };
     *cache.lock().await = Some((issuer.to_string(), Instant::now(), endpoints.clone()));
@@ -385,9 +391,7 @@ fn redirect_response(location: &str, cookies: &[String]) -> Response {
 
 fn session_cookie(token: &str, secure: bool) -> String {
     let secure = if secure { "; Secure" } else { "" };
-    format!(
-        "aiapp_token={token}; HttpOnly; Path=/; Max-Age={TOKEN_TTL}; SameSite=Lax{secure}"
-    )
+    format!("aiapp_token={token}; HttpOnly; Path=/; Max-Age={TOKEN_TTL}; SameSite=Lax{secure}")
 }
 
 fn error_redirect(code: &str) -> Response {
@@ -703,7 +707,11 @@ pub async fn callback(
             let created = AppUser {
                 id: id.clone(),
                 name: display.clone(),
-                role: if wants_admin { "admin".into() } else { cfg.default_role.clone() },
+                role: if wants_admin {
+                    "admin".into()
+                } else {
+                    cfg.default_role.clone()
+                },
                 status: "active".into(),
                 apps_generated: 0,
                 launches: 0,

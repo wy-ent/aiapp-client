@@ -1,7 +1,7 @@
 # Telemetry Schema v1 — Anonymous Event Reporting Contract
 
-> A unified, anonymous event contract reserved for incentives / ad revenue share / billing.
-> The open-source side (enterprise local admin) only **produces** events and anonymously reports them to the closed-source Pro service;
+> A unified, anonymous event contract for usage statistics.
+> The enterprise deployment side only **produces** events and anonymously reports them to the Pro service;
 > the closed-source side `aiapp-saas` receives and aggregates them, generating statistics and share/billing bills.
 > Both sides evolve independently: **this file is the single source of truth**, and changes require bumping `schema_version`.
 
@@ -48,7 +48,7 @@
 
 - `POST /v1/telemetry`: lenient parsing (unrecognized types counted as `unknown`), counts aggregated by `type`,
   retains the most recent events (in-memory MVP, cap 10k entries; production uses a database / message queue).
-- `GET /v1/saas/stats`: returns `{ counts, events }` for the closed-source operations dashboard.
+- `GET /v1/saas/stats`: returns `{ counts, events }` for the operations dashboard.
 - Event authenticity is not validated (the open-source side is trusted); for safety, rate limiting can be applied at the gateway layer.
 
 ## Evolution Rules

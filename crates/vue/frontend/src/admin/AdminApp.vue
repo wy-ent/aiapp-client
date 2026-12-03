@@ -92,14 +92,26 @@ const CATEGORIES: [string, string][] = [
   ['other', '其他'],
 ];
 
-const menus = [
-  { key: 'stats', label: '概览' },
-  { key: 'apps', label: '应用审核' },
-  { key: 'users', label: '用户管理' },
-  { key: 'alerts', label: '内容预警' },
-  { key: 'prompt', label: '生成提示词' },
-  { key: 'sso', label: '企业登录' },
-] as const;
+type StaffRole = 'admin' | 'ops' | 'finance' | 'support';
+
+const STAFF_ROLES: StaffRole[] = ['admin', 'ops', 'finance', 'support'];
+
+interface MenuItem {
+  key: 'stats' | 'subscribe' | 'users' | 'apps' | 'alerts' | 'prompt' | 'sso';
+  label: string;
+  roles: StaffRole[];
+}
+
+/** 菜单即权限：每个角色只看到自己职责内的入口。 */
+const menus: MenuItem[] = [
+  { key: 'stats', label: '概览', roles: ['admin', 'ops', 'finance', 'support'] },
+  { key: 'subscribe', label: '订阅', roles: ['admin', 'finance'] },
+  { key: 'users', label: '人员管理', roles: ['admin', 'ops'] },
+  { key: 'apps', label: '应用审核', roles: ['admin', 'ops'] },
+  { key: 'alerts', label: '内容预警', roles: ['admin', 'ops'] },
+  { key: 'prompt', label: '生成提示词', roles: ['admin'] },
+  { key: 'sso', label: '企业登录', roles: ['admin'] },
+];
 
 const me = ref<AdminUser | null>(null);
 const loginOpen = ref(false);
@@ -108,6 +120,27 @@ const loginError = ref('');
 const loginForm = reactive({ username: '', password: '' });
 
 const panel = ref<(typeof menus)[number]['key']>('stats');
+
+const myRole = computed<StaffRole>(() => {
+  const r = (me.value?.role || 'admin') as StaffRole;
+  return STAFF_ROLES.includes(r) ? r : 'support';
+});
+
+const visibleMenus = computed(() => menus.filter((m) => m.roles.includes(myRole.value)));
+
+/** 订阅入口：指向商业化站点（开源版不包含计价与签发逻辑）。 */
+const SUBSCRIBE_URL =
+  (import.meta as any).env?.VITE_SUBSCRIBE_URL || 'http://127.0.0.1:8090/pricing';
+
+function openSubscribe() {
+  window.open(SUBSCRIBE_URL, '_blank');
+}
+
+function ensurePanelVisible() {
+  if (!visibleMenus.value.some((m) => m.key === panel.value)) {
+    panel.value = visibleMenus.value[0]?.key || 'stats';
+  }
+}
 
 const stats = ref<Stats | null>(null);
 const apps = ref<AdminApp[]>([]);
@@ -241,6 +274,19 @@ async function loadSso() {
   assignSso(d.config);
 }
 
+async function setRole(row: AdminUser, role: string) {
+  const d = await api<{ ok: boolean; error?: string }>('/api/admin/user/role', 'POST', {
+    id: row.id,
+    role,
+  });
+  if (!d.ok) {
+    ElMessage.error(d.error || '修改失败');
+    return;
+  }
+  row.role = role;
+  ElMessage.success('角色已更新');
+}
+
 async function loadPanel() {
   try {
     if (panel.value === 'stats') await loadStats();
@@ -262,9 +308,10 @@ function setPanel(key: (typeof menus)[number]['key']) {
 async function init() {
   try {
     const d = await api<{ ok: boolean; user?: AdminUser }>('/api/auth/me');
-    if (d.user && d.user.role === 'admin') {
+    if (d.user && STAFF_ROLES.includes(d.user.role as StaffRole)) {
       me.value = d.user;
       loginOpen.value = false;
+      ensurePanelVisible();
       await loadPanel();
       return;
     }
@@ -286,10 +333,13 @@ async function doLogin() {
       username: loginForm.username.trim(),
       password: loginForm.password,
     });
-    if (!d.user || d.user.role !== 'admin') throw new Error('需要管理员权限');
+    if (!d.user || !STAFF_ROLES.includes(d.user.role as StaffRole)) {
+      throw new Error('需要管理权限');
+    }
     me.value = d.user;
     loginOpen.value = false;
     loginForm.password = '';
+    ensurePanelVisible();
     await loadPanel();
   } catch (e) {
     loginError.value = errText(e);
@@ -524,7 +574,7 @@ onMounted(init);
     <div class="admin-body">
       <aside class="admin-menu">
         <button
-          v-for="m in menus"
+          v-for="m in visibleMenus"
           :key="m.key"
           type="button"
           class="menu-item"
@@ -565,6 +615,22 @@ onMounted(init);
               <el-table-column prop="apps_generated" label="生成应用" width="110" />
               <el-table-column prop="launches" label="启动" width="90" />
             </el-table>
+          </div>
+        </template>
+
+        <template v-else-if="panel === 'subscribe'">
+          <div class="card">
+            <h3>订阅</h3>
+            <p class="muted">
+              团队多人协作、私有化部署与技术支持由商业化服务提供。
+            </p>
+            <p class="muted">
+              当前为开源版，仅包含客户端、运行时与市场基础能力；订单、授权与计费在运营后台完成。
+            </p>
+            <el-button type="primary" size="small" @click="openSubscribe">查看订阅方案</el-button>
+            <p class="muted" style="margin-top: 12px">
+              地址：{{ SUBSCRIBE_URL }}
+            </p>
           </div>
         </template>
 
@@ -652,7 +718,22 @@ onMounted(init);
           <div class="card">
             <el-table :data="users" size="small">
               <el-table-column prop="name" label="用户" min-width="140" />
-              <el-table-column prop="role" label="角色" width="90" />
+              <el-table-column label="角色" width="150">
+                <template #default="{ row }">
+                  <el-select
+                    :model-value="row.role"
+                    size="small"
+                    :disabled="row.id === 'u_admin'"
+                    @change="(v) => setRole(row, v)"
+                  >
+                    <el-option label="管理员" value="admin" />
+                    <el-option label="运营" value="ops" />
+                    <el-option label="财务" value="finance" />
+                    <el-option label="客服" value="support" />
+                    <el-option label="普通用户" value="user" />
+                  </el-select>
+                </template>
+              </el-table-column>
               <el-table-column prop="status" label="状态" width="90" />
               <el-table-column prop="apps_generated" label="生成应用" width="110" />
               <el-table-column prop="launches" label="启动" width="90" />
@@ -1031,4 +1112,64 @@ onMounted(init);
     width: auto;
   }
 }
+  .form-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    margin: 12px 0 16px;
+  }
+  .form-grid label {
+    display: block;
+    font-size: 12px;
+    color: #8a93a3;
+    margin-bottom: 4px;
+  }
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+  }
+  .plans {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    margin: 16px 0;
+  }
+  .plan {
+    border: 1px solid #2a2f3a;
+    border-radius: 12px;
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .plan.featured {
+    border-color: #4f8cff;
+  }
+  .plan h4 {
+    margin: 0;
+    font-size: 15px;
+  }
+  .plan-price {
+    font-size: 22px;
+    font-weight: 700;
+    color: #4f8cff;
+  }
+  .plan ul {
+    list-style: none;
+    padding: 0;
+    margin: 0 0 8px;
+    font-size: 12.5px;
+    color: #9aa3b2;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .plan .el-button {
+    margin-top: auto;
+  }
+  @media (max-width: 900px) {
+    .plans {
+      grid-template-columns: 1fr;
+    }
+  }
 </style>

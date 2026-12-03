@@ -233,9 +233,9 @@ On startup (inside `router()`), the service **concurrently pre-builds the `main.
 - **My Apps** (`/api/my-apps`): returns "apps I created + apps I've launched," with a `mine` boolean flag. The frontend renders accordingly: apps you created show update/publish/share/delete; only launched apps show "🗑 Uninstall".
 - **Uninstall** (`POST /api/uninstall`, requires login): removes the app from the current user's `installed` and persists it (errors if not in "My Apps"). After a successful frontend uninstall, local data is cleared synchronously—all records for that `app_id` in the browser SQLite, the IndexedDB key `tv_<id>` (media list), and the localStorage key `mem_best` (memory-match record); a confirmation dialog clearly warns the data is unrecoverable and can be backed up first.
 
-### Telemetry Reporting (reserved for Pro share / billing)
+### Telemetry Reporting
 
-The open-source side (enterprise deployment) is only responsible for **producing anonymous usage events** and reporting them to the closed-source Pro service (`telemetry.rs`, `POST {PRO}/v1/telemetry`), without touching enterprise private data; fields follow a versioned schema (`docs/telemetry.schema.v1.md`). Reporting failures are silent and do not affect the main flow.
+The enterprise deployment side only **produces anonymous usage events** and reports them to the Pro service (`telemetry.rs`, `POST {PRO}/v1/telemetry`), without touching enterprise private data; fields follow a versioned schema (`docs/telemetry.schema.v1.md`). Reporting failures are silent and do not affect the main flow.
 
 ## aiapp-format / aiapp-engine / aiapp-host / aiapp-host-bridge (Phase 2 open-source portion)
 
@@ -328,7 +328,7 @@ See the "Configuration" table in `README.md` and `deploy.env.example` / `.env.ex
 
 ## Future Evolution
 
-- Integration of a real OpenAI-compatible backend (`AIAPP_BACKEND=openai` reserved; needs to wire aiapp-gen's openai path into the web generation flow; current real generation goes through the closed-source Pro `aiapp-gen-pro` + `aiapp-pro-server`).
+- Integration of a real OpenAI-compatible backend (`AIAPP_BACKEND=openai` reserved; needs to wire aiapp-gen's openai path into the web generation flow; current real generation goes through the Pro service `aiapp-gen-pro` + `aiapp-pro-server`).
 - Alibaba Cloud OSS storage backend integration (COS already done).
 - Host App (iOS/Android): `aiapp-host-bridge` (C-ABI) is ready, reusing this backend's API to pull `.aiapp` packages and implementing the same set of WIT host capabilities on-device (`aiapp-host` desktop is the reference implementation); awaiting client-side project (Swift / Kotlin scaffolding) integration.
 - Standalone App generation (Phase 3): `aiapp pack` already delivers Capacitor (mobile) shell project generation + branding; later `npx cap build android` can directly produce install packages. Desktop packaging framework selection is still under evaluation.

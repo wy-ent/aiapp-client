@@ -1,42 +1,68 @@
 <p align="right">
-  <strong>中文</strong> | <a href="README.md">English</a>
+  <a href="README.md">English</a> | <strong>中文</strong>
 </p>
 
-# aiapp-client
+# aiapp
 
-aiapp 生态的用户端模块 — 一个后端统一接口，一套客户端多端打包。
+> **跨平台AI应用平台客户端.说一句话，生成一个能用的应用。**
+> 仓库地址：[https://github.com/wy-ent/aiapp-client](https://github.com/wy-ent/aiapp-client)
 
-## 架构
+aiapp 是一个用自然语言生成应用的工具。
+
+你用一句话描述想要的东西——「一个记录客户跟进情况的表格」「一个按周统计不良率的看板」——它直接生成一个能打开、能用的应用，不需要写代码，也不需要配置服务器。
+
+生成出来的应用不是一段代码片段，而是一个完整可运行的包：双击能打开，能存数据，能分享给同事。
+
+它面向的不是程序员，是**工作里需要小工具但没有开发资源的人**：车间主管、行政、销售、老师、个体经营者。
+
+---
+
+## 解决什么问题
+
+大多数人的日常工作里，总有一些「用 Excel 勉强能凑合、但很难受」的重复劳动：
+
+- 每周手动汇总各班组的数据，复制粘贴到半夜
+- 客户信息散在微信、Excel、笔记本里，人一走就断
+- 想做个登记表，找 IT 排期要等三个月
+
+这类需求太小，定制开发报价不划算；又太具体，现成软件套不上。aiapp 要做的就是把这个空白填上——**说一句话，五分钟后就能用上**。
+
+---
+
+## 能做什么
+
+**生成** — 用中文描述需求，直接得到可运行的应用；生成后可以继续对话修改（「加一个按日期筛选」「金额改成自动合计」）；生成的应用是一个独立文件，可以导出、备份、发给别人。
+
+**运行** — 同一份应用可以在浏览器、macOS / Windows 桌面客户端、安卓 / iOS、鸿蒙设备上打开。车机与电视盒在安卓系统上直接运行；非安卓系统由后期自绘引擎支持。一次生成，多处运行。
+
+**换设备接着用** — 电脑上填到一半的表，手机打开还是那一行；做好的日报看板，一键推到会议室大屏。进度、数据与位置一起迁移，是把会话搬过去，不是重新开一遍。
+
+**管理** — 我的应用（查看、运行、修改、导出）、应用市场（浏览别人分享的应用）、团队空间（组织内共享）。
+
+---
+
+## 怎么用
 
 ```
-aiapp-client
-├── crates/server         后端：统一 HTTP 接口 + 内嵌 Web 市场前端
-├── crates/vue            PC 客户端（浏览器 + 桌面，同一套 UI）
-│   ├── frontend/         Vue 3 + Vite（HostApi 桥 / 接口客户端 / Pinia / i18n / 布局）
-│   └── src-tauri/        Tauri 2 壳：每个应用一个独立原生窗口，`aiapp://` 供 Web 唤起
-├── mobile/               移动端原生
-│   ├── ios/              SwiftUI 应用（Model / Views / Bridge）+ AiappHostBridge（C-ABI）
-│   ├── android/          Jetpack Compose 应用（data / ui / bridge）+ AiappHostBridge（JNI）
-│   └── include/          C-ABI 头文件
-├── crates/aiapp-host     CLI 运行时（校验 / 调试 .aiapp 应用包）
-└── cmd/ + moon.mod       生成应用的 MoonBit 源码
+用一句话描述需求
+      ↓
+生成应用（自动编写界面与逻辑）
+      ↓
+直接在客户端里打开试用
+      ↓
+不满意就继续说，满意就保存
+      ↓
+需要的话导出成独立应用，或者分享给同事
 ```
 
-分层约定：
+对使用者来说只有三步：**说、试、用**。
 
-- **后端统一接口**：所有客户端（Web、桌面、移动）只调用 `crates/server` 暴露的 `/api/*`。
-- **桌面复用 Web 前端**：Tauri 2 壳（Vue 3 + 系统 WebView）覆盖 macOS / Windows；应用运行区用 `iframe sandbox` 承载 HTML 应用，
-  CSP 对应用内容 `script-src 'none'`。原生壳（SwiftUI / WinUI）仅在深度系统集成需求下作为备选。
-- **移动端原生**：SwiftUI（iOS）/ Jetpack Compose（Android），复用同一个后端接口与 HostApi 契约
-  （storage / notification / log / platform）；应用内容由 WKWebView / WebView 承载同一份渲染器，
-  需要离线运行本地 `.aiapp` 包时走 `aiapp-host-bridge`（Rust 运行时，C-ABI / JNI）。
-- **运行时数据外置**：SQLite、WASM 产物、构建工程全部落在 `DATA_DIR`（默认 `./data`，已 gitignore），
-  代码目录只读；部署时挂载这一个目录即可。
+---
 
-## 快速启动
+## 快速开始
 
 ```bash
-# 1. 启动后端（统一接口 + Web 市场）→ http://localhost:8080
+# 1. 后端（统一接口 + Web 市场）→ http://localhost:8080
 #    默认管理员：admin / admin123
 cargo run -p aiapp-server
 ```
@@ -54,61 +80,112 @@ npm run build    # 产出 dist/
 cd crates/vue
 npm install
 npm run dev      # 原生窗口；每个应用单独一个窗口
-npm run build    # 打包（.app / .msi）—— 安装后才会注册 aiapp:// 协议
+npm run build    # 打包 .app / .msi —— 安装后才会注册 aiapp:// 协议
 ```
 
-Web 市场可以直接唤起已安装的桌面端：「在桌面端打开」会跳转
-`aiapp://open?app=<id>&backend=<url>`，由桌面端打开（或聚焦）该应用的独立窗口。
-该协议只在**打包后**的客户端生效，`npm run dev` 不注册。
-
 ```bash
-# 4. 移动端原生
-# iOS：Xcode 新建 App 工程，把 mobile/ios/AiappClient 下的源码加入 target
-#      （离线运行本地包时再链接 libaiapp_host_bridge）
-# Android：Android Studio 打开 mobile/android（首次自动生成 Gradle wrapper）
+# 4. 移动端
+# iOS：在 Xcode 建 App target，加入 mobile/ios/AiappClient 下的源码
 cd mobile/android && ./gradlew :app:assembleDebug
 ```
 
-同一份 `frontend/` 也可以直接被静态托管（纯 Web 模式），此时 `bridge.ts` 自动走浏览器适配器。
-
-### Docker Compose
+Docker Compose：
 
 ```bash
 docker compose up -d
 ```
 
-## 前置依赖
+## 环境要求
 
-- Rust 1.75+（桌面端需 Xcode / Visual Studio；移动端需 Xcode / Android Studio + SDK）
+- Rust 1.75+（桌面端需要 Xcode / Visual Studio；移动端需要 Xcode / Android Studio + SDK）
 - [MoonBit 工具链](https://docs.moonbitlang.com)（首次运行自动安装）
 - SQLite（默认，零配置）或 PostgreSQL（设置 `DATABASE_URL`）
 
-## 环境配置
+---
+
+## 技术概览
+
+### 应用包
+
+生成产物是一个自包含的单文件应用（`.aiapp` 包，内含清单 `aiapp.json` 与业务代码）。体积通常在几 KB 到几十 KB，不依赖外部 CDN、不需要后端接口就能跑。
+
+### 运行方式
+
+应用由宿主容器承载：桌面端用系统 WebView，移动端用原生 WebView，浏览器直接打开。容器负责提供存储、通知等基础能力，应用本身只关心界面和逻辑。
+
+### 生成链路
+
+自然语言 → 生成工程源码 → 编译 → 打包成应用包。核心开发语言是 MoonBit，宿主容器侧用 Rust。
+
+### 目录结构
+
+```
+aiapp-client
+├── crates/server         后端：统一 HTTP 接口 + 内嵌 Web 市场前端
+├── crates/vue            PC 客户端（浏览器 + 桌面，同一套 UI）
+│   ├── frontend/         Vue 3 + Vite（HostApi 桥 / 接口客户端 / Pinia / i18n / 布局）
+│   └── src-tauri/        Tauri 2 壳：每个应用一个独立原生窗口，`aiapp://` 供 Web 唤起
+├── mobile/               移动端原生
+│   ├── ios/              SwiftUI 应用（Model / Views / Bridge）+ AiappHostBridge（C-ABI）
+│   ├── android/          Jetpack Compose 应用（data / ui / bridge）+ AiappHostBridge（JNI）
+│   └── include/          C-ABI 头文件
+├── crates/aiapp-host     CLI 运行时（校验 / 调试 .aiapp 应用包）
+└── cmd/ + moon.mod       生成应用的 MoonBit 源码
+```
+
+分层约定：
+
+- **接口统一**：所有客户端（Web、桌面、移动）只调用 `crates/server` 暴露的 `/api/*`。
+- **Web 一套代码**：浏览器用 Vue 3 + Element Plus；桌面用 Tauri 2（Vue 3 + 系统 WebView）；应用运行区用 iframe 沙箱承载 HTML 应用。
+- **移动端原生**：SwiftUI / Jetpack Compose 复用同一套后端接口与 HostApi 契约。
+- **运行时数据外置**：SQLite、WASM 产物、构建工程全部落在 `DATA_DIR`（默认 `./data`，已忽略提交）。
+
+---
+
+## 配置
 
 | 变量 | 默认值 | 说明 |
-|------|--------|------|
+|---|---|---|
 | `HOST` | `0.0.0.0` | 监听地址 |
 | `PORT` | `8080` | 监听端口 |
-| `DATA_DIR` | `./data` | 运行时数据目录（数据库 / 产物 / 构建工程），部署时指向挂载卷 |
+| `DATA_DIR` | `./data` | 运行时数据目录（数据库 / 产物 / 构建工程） |
 | `DATABASE_URL` | `sqlite://<DATA_DIR>/aiapp.db` | 数据库连接 |
-| `AUTH_SECRET` | — | JWT 签名密钥（生产环境必填）；同时用于加密企业登录的 client secret |
-| `PUBLIC_BASE_URL` | — | 对外访问地址（SSO 回调、分享链接），经过反向代理时必填 |
-| `ADMIN_PASSWORD` | `admin123` | 默认管理员密码（生产环境请修改） |
-| `STORAGE_BACKEND` | `local` | 产物存储后端：`local`、`cos`、`oss` |
+| `AUTH_SECRET` | — | JWT 签名密钥（生产必须配置） |
+| `PUBLIC_BASE_URL` | — | 对外基础地址（SSO 回调、分享链接） |
+| `ADMIN_PASSWORD` | `admin123` | 默认管理员密码（生产请修改） |
+| `STORAGE_BACKEND` | `local` | 产物存储：`local` / `cos` / `oss` |
 | `STORAGE_LOCAL_ROOT` | `<DATA_DIR>/storage` | `local` 后端的产物根目录 |
-| `STATIC_DIR` | `./templates` | 市场模板缩略图目录（容器内 `/app/templates`） |
+| `AIAPP_LICENSE` | — | 授权 token（也可放 `DATA_DIR/license.txt`） |
+| `AIAPP_LICENSE_PUBKEY` | — | 校验授权用的 Ed25519 公钥 |
+| `AIAPP_ENFORCE_LICENSE` | `false` | 设为 `true` 时，生成需要有效授权 |
 
 ## 依赖
 
-本仓库依赖 [aiapp-lib](https://github.com/wy-ent/aiapp-lib) 中的 crate：
+本项目依赖 [aiapp-lib](https://github.com/wy-ent/aiapp-lib) 中的 crate：
 
 - `aiapp-gen` — AI 生成引擎
-- `aiapp-build` — WASM 构建工具
-- `aiapp-format` — `.aiapp` 包格式定义
+- `aiapp-build` — WASM 构建工具链
+- `aiapp-format` — `.aiapp` 包格式
 - `aiapp-engine` — WASM 运行时
-- `aiapp-render` — 渲染层与 HostApi 契约（PC/Web `bridge.ts`、iOS `WebAppBridge.swift`、
-  Android `WebAppBridge.kt` 均与之 1:1 对齐）
+- `aiapp-render` — 渲染层 + HostApi 契约（`bridge.ts`、iOS `WebAppBridge.swift`、Android `WebAppBridge.kt` 一一对应）
 
-## License
+## 现状
 
-Apache-2.0
+项目处于**原型阶段**，核心链路已经跑通：
+
+- ✅ 自然语言生成应用，生成结果可直接运行
+- ✅ Web / 桌面客户端可用
+- ✅ 应用市场、我的应用、团队空间
+- ✅ 应用包格式与校验
+- 🚧 移动端适配进行中
+- 🚧 生成质量仍在持续打磨
+
+现阶段的目标是**验证「说一句话就能做出可用工具」这件事是否成立**，而不是追求功能齐全。
+
+## 参与贡献
+
+欢迎提交 issue 与 pull request。请尽量描述你要解决的**真实场景**——真实用例比功能清单更能推动这个项目。
+
+## 许可证
+
+Apache-2.0（见 `LICENSE` 与 `NOTICE`）。Copyright (c) 2026 成都无影网络有限公司。在许可证条款范围内，你可以自由使用、修改和分发本项目代码，包括商用。
