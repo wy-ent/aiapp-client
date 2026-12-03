@@ -712,6 +712,20 @@ const runnerFrame = ref<HTMLIFrameElement | null>(null);
 useRunnerHost(runnerFrame, store);
 
 // ---- model settings (standalone: user-supplied OpenAI-compatible endpoint) ----
+const MODEL_PRESETS = [
+  { id: 'deepseek', name: 'DeepSeek', base: 'https://api.deepseek.com/v1', model: 'deepseek-chat', hint: '' },
+  { id: 'qwen', name: '通义千问', base: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', hint: '' },
+  { id: 'kimi', name: 'Kimi', base: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k', hint: '' },
+  { id: 'glm', name: '智谱 GLM', base: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash', hint: '' },
+  { id: 'siliconflow', name: '硅基流动', base: 'https://api.siliconflow.cn/v1', model: 'deepseek-ai/DeepSeek-V3', hint: '' },
+  { id: 'ark', name: '豆包 / 火山方舟', base: 'https://ark.cn-beijing.volces.com/api/v3', model: '', hint: 'ark_model_hint' },
+  { id: 'custom', name: '自定义 / OpenAI', base: '', model: '', hint: '' },
+] as const;
+
+const showOnboarding = ref(false);
+const selectedPreset = ref('');
+const aiTesting = ref(false);
+const onboardingError = ref('');
 const aiBaseUrl = ref('');
 const aiApiKey = ref('');
 const aiModel = ref('');
@@ -726,12 +740,16 @@ async function loadAiSettings() {
     aiApiKey.value = res.settings.ai_api_key || '';
     aiModel.value = res.settings.ai_model || '';
     aiHasKey.value = !!res.settings.has_key;
+    showOnboarding.value =
+      !!res.server?.single_user &&
+      !res.settings.has_key &&
+      localStorage.getItem('aiapp_onboarding_skipped') !== '1';
   } catch {
     // Backend may be older than this UI; keep the form empty.
   }
 }
 
-async function saveAiSettings() {
+async function saveAiSettings(): Promise<boolean> {
   aiSaving.value = true;
   try {
     const res = await api.saveSettings({
@@ -742,12 +760,50 @@ async function saveAiSettings() {
     if (res.ok) {
       aiHasKey.value = aiHasKey.value || !!aiApiKey.value;
       ElMessage.success(t('saved'));
-    } else {
-      ElMessage.error(res.error || t('save_failed'));
+      return true;
     }
+    ElMessage.error(res.error || t('save_failed'));
+    return false;
   } finally {
     aiSaving.value = false;
   }
+}
+
+function pickPreset(preset: (typeof MODEL_PRESETS)[number]) {
+  selectedPreset.value = preset.id;
+  aiBaseUrl.value = preset.base;
+  aiModel.value = preset.model;
+  onboardingError.value = '';
+}
+
+async function testConnection() {
+  aiTesting.value = true;
+  onboardingError.value = '';
+  try {
+    const res = await api.testSettings({
+      ai_api_key: aiApiKey.value,
+      ai_base_url: aiBaseUrl.value,
+      ai_model: aiModel.value,
+    });
+    if (res.ok) {
+      ElMessage.success(t('test_ok'));
+    } else {
+      onboardingError.value = res.error || t('test_failed');
+    }
+  } finally {
+    aiTesting.value = false;
+  }
+}
+
+async function saveOnboarding() {
+  if (await saveAiSettings()) {
+    showOnboarding.value = false;
+  }
+}
+
+function skipOnboarding() {
+  localStorage.setItem('aiapp_onboarding_skipped', '1');
+  showOnboarding.value = false;
 }
 
 // ---- misc ----
@@ -787,6 +843,46 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <div v-if="showOnboarding" class="onboarding">
+    <div class="onboarding-card">
+      <h2>{{ t('onboarding_title') }}</h2>
+      <p class="onboarding-sub">{{ t('onboarding_sub') }}</p>
+      <div class="preset-grid">
+        <button
+          v-for="preset in MODEL_PRESETS"
+          :key="preset.id"
+          type="button"
+          class="preset"
+          :class="{ on: selectedPreset === preset.id }"
+          @click="pickPreset(preset)"
+        >
+          <b>{{ preset.name }}</b>
+          <span v-if="preset.hint">{{ t(preset.hint) }}</span>
+          <span v-else>{{ preset.model || t('preset_custom') }}</span>
+        </button>
+      </div>
+      <el-form label-width="90px" class="onboarding-form">
+        <el-form-item :label="t('ai_api_key')">
+          <el-input v-model="aiApiKey" type="password" show-password placeholder="sk-..." />
+        </el-form-item>
+        <el-form-item :label="t('ai_base_url')">
+          <el-input v-model="aiBaseUrl" placeholder="https://api.deepseek.com/v1" />
+        </el-form-item>
+        <el-form-item :label="t('ai_model')">
+          <el-input v-model="aiModel" placeholder="deepseek-chat" />
+        </el-form-item>
+      </el-form>
+      <p v-if="onboardingError" class="onboarding-error">{{ onboardingError }}</p>
+      <div class="onboarding-actions">
+        <el-button :loading="aiTesting" @click="testConnection">{{ t('test_connection') }}</el-button>
+        <el-button type="primary" :loading="aiSaving" @click="saveOnboarding">
+          {{ t('start_using') }}
+        </el-button>
+        <el-button text @click="skipOnboarding">{{ t('skip_for_now') }}</el-button>
+      </div>
+      <p class="onboarding-note">{{ t('onboarding_note') }}</p>
+    </div>
+  </div>
   <el-container class="shell">
     <el-aside width="80px" class="rail">
       <div class="rail-brand">A</div>
@@ -2815,5 +2911,56 @@ onBeforeUnmount(() => {
   height: 1px;
   margin: 6px 4px;
   background: #e5e7eb;
+}
+
+.onboarding {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(12, 16, 24, 0.72);
+  backdrop-filter: blur(6px);
+}
+.onboarding-card {
+  width: 640px;
+  max-width: 100%;
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  padding: 28px;
+  border-radius: 16px;
+  background: #fff;
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.28);
+}
+.onboarding-card h2 { margin: 0 0 8px; font-size: 22px; }
+.onboarding-sub { margin: 0 0 18px; color: #667085; line-height: 1.6; }
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  margin-bottom: 18px;
+}
+.preset {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid #e4e7ec;
+  border-radius: 10px;
+  background: #fff;
+  text-align: left;
+  cursor: pointer;
+}
+.preset span { color: #98a2b3; font-size: 12px; }
+.preset.on { border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15); }
+.onboarding-form { margin-top: 4px; }
+.onboarding-error { margin: 0 0 12px; color: #d92d20; font-size: 13px; }
+.onboarding-actions { display: flex; gap: 10px; align-items: center; }
+.onboarding-note { margin: 14px 0 0; color: #98a2b3; font-size: 12px; line-height: 1.5; }
+@media (max-width: 640px) {
+  .preset-grid { grid-template-columns: repeat(2, 1fr); }
+  .onboarding-card { padding: 20px; }
 }
 </style>

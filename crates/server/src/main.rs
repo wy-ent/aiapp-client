@@ -908,6 +908,7 @@ pub async fn router() -> Router {
         // —— User settings (requires login) ——
         .route("/api/settings", get(get_settings))
         .route("/api/settings", post(save_settings))
+        .route("/api/settings/test", post(test_settings))
         // —— Admin (requires admin role) ——
         .route("/api/admin/users", get(admin_users))
         .route("/api/admin/user/toggle", post(admin_user_toggle))
@@ -4374,6 +4375,7 @@ async fn get_settings(
             "backend": server_backend,
             "base_url": env_config.base_url,
             "model": env_config.model,
+            "single_user": state.single_user,
         },
         "usage": {
             "apps_generated": apps_generated,
@@ -4391,6 +4393,90 @@ struct SettingsRequest {
     ai_base_url: String,
     #[serde(default)]
     ai_model: String,
+}
+
+/// POST /api/settings/test — one cheap chat call to validate the endpoint and key.
+#[derive(Deserialize)]
+struct TestSettingsRequest {
+    #[serde(default)]
+    ai_api_key: String,
+    #[serde(default)]
+    ai_base_url: String,
+    #[serde(default)]
+    ai_model: String,
+}
+
+async fn test_settings(
+    State(state): State<Arc<AppState>>,
+    auth: auth::AuthUser,
+    Json(req): Json<TestSettingsRequest>,
+) -> Json<serde_json::Value> {
+    let saved = {
+        let users = state.users.lock().await;
+        users
+            .iter()
+            .find(|u| u.id == auth.id)
+            .map(|u| (u.ai_api_key.clone(), u.ai_base_url.clone(), u.ai_model.clone()))
+    };
+    let (saved_key, saved_base, saved_model) =
+        saved.unwrap_or_else(|| (String::new(), String::new(), String::new()));
+
+    let key = if req.ai_api_key.trim().is_empty() || req.ai_api_key.contains("****") {
+        saved_key
+    } else {
+        req.ai_api_key.trim().to_string()
+    };
+    if key.trim().is_empty() {
+        return Json(json!({ "ok": false, "error": "请先填写 API Key" }));
+    }
+    let base = if req.ai_base_url.trim().is_empty() {
+        if saved_base.trim().is_empty() {
+            "https://api.openai.com/v1".to_string()
+        } else {
+            saved_base
+        }
+    } else {
+        req.ai_base_url.trim().to_string()
+    };
+    let model = if req.ai_model.trim().is_empty() {
+        if saved_model.trim().is_empty() {
+            "gpt-4o-mini".to_string()
+        } else {
+            saved_model
+        }
+    } else {
+        req.ai_model.trim().to_string()
+    };
+
+    let url = format!("{}/chat/completions", base.trim_end_matches('/'));
+    let body = json!({
+        "model": model,
+        "messages": [{ "role": "user", "content": "ping" }],
+        "max_tokens": 1
+    });
+    match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+    {
+        Ok(client) => match client.post(&url).bearer_auth(&key).json(&body).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let payload: serde_json::Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                if status.is_success() {
+                    Json(json!({ "ok": true }))
+                } else {
+                    let msg = payload
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("模型返回失败，请检查 Key、Base URL 和模型名");
+                    Json(json!({ "ok": false, "error": msg }))
+                }
+            }
+            Err(e) => Json(json!({ "ok": false, "error": format!("连接失败: {e}") })),
+        },
+        Err(e) => Json(json!({ "ok": false, "error": format!("客户端初始化失败: {e}") })),
+    }
 }
 
 /// Mask an API key for display: show first 4 + last 4 chars, mask the middle.

@@ -209,6 +209,7 @@ const ROUTES = {
   jobRetry: '/api/job/retry',
   usage: '/api/account/usage',
   settings: '/api/settings',
+  settingsTest: '/api/settings/test',
   adBonus: '/api/quota/ad-bonus',
   versions: (id: string) => `/api/app/${encodeURIComponent(id)}/versions`,
   rollback: (id: string) => `/api/app/${encodeURIComponent(id)}/rollback`,
@@ -370,7 +371,7 @@ export class AiappApi {
   settings(): Promise<{
     ok: boolean;
     settings: { ai_api_key: string; ai_base_url: string; ai_model: string; has_key: boolean };
-    server?: { backend: string; base_url: string; model: string };
+    server?: { backend: string; base_url: string; model: string; single_user?: boolean };
   }> {
     return this.request(ROUTES.settings);
   }
@@ -381,6 +382,14 @@ export class AiappApi {
     ai_model?: string;
   }): Promise<{ ok: boolean; error?: string }> {
     return this.request(ROUTES.settings, { method: 'POST', body: req });
+  }
+
+  testSettings(req: {
+    ai_api_key?: string;
+    ai_base_url?: string;
+    ai_model?: string;
+  }): Promise<{ ok: boolean; error?: string }> {
+    return this.request(ROUTES.settingsTest, { method: 'POST', body: req });
   }
 
   // ---- account usage / quota ----
