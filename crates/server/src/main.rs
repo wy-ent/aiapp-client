@@ -726,6 +726,7 @@ pub async fn router() -> Router {
         }
         // Ensure the admin account exists (first-time write)
         ensure_admin(&db, &cfg, &mut users).await;
+        apply_config_file(&db, &cfg.data_dir, &mut users).await;
         // Persist seed apps on first run so restarts stay consistent
         for a in &apps {
             db.save_app(a).await;
@@ -909,6 +910,7 @@ pub async fn router() -> Router {
         .route("/api/settings", get(get_settings))
         .route("/api/settings", post(save_settings))
         .route("/api/settings/test", post(test_settings))
+        .route("/api/settings/config", get(get_config_file).put(save_config_file))
         // —— Admin (requires admin role) ——
         .route("/api/admin/users", get(admin_users))
         .route("/api/admin/user/toggle", post(admin_user_toggle))
@@ -995,6 +997,31 @@ async fn ensure_admin(db: &db::Database, cfg: &config::AppConfig, users: &mut Ve
     };
     db.save_user(&u).await;
     users.push(u);
+}
+
+/// Apply `[model]` from `DATA_DIR/config.toml` to admin accounts that have no per-user
+/// settings yet. The UI writes the same file, so a hand-edited file also takes effect on restart.
+async fn apply_config_file(db: &db::Database, data_dir: &std::path::Path, users: &mut Vec<AppUser>) {
+    let Ok(content) = std::fs::read_to_string(data_dir.join("config.toml")) else {
+        return;
+    };
+    let (base, key, model) = parse_model_config(&content);
+    if base.is_empty() && key.is_empty() && model.is_empty() {
+        return;
+    }
+    for u in users.iter_mut().filter(|u| u.role == "admin") {
+        if u.ai_base_url.is_empty() {
+            u.ai_base_url = base.clone();
+        }
+        if u.ai_api_key.is_empty() {
+            u.ai_api_key = key.clone();
+        }
+        if u.ai_model.is_empty() {
+            u.ai_model = model.clone();
+        }
+        let cloned = u.clone();
+        db.save_user(&cloned).await;
+    }
 }
 
 /// Built Vue web UI directory (`WEB_DIR`). The entry HTML is read from disk on every request:
@@ -4395,6 +4422,74 @@ struct SettingsRequest {
     ai_model: String,
 }
 
+/// Read `[model]` from a small TOML config without pulling in a TOML dependency.
+fn parse_model_config(content: &str) -> (String, String, String) {
+    let (mut base, mut key, mut model) = (String::new(), String::new(), String::new());
+    let mut in_model = false;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_model = line == "[model]";
+            continue;
+        }
+        if !in_model || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            match k.trim() {
+                "base_url" => base = v,
+                "api_key" => key = v,
+                "model" => model = v,
+                _ => {}
+            }
+        }
+    }
+    (base, key, model)
+}
+
+fn config_template() -> String {
+    "[model]\nbase_url = \"\"\napi_key = \"\"\nmodel = \"\"\n".to_string()
+}
+
+/// GET /api/settings/config — return the editable model config file.
+async fn get_config_file(
+    State(state): State<Arc<AppState>>,
+    _auth: auth::AdminUser,
+) -> Json<serde_json::Value> {
+    let path = state.data_dir.join("config.toml");
+    let content = std::fs::read_to_string(&path).unwrap_or_else(|_| config_template());
+    Json(json!({
+        "ok": true,
+        "path": path.display().to_string(),
+        "content": content,
+    }))
+}
+
+/// PUT /api/settings/config — write the file and apply the model settings immediately.
+async fn save_config_file(
+    State(state): State<Arc<AppState>>,
+    auth: auth::AdminUser,
+    Json(req): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let content = req.get("content").and_then(|v| v.as_str()).unwrap_or_default();
+    let path = state.data_dir.join("config.toml");
+    if let Err(e) = std::fs::write(&path, content) {
+        return Json(json!({ "ok": false, "error": format!("写入失败: {e}") }));
+    }
+    let (base, key, model) = parse_model_config(content);
+    let mut users = state.users.lock().await;
+    if let Some(u) = users.iter_mut().find(|u| u.id == auth.id) {
+        u.ai_base_url = base;
+        u.ai_api_key = key;
+        u.ai_model = model;
+        let cloned = u.clone();
+        drop(users);
+        state.db.save_user(&cloned).await;
+    }
+    Json(json!({ "ok": true, "path": path.display().to_string() }))
+}
+
 /// POST /api/settings/test — one cheap chat call to validate the endpoint and key.
 #[derive(Deserialize)]
 struct TestSettingsRequest {
@@ -4514,6 +4609,15 @@ async fn save_settings(
     let cloned = u.clone();
     drop(users);
     state.db.save_user(&cloned).await;
+    // Keep the editable config file in sync with the UI form.
+    let escape = |v: &str| v.replace('"', "\\\"");
+    let content = format!(
+        "[model]\nbase_url = \"{}\"\napi_key = \"{}\"\nmodel = \"{}\"\n",
+        escape(&cloned.ai_base_url),
+        escape(&cloned.ai_api_key),
+        escape(&cloned.ai_model)
+    );
+    let _ = std::fs::write(state.data_dir.join("config.toml"), content);
     Json(json!({ "ok": true }))
 }
 

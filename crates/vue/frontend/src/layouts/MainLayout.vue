@@ -34,6 +34,7 @@ import { useAppStore, type ChatDraft, type SortMode, type TabKey } from '../stor
 import { AiappApi, type GenJob, type MarketApp } from '../shared/api';
 import type { Lang } from '../i18n';
 import { resetAppDockIcon } from '../shared/desktop';
+import ModelSettings from '../components/ModelSettings.vue';
 import { useRunnerHost } from './runnerHost';
 
 // PC / Web layout — Element Plus. Mobile is native (`mobile/ios`, `mobile/android`).
@@ -712,99 +713,56 @@ const runnerFrame = ref<HTMLIFrameElement | null>(null);
 useRunnerHost(runnerFrame, store);
 
 // ---- model settings (standalone: user-supplied OpenAI-compatible endpoint) ----
-const MODEL_PRESETS = [
-  { id: 'deepseek', name: 'DeepSeek', base: 'https://api.deepseek.com/v1', model: 'deepseek-chat', hint: '' },
-  { id: 'qwen', name: '阿里云百炼', base: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', hint: '' },
-  { id: 'hunyuan', name: '腾讯云混元', base: 'https://api.hunyuan.cloud.tencent.com/v1', model: 'hunyuan-turbos-latest', hint: '' },
-  { id: 'kimi', name: 'Kimi', base: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k', hint: '' },
-  { id: 'glm', name: '智谱 GLM', base: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash', hint: '' },
-  { id: 'siliconflow', name: '硅基流动', base: 'https://api.siliconflow.cn/v1', model: 'deepseek-ai/DeepSeek-V3', hint: '' },
-  { id: 'ark', name: '豆包 / 火山方舟', base: 'https://ark.cn-beijing.volces.com/api/v3', model: '', hint: 'ark_model_hint' },
-  { id: 'custom', name: '自定义 / OpenAI', base: '', model: '', hint: '' },
-] as const;
-
 const showOnboarding = ref(false);
-const selectedPreset = ref('');
-const aiTesting = ref(false);
-const onboardingError = ref('');
-const aiBaseUrl = ref('');
-const aiApiKey = ref('');
-const aiModel = ref('');
-const aiHasKey = ref(false);
-const aiSaving = ref(false);
 
-async function loadAiSettings() {
+async function checkOnboarding() {
   try {
     const res = await api.settings();
     if (!res.ok) return;
-    aiBaseUrl.value = res.settings.ai_base_url || '';
-    aiApiKey.value = res.settings.ai_api_key || '';
-    aiModel.value = res.settings.ai_model || '';
-    aiHasKey.value = !!res.settings.has_key;
     showOnboarding.value =
       !!res.server?.single_user &&
       !res.settings.has_key &&
       localStorage.getItem('aiapp_onboarding_skipped') !== '1';
   } catch {
-    // Backend may be older than this UI; keep the form empty.
-  }
-}
-
-async function saveAiSettings(): Promise<boolean> {
-  aiSaving.value = true;
-  try {
-    const res = await api.saveSettings({
-      ai_api_key: aiApiKey.value,
-      ai_base_url: aiBaseUrl.value,
-      ai_model: aiModel.value,
-    });
-    if (res.ok) {
-      aiHasKey.value = aiHasKey.value || !!aiApiKey.value;
-      ElMessage.success(t('saved'));
-      return true;
-    }
-    ElMessage.error(res.error || t('save_failed'));
-    return false;
-  } finally {
-    aiSaving.value = false;
-  }
-}
-
-function pickPreset(preset: (typeof MODEL_PRESETS)[number]) {
-  selectedPreset.value = preset.id;
-  aiBaseUrl.value = preset.base;
-  aiModel.value = preset.model;
-  onboardingError.value = '';
-}
-
-async function testConnection() {
-  aiTesting.value = true;
-  onboardingError.value = '';
-  try {
-    const res = await api.testSettings({
-      ai_api_key: aiApiKey.value,
-      ai_base_url: aiBaseUrl.value,
-      ai_model: aiModel.value,
-    });
-    if (res.ok) {
-      ElMessage.success(t('test_ok'));
-    } else {
-      onboardingError.value = res.error || t('test_failed');
-    }
-  } finally {
-    aiTesting.value = false;
-  }
-}
-
-async function saveOnboarding() {
-  if (await saveAiSettings()) {
-    showOnboarding.value = false;
+    // Older backend: no onboarding.
   }
 }
 
 function skipOnboarding() {
   localStorage.setItem('aiapp_onboarding_skipped', '1');
   showOnboarding.value = false;
+}
+
+// ---- editable config file (DATA_DIR/config.toml) ----
+const configPath = ref('');
+const configText = ref('');
+const configSaving = ref(false);
+
+async function loadConfigFile() {
+  try {
+    const res = await api.configFile();
+    if (res.ok) {
+      configPath.value = res.path;
+      configText.value = res.content;
+    }
+  } catch {
+    // Keep the editor empty when the endpoint is unavailable.
+  }
+}
+
+async function saveConfigFile() {
+  configSaving.value = true;
+  try {
+    const res = await api.saveConfigFile(configText.value);
+    if (res.ok) {
+      configPath.value = res.path || configPath.value;
+      ElMessage.success(t('config_saved'));
+    } else {
+      ElMessage.error(res.error || t('save_failed'));
+    }
+  } finally {
+    configSaving.value = false;
+  }
 }
 
 // ---- misc ----
@@ -835,7 +793,8 @@ function restoreDockIcon() {
 onMounted(() => {
   window.addEventListener('focus', restoreDockIcon);
   restoreDockIcon();
-  void loadAiSettings();
+  void checkOnboarding();
+  void loadConfigFile();
 });
 
 onBeforeUnmount(() => {
@@ -848,37 +807,8 @@ onBeforeUnmount(() => {
     <div class="onboarding-card">
       <h2>{{ t('onboarding_title') }}</h2>
       <p class="onboarding-sub">{{ t('onboarding_sub') }}</p>
-      <div class="preset-grid">
-        <button
-          v-for="preset in MODEL_PRESETS"
-          :key="preset.id"
-          type="button"
-          class="preset"
-          :class="{ on: selectedPreset === preset.id }"
-          @click="pickPreset(preset)"
-        >
-          <b>{{ preset.name }}</b>
-          <span v-if="preset.hint">{{ t(preset.hint) }}</span>
-          <span v-else>{{ preset.model || t('preset_custom') }}</span>
-        </button>
-      </div>
-      <el-form label-width="90px" class="onboarding-form">
-        <el-form-item :label="t('ai_api_key')">
-          <el-input v-model="aiApiKey" type="password" show-password placeholder="sk-..." />
-        </el-form-item>
-        <el-form-item :label="t('ai_base_url')">
-          <el-input v-model="aiBaseUrl" placeholder="https://api.deepseek.com/v1" />
-        </el-form-item>
-        <el-form-item :label="t('ai_model')">
-          <el-input v-model="aiModel" placeholder="deepseek-chat" />
-        </el-form-item>
-      </el-form>
-      <p v-if="onboardingError" class="onboarding-error">{{ onboardingError }}</p>
+      <ModelSettings @saved="showOnboarding = false" />
       <div class="onboarding-actions">
-        <el-button :loading="aiTesting" @click="testConnection">{{ t('test_connection') }}</el-button>
-        <el-button type="primary" :loading="aiSaving" @click="saveOnboarding">
-          {{ t('start_using') }}
-        </el-button>
         <el-button text @click="skipOnboarding">{{ t('skip_for_now') }}</el-button>
       </div>
       <p class="onboarding-note">{{ t('onboarding_note') }}</p>
@@ -1590,25 +1520,24 @@ onBeforeUnmount(() => {
                 </el-select>
               </el-form-item>
               <el-divider>{{ t('ai_settings') }}</el-divider>
-              <el-form-item :label="t('ai_base_url')">
-                <el-input v-model="aiBaseUrl" placeholder="https://api.openai.com/v1" />
-              </el-form-item>
-              <el-form-item :label="t('ai_api_key')">
-                <el-input
-                  v-model="aiApiKey"
-                  type="password"
-                  show-password
-                  :placeholder="aiHasKey ? t('ai_key_saved') : 'sk-...'"
-                />
-              </el-form-item>
-              <el-form-item :label="t('ai_model')">
-                <el-input v-model="aiModel" placeholder="gpt-4o-mini" />
-              </el-form-item>
-              <el-form-item>
-                <el-button type="primary" :loading="aiSaving" @click="saveAiSettings">
-                  {{ t('save') }}
-                </el-button>
-              </el-form-item>
+            </el-form>
+
+            <ModelSettings />
+
+            <el-divider>{{ t('config_file') }}</el-divider>
+            <p class="config-path">{{ configPath }}</p>
+            <el-input
+              v-model="configText"
+              type="textarea"
+              :rows="9"
+              spellcheck="false"
+              class="config-editor"
+            />
+            <div class="config-actions">
+              <el-button :loading="configSaving" @click="saveConfigFile">{{ t('save') }}</el-button>
+            </div>
+
+            <el-form label-width="140px" label-position="left" style="margin-top: 16px">
               <el-form-item :label="t('platform')">
                 <span>{{ store.platform }}</span>
               </el-form-item>
@@ -2964,4 +2893,17 @@ onBeforeUnmount(() => {
   .preset-grid { grid-template-columns: repeat(2, 1fr); }
   .onboarding-card { padding: 20px; }
 }
+
+.config-path {
+  margin: 0 0 8px;
+  color: #98a2b3;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.config-editor :deep(textarea) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.config-actions { margin-top: 10px; }
 </style>

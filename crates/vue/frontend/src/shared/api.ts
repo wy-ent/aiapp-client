@@ -210,6 +210,7 @@ const ROUTES = {
   usage: '/api/account/usage',
   settings: '/api/settings',
   settingsTest: '/api/settings/test',
+  settingsConfig: '/api/settings/config',
   adBonus: '/api/quota/ad-bonus',
   versions: (id: string) => `/api/app/${encodeURIComponent(id)}/versions`,
   rollback: (id: string) => `/api/app/${encodeURIComponent(id)}/rollback`,
@@ -390,6 +391,14 @@ export class AiappApi {
     ai_model?: string;
   }): Promise<{ ok: boolean; error?: string }> {
     return this.request(ROUTES.settingsTest, { method: 'POST', body: req });
+  }
+
+  configFile(): Promise<{ ok: boolean; path: string; content: string; error?: string }> {
+    return this.request(ROUTES.settingsConfig);
+  }
+
+  saveConfigFile(content: string): Promise<{ ok: boolean; path?: string; error?: string }> {
+    return this.request(ROUTES.settingsConfig, { method: 'PUT', body: { content } });
   }
 
   // ---- account usage / quota ----
