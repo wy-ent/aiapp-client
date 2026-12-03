@@ -6,7 +6,7 @@
 
 开源客户端与服务端：Web 界面、HTTP API、桌面壳（Tauri）、移动端桥接骨架。
 
-真实生成能力在闭源 `aiapp-pro` 服务里。本仓通过 `AIAPP_BACKEND=pro` 调用它，不包含模型 key。
+单机版可本地运行，数据落在本地 SQLite。团队协作、托管生成与订阅管理属于订阅版能力，不在本仓实现。
 
 ## 2. 环境
 
@@ -62,8 +62,8 @@ npm run tauri dev
 |---|---|
 | `PORT` | 监听端口，默认 `8080` |
 | `DATA_DIR` | SQLite、存储、构建产物目录 |
-| `AIAPP_BACKEND` | `mock`（开发）/ `pro`（真实生成） |
-| `AIAPP_PRO_URL` | Pro 服务地址，默认 `http://127.0.0.1:8090` |
+| `AIAPP_BACKEND` | `mock`（本地开发）/ `pro`（订阅模式） |
+| `AIAPP_PRO_URL` | 订阅服务地址，由订阅版提供 |
 | `AIAPP_LICENSE` | 授权 token |
 | `AIAPP_LICENSE_PUBKEY` | 验签公钥（hex） |
 | `AIAPP_ENFORCE_LICENSE` | `true` 时无有效授权拒绝生成 |
@@ -72,9 +72,9 @@ npm run tauri dev
 
 ## 6. 生成链路
 
-- `AIAPP_BACKEND=mock`：只返回开发模板，用来跑通界面，不代表真实生成。
-- `AIAPP_BACKEND=pro`：把请求转发到 `AIAPP_PRO_URL`，由 Pro 调用模型。
-- `experience: true` 的请求走 Pro 的 `/v1/generate-html`，返回单文件 HTML。
+- `AIAPP_BACKEND=mock`：本地开发模式，返回内置模板，单机可跑通界面。
+- `AIAPP_BACKEND=pro`：订阅模式，把请求转发到 `AIAPP_PRO_URL`，由订阅服务完成生成。
+- `experience: true` 的请求走订阅服务的生成接口，返回单文件 HTML。
 - 生成是异步任务：提交后轮询 `/api/jobs`，完成后在 `/api/my-apps` 查看。
 
 ## 7. 测试
@@ -120,7 +120,7 @@ python3 scripts/check-licenses.py
 
 ## 11. 常见问题
 
-- 生成报“无法连接生成服务”：先启动 `aiapp-pro`，确认 `AIAPP_PRO_URL` 和 8090 端口。
+- 生成报“无法连接生成服务”：检查 `AIAPP_PRO_URL` 与网络；单机开发改用 `AIAPP_BACKEND=mock`。
 - 首页 404 或样式丢失：先跑前端 `npm run build`，确认 `dist` 存在。
 - 登录后立刻掉线：设置固定的 `AUTH_SECRET`，不要用默认值。
 - 私有化客户绕过授权：设置 `AIAPP_ENFORCE_LICENSE=true` 并配置公钥。
@@ -139,7 +139,7 @@ python3 scripts/check-licenses.py
 
 The open-source client and server: web UI, HTTP API, desktop shell (Tauri), and mobile bridge scaffolding.
 
-Real generation lives in the closed-source `aiapp-pro` service. This repo calls it through `AIAPP_BACKEND=pro` and holds no model keys.
+The standalone edition runs locally and stores data in local SQLite. Team collaboration, hosted generation, and subscription management are subscription-edition features and are not implemented in this repo.
 
 ## 2. Requirements
 
@@ -195,8 +195,8 @@ npm run tauri dev
 |---|---|
 | `PORT` | Listen port, default `8080` |
 | `DATA_DIR` | SQLite, storage, build artifacts |
-| `AIAPP_BACKEND` | `mock` (dev) / `pro` (real generation) |
-| `AIAPP_PRO_URL` | Pro service URL, default `http://127.0.0.1:8090` |
+| `AIAPP_BACKEND` | `mock` (local dev) / `pro` (subscription mode) |
+| `AIAPP_PRO_URL` | Subscription service URL, provided by the subscription edition |
 | `AIAPP_LICENSE` | License token |
 | `AIAPP_LICENSE_PUBKEY` | Verification key (hex) |
 | `AIAPP_ENFORCE_LICENSE` | `true` rejects generation without a valid license |
@@ -205,9 +205,9 @@ npm run tauri dev
 
 ## 6. Generation path
 
-- `AIAPP_BACKEND=mock`: returns dev templates only; useful for UI work, not real generation.
-- `AIAPP_BACKEND=pro`: forwards to `AIAPP_PRO_URL`, where the model call happens.
-- `experience: true` goes to Pro's `/v1/generate-html` and returns a single-file HTML app.
+- `AIAPP_BACKEND=mock`: local dev mode with built-in templates; the standalone edition runs fully offline.
+- `AIAPP_BACKEND=pro`: subscription mode; forwards to `AIAPP_PRO_URL`, where generation happens.
+- `experience: true` uses the subscription generation endpoint and returns a single-file HTML app.
 - Generation is async: poll `/api/jobs`, then read `/api/my-apps`.
 
 ## 7. Testing
@@ -253,7 +253,7 @@ Refresh the inventory before a release: `python3 scripts/check-licenses.py --mar
 
 ## 11. Troubleshooting
 
-- "Cannot reach generation service": start `aiapp-pro`, then check `AIAPP_PRO_URL` and port 8090.
+- "Cannot reach generation service": check `AIAPP_PRO_URL` and the network; for standalone development use `AIAPP_BACKEND=mock`.
 - 404 or missing styles: run the frontend `npm run build` and confirm `dist` exists.
 - Sessions drop immediately: set a stable `AUTH_SECRET`; do not keep the default.
 - Private deployments bypass licensing: set `AIAPP_ENFORCE_LICENSE=true` and configure the public key.

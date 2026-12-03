@@ -342,7 +342,7 @@ struct AppState {
     admin_password: String,
     /// Resolved `moon` executable path (ensured available at startup, may be auto-installed).
     moon_bin: PathBuf,
-    /// Anonymous event reporting (telemetry) client (received by the closed-source Pro service).
+    /// Anonymous event reporting (telemetry) client (received by the subscription service).
     telemetry: telemetry::Telemetry,
     /// Generation jobs (in-memory hot cache, persisted to `gen_jobs`).
     jobs: Arc<Mutex<Vec<GenJob>>>,
@@ -760,7 +760,7 @@ pub async fn router() -> Router {
     let prompt = Arc::new(Mutex::new(prompt));
     // Ensure the MoonBit toolchain is available at startup (auto-install if missing), for pre-builds and generation
     let moon_bin = moon::ensure_moon_toolchain();
-    // Anonymous event reporting (telemetry) client: reports asynchronously to the closed-source Pro service when AIAPP_PRO_URL is set
+    // Anonymous event reporting (telemetry) client: reports asynchronously to the subscription service when AIAPP_PRO_URL is set
     let telemetry = telemetry::from_env();
     let state = Arc::new(AppState {
         workdir,
@@ -1716,7 +1716,7 @@ fn mock_app_content(template: &str, name: &str, lang: &str) -> String {
     }
 }
 
-/// Generate a web "experience" app: ask the Pro service for a self-contained
+/// Generate a web "experience" app: ask the subscription service for a self-contained
 /// single-file HTML page, store it on the app entry, and let the runtime area
 /// render it in a sandboxed iframe.
 async fn generate_experience(

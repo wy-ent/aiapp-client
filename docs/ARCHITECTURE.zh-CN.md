@@ -218,7 +218,7 @@ mobile/android/
 
 ### 遥测上报
 
-企业部署侧只负责**产生匿名使用事件**并上报 Pro 服务（`telemetry.rs`，`POST {PRO}/v1/telemetry`），不接触企业隐私数据；字段用 versioned schema（`docs/telemetry.schema.v1.md`）约定。上报失败静默，不影响主流程。
+企业部署侧只负责**产生匿名使用事件**并在配置后上报订阅服务（`telemetry.rs`，`POST {PRO_URL}/v1/telemetry`），不接触企业隐私数据；字段用 versioned schema（`docs/telemetry.schema.v1.md`）约定。上报失败静默，不影响主流程。
 
 ## aiapp-format / aiapp-engine / aiapp-host / aiapp-host-bridge（Phase 2 开源部分）
 
@@ -311,7 +311,7 @@ key 约定：`apps/{id}/main.wasm` 等。
 
 ## 后续演进
 
-- 真实 OpenAI 兼容后端接入（`AIAPP_BACKEND=openai` 预留，需打通 aiapp-gen 的 openai 路径到 web 生成流；当前真实生成走 Pro 服务 `aiapp-gen-pro` + `aiapp-pro-server`）。
+- 真实 OpenAI 兼容后端接入（`AIAPP_BACKEND=openai` 预留，需打通 aiapp-gen 的 openai 路径到 web 生成流；当前托管生成走订阅服务）。
 - 阿里云 OSS 存储后端接入（COS 已完成）。
 - 宿主 App（iOS/Android）：`aiapp-host-bridge`（C-ABI）已就绪，复用本后端 API 拉取 `.aiapp` 包，在端侧实现同一套 WIT 宿主能力（`aiapp-host` 桌面版为参考实现）；待端侧工程（Swift / Kotlin 脚手架）接入。
 - 独立 App 生成（Phase 3）：`aiapp pack` 已落地 Capacitor（移动）壳工程生成 + 品牌定制；后续可直接跑 `npx cap build android` 产出安装包。桌面客户端为原生工程（Xcode / WinUI 3 项目，由 `aiapp pack` 生成）自行签名发布。

@@ -1,14 +1,14 @@
 # Telemetry Schema v1 — Anonymous Event Reporting Contract
 
 > A unified, anonymous event contract for usage statistics.
-> The enterprise deployment side only **produces** events and anonymously reports them to the Pro service;
-> the closed-source side `aiapp-saas` receives and aggregates them, generating statistics and share/billing bills.
+> The enterprise deployment side only **produces** events and anonymously reports them to the subscription service;
+> the subscription side receives and aggregates them, generating statistics and share/billing bills.
 > Both sides evolve independently: **this file is the single source of truth**, and changes require bumping `schema_version`.
 
 ## Transport
 
 - Method / Path: `POST {PRO_URL}/v1/telemetry`
-- Request header: optional `X-Api-Key: <PRO_API_KEY>` (required when the Pro service is configured with a key)
+- Request header: optional `X-Api-Key: <PRO_API_KEY>` (required when the subscription service is configured with a key)
 - Protocol: HTTP/1.1, JSON body, UTF-8
 - Failure policy: **silent** (open-source side is fire-and-forget, never affects the main flow); enterprises can fully
   disable it via `AIAPP_TELEMETRY=false` (fully private mode, no revenue share / cloud statistics).
@@ -44,7 +44,7 @@
 | `app_report` | A user reports an app | `{ "app_id": "gen_1" }` | Content moderation hotspots |
 | `app_publish` | An app is published / shared | `{ "share": "public" \| "org" }` | Ecosystem activity |
 
-## Server-Side Behavior (aiapp-pro-server)
+## Server-Side Behavior (subscription service)
 
 - `POST /v1/telemetry`: lenient parsing (unrecognized types counted as `unknown`), counts aggregated by `type`,
   retains the most recent events (in-memory MVP, cap 10k entries; production uses a database / message queue).
@@ -53,6 +53,6 @@
 
 ## Evolution Rules
 
-- Adding an event type: append to this file + `aiapp-pro-server/src/saas.rs::EVENT_TYPES`.
-- Changing fields: bump `schema_version` (the Pro side can keep parsing older-version events for a while).
+- Adding an event type: append to this file and to the subscription service's event type table.
+- Changing fields: bump `schema_version` (the subscription side can keep parsing older-version events for a while).
 - Open-source side implementation: `aiapp-mb/crates/server/src/telemetry.rs`.

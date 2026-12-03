@@ -235,7 +235,7 @@ On startup (inside `router()`), the service **concurrently pre-builds the `main.
 
 ### Telemetry Reporting
 
-The enterprise deployment side only **produces anonymous usage events** and reports them to the Pro service (`telemetry.rs`, `POST {PRO}/v1/telemetry`), without touching enterprise private data; fields follow a versioned schema (`docs/telemetry.schema.v1.md`). Reporting failures are silent and do not affect the main flow.
+The enterprise deployment side only **produces anonymous usage events** and reports them to the subscription service when configured (`telemetry.rs`, `POST {PRO_URL}/v1/telemetry`), without touching enterprise private data; fields follow a versioned schema (`docs/telemetry.schema.v1.md`). Reporting failures are silent and do not affect the main flow.
 
 ## aiapp-format / aiapp-engine / aiapp-host / aiapp-host-bridge (Phase 2 open-source portion)
 
@@ -328,7 +328,7 @@ See the "Configuration" table in `README.md` and `deploy.env.example` / `.env.ex
 
 ## Future Evolution
 
-- Integration of a real OpenAI-compatible backend (`AIAPP_BACKEND=openai` reserved; needs to wire aiapp-gen's openai path into the web generation flow; current real generation goes through the Pro service `aiapp-gen-pro` + `aiapp-pro-server`).
+- Integration of a real OpenAI-compatible backend (`AIAPP_BACKEND=openai` reserved; needs to wire aiapp-gen's openai path into the web generation flow; current hosted generation goes through the subscription service).
 - Alibaba Cloud OSS storage backend integration (COS already done).
 - Host App (iOS/Android): `aiapp-host-bridge` (C-ABI) is ready, reusing this backend's API to pull `.aiapp` packages and implementing the same set of WIT host capabilities on-device (`aiapp-host` desktop is the reference implementation); awaiting client-side project (Swift / Kotlin scaffolding) integration.
 - Standalone App generation (Phase 3): `aiapp pack` already delivers Capacitor (mobile) shell project generation + branding; later `npx cap build android` can directly produce install packages. Desktop packaging framework selection is still under evaluation.

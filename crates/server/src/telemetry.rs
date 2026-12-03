@@ -1,8 +1,8 @@
 //! Anonymous event reporting client (telemetry, reserved for incentives/ad-revenue-share/billing).
 //!
 //! The open-source side (on-prem enterprise backend) only **produces** anonymous usage events,
-//! asynchronously reporting them to the closed-source Pro service at
-//! `POST {pro_url}/v1/telemetry` (`aiapp-pro-server`), where the closed-source side aggregates stats.
+//! asynchronously reporting them to the subscription service at
+//! `POST {pro_url}/v1/telemetry`, where events are aggregated.
 //!
 //! Event definitions and fields follow a versioned schema (see `docs/telemetry.schema.v1.md`),
 //! evolving independently on each side. Failed reports are silent (do not block the main flow);
@@ -23,16 +23,16 @@ pub const EVENT_TYPES: &[&str] = &[
 /// Telemetry client.
 #[derive(Clone)]
 pub struct Telemetry {
-    /// Pro service base URL (`AIAPP_PRO_URL`); empty means disabled.
+    /// Subscription service base URL (`AIAPP_PRO_URL`); empty means disabled.
     pro_url: String,
-    /// Pro service API Key (optional, `X-Api-Key` header).
+    /// Subscription service API key (optional, `X-Api-Key` header).
     api_key: String,
     /// Whether reporting is enabled (`AIAPP_TELEMETRY`, default true; set false to disable).
     enabled: bool,
 }
 
 impl Telemetry {
-    /// Whether reporting is enabled (Pro URL configured and not explicitly disabled).
+    /// Whether reporting is enabled (subscription URL configured and not explicitly disabled).
     pub fn enabled(&self) -> bool {
         self.enabled && !self.pro_url.is_empty()
     }
@@ -70,7 +70,7 @@ impl Telemetry {
         });
     }
 
-    /// Build the client (disabled when no Pro URL is configured).
+    /// Build the client (disabled when no subscription URL is configured).
     pub fn new(pro_url: String, api_key: String, enabled: bool) -> Self {
         Telemetry {
             pro_url,
@@ -98,7 +98,7 @@ pub fn from_env() -> Telemetry {
         .unwrap_or(true);
     if !pro_url.is_empty() {
         println!(
-            "[telemetry] Anonymous event reporting: {} (Pro service {pro_url}), AIAPP_TELEMETRY={enabled}",
+            "[telemetry] Anonymous event reporting: {} (subscription service {pro_url}), AIAPP_TELEMETRY={enabled}",
             if enabled { "enabled" } else { "disabled" }
         );
     }
