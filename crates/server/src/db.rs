@@ -29,6 +29,28 @@ pub struct Database {
 }
 
 impl Database {
+    /// Return SQL with `?` placeholders rewritten to `$1...$n` for PostgreSQL.
+    /// Results are cached and leaked once per unique statement; the set is bounded.
+    fn sql(&self, sql: &str) -> &'static str {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+
+        static CACHE: OnceLock<Mutex<HashMap<(String, bool), &'static str>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (sql.to_string(), self.is_pg);
+        if let Some(hit) = cache.lock().unwrap().get(&key) {
+            return hit;
+        }
+        let text = if self.is_pg {
+            rewrite_placeholders(sql)
+        } else {
+            sql.to_string()
+        };
+        let leaked: &'static str = Box::leak(text.into_boxed_str());
+        cache.lock().unwrap().insert(key, leaked);
+        leaked
+    }
+
     /// Normalize a SQLite connection string: sqlx resolves relative paths (especially `sqlite://./x`)
     /// unreliably, mistaking `./` for the root directory. Here relative paths are uniformly resolved to
     /// absolute paths and handed to sqlx in `sqlite:///abs` form.
@@ -131,7 +153,7 @@ impl Database {
             None => return Ok(()),
         };
 
-        sqlx::query(
+        sqlx::query(self.sql(
             r#"CREATE TABLE IF NOT EXISTS apps (
                 id          TEXT PRIMARY KEY,
                 name        TEXT NOT NULL,
@@ -160,7 +182,7 @@ impl Database {
                 deployment  TEXT NOT NULL DEFAULT 'hosted',
                 external_url TEXT NOT NULL DEFAULT ''
             )"#,
-        )
+        ))
         .execute(pool)
         .await?;
 
@@ -222,13 +244,13 @@ impl Database {
             .await;
         // After backfilling category/share on legacy tables, mark historically public apps as publicly
         // shared, so they do not all become private and invisible
-        let _ = sqlx::query(
+        let _ = sqlx::query(self.sql(
             "UPDATE apps SET share = 'public' WHERE share = 'private' AND visibility = 'public'",
-        )
+        ))
         .execute(pool)
         .await;
 
-        sqlx::query(
+        sqlx::query(self.sql(
             r#"CREATE TABLE IF NOT EXISTS users (
                 id             TEXT PRIMARY KEY,
                 name           TEXT NOT NULL,
@@ -241,7 +263,7 @@ impl Database {
                 created_at     TEXT NOT NULL DEFAULT '',
                 password_hash  TEXT NOT NULL DEFAULT ''
             )"#,
-        )
+        ))
         .execute(pool)
         .await?;
 
@@ -266,17 +288,17 @@ impl Database {
         self.ensure_column(pool, "users", "ad_bonus", "BIGINT NOT NULL DEFAULT 0")
             .await;
 
-        sqlx::query(
+        sqlx::query(self.sql(
             r#"CREATE TABLE IF NOT EXISTS prompts (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             )"#,
-        )
+        ))
         .execute(pool)
         .await?;
 
         // Per-user, per-app data (cloud storage for app state, injected by the host runtime).
-        sqlx::query(
+        sqlx::query(self.sql(
             r#"CREATE TABLE IF NOT EXISTS app_data (
                 user_id    TEXT NOT NULL,
                 app_id     TEXT NOT NULL,
@@ -284,24 +306,24 @@ impl Database {
                 updated_at TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (user_id, app_id)
             )"#,
-        )
+        ))
         .execute(pool)
         .await?;
 
         // User favorites ("collected" apps). Replaces the old implicit "installed" launch list.
-        sqlx::query(
+        sqlx::query(self.sql(
             r#"CREATE TABLE IF NOT EXISTS favorites (
                 user_id    TEXT NOT NULL,
                 app_id     TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (user_id, app_id)
             )"#,
-        )
+        ))
         .execute(pool)
         .await?;
 
         // Context-scoped favorites: personal space ("") and each organization are separate.
-        sqlx::query(
+        sqlx::query(self.sql(
             r#"CREATE TABLE IF NOT EXISTS favorites_ctx (
                 user_id    TEXT NOT NULL,
                 app_id     TEXT NOT NULL,
@@ -309,20 +331,20 @@ impl Database {
                 created_at TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (user_id, app_id, ctx)
             )"#,
-        )
+        ))
         .execute(pool)
         .await?;
-        let _ = sqlx::query(
+        let _ = sqlx::query(self.sql(
             "INSERT INTO favorites_ctx (user_id, app_id, ctx, created_at) \
              SELECT user_id, app_id, '', created_at FROM favorites ON CONFLICT DO NOTHING",
-        )
+        ))
         .execute(pool)
         .await;
         // Legacy rows are migrated; clear them so a re-run cannot resurrect unfavorited apps.
-        let _ = sqlx::query("DELETE FROM favorites").execute(pool).await;
+        let _ = sqlx::query(self.sql("DELETE FROM favorites")).execute(pool).await;
 
         // Context-scoped per-user/per-app data: switching workspace switches the data set.
-        sqlx::query(
+        sqlx::query(self.sql(
             r#"CREATE TABLE IF NOT EXISTS app_data_ctx (
                 user_id    TEXT NOT NULL,
                 app_id     TEXT NOT NULL,
@@ -331,19 +353,19 @@ impl Database {
                 updated_at TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (user_id, app_id, ctx)
             )"#,
-        )
+        ))
         .execute(pool)
         .await?;
-        let _ = sqlx::query(
+        let _ = sqlx::query(self.sql(
             "INSERT INTO app_data_ctx (user_id, app_id, ctx, data, updated_at) \
              SELECT user_id, app_id, '', data, updated_at FROM app_data ON CONFLICT DO NOTHING",
-        )
+        ))
         .execute(pool)
         .await;
-        let _ = sqlx::query("DELETE FROM app_data").execute(pool).await;
+        let _ = sqlx::query(self.sql("DELETE FROM app_data")).execute(pool).await;
 
         // Generation jobs: one row per generation request so progress survives reloads/restarts.
-        sqlx::query(
+        sqlx::query(self.sql(
             r#"CREATE TABLE IF NOT EXISTS gen_jobs (
                 id          TEXT PRIMARY KEY,
                 user_id     TEXT NOT NULL,
@@ -355,7 +377,7 @@ impl Database {
                 created_at  TEXT NOT NULL DEFAULT '',
                 updated_at  TEXT NOT NULL DEFAULT ''
             )"#,
-        )
+        ))
         .execute(pool)
         .await?;
         // Backfill: live progress (stage / percent / ETA) for the generation cards.
@@ -372,7 +394,7 @@ impl Database {
         .await;
 
         // Immutable version snapshots: every publish/update/rollback appends one row.
-        sqlx::query(
+        sqlx::query(self.sql(
             r#"CREATE TABLE IF NOT EXISTS app_versions (
                 app_id     TEXT NOT NULL,
                 version    TEXT NOT NULL,
@@ -382,7 +404,7 @@ impl Database {
                 created_at TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (app_id, version)
             )"#,
-        )
+        ))
         .execute(pool)
         .await?;
         // Version records keep the user message that produced them (conversation context).
@@ -395,17 +417,17 @@ impl Database {
 
         // Admin-managed settings (enterprise SSO config, future storage keys, ...).
         // Secrets are encrypted before they reach this table.
-        sqlx::query(
+        sqlx::query(self.sql(
             r#"CREATE TABLE IF NOT EXISTS settings (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             )"#,
-        )
+        ))
         .execute(pool)
         .await?;
 
         // Enterprise SSO identity binding: one IdP subject → one platform user.
-        sqlx::query(
+        sqlx::query(self.sql(
             r#"CREATE TABLE IF NOT EXISTS sso_identities (
                 provider   TEXT NOT NULL,
                 subject    TEXT NOT NULL,
@@ -414,12 +436,12 @@ impl Database {
                 created_at TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (provider, subject)
             )"#,
-        )
+        ))
         .execute(pool)
         .await?;
 
         // Organizations: one account can belong to many, and switches context (personal ⇄ org).
-        sqlx::query(
+        sqlx::query(self.sql(
             r#"CREATE TABLE IF NOT EXISTS orgs (
                 id         TEXT PRIMARY KEY,
                 name       TEXT NOT NULL,
@@ -427,10 +449,10 @@ impl Database {
                 owner_id   TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT ''
             )"#,
-        )
+        ))
         .execute(pool)
         .await?;
-        sqlx::query(
+        sqlx::query(self.sql(
             r#"CREATE TABLE IF NOT EXISTS org_members (
                 org_id     TEXT NOT NULL,
                 user_id    TEXT NOT NULL,
@@ -438,32 +460,32 @@ impl Database {
                 created_at TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (org_id, user_id)
             )"#,
-        )
+        ))
         .execute(pool)
         .await?;
         // Verified emails (from the IdP) let one person keep ONE account across password + SSO.
-        sqlx::query(
+        sqlx::query(self.sql(
             r#"CREATE TABLE IF NOT EXISTS user_emails (
                 email   TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL
             )"#,
-        )
+        ))
         .execute(pool)
         .await?;
 
         // Which organization an app is shared with ('' = personal). Backfilled once for legacy rows.
         self.ensure_column(pool, "apps", "org", "TEXT NOT NULL DEFAULT ''")
             .await;
-        let _ = sqlx::query(
+        let _ = sqlx::query(self.sql(
             "UPDATE apps SET org = COALESCE((SELECT org FROM users WHERE users.id = apps.owner), '') \
              WHERE share = 'org' AND org = ''",
-        )
+        ))
         .execute(pool)
         .await;
 
         // Content alerts: text that tripped the policy word list (user messages / app copy),
         // surfaced to admins as an early warning even when generation itself is allowed.
-        sqlx::query(
+        sqlx::query(self.sql(
             r#"CREATE TABLE IF NOT EXISTS content_alerts (
                 id         TEXT PRIMARY KEY,
                 source     TEXT NOT NULL DEFAULT '',
@@ -474,7 +496,7 @@ impl Database {
                 status     TEXT NOT NULL DEFAULT 'open',
                 created_at TEXT NOT NULL DEFAULT ''
             )"#,
-        )
+        ))
         .execute(pool)
         .await?;
 
@@ -487,14 +509,14 @@ impl Database {
             Some(p) => p,
             None => return,
         };
-        let _ = sqlx::query(
+        let _ = sqlx::query(self.sql(
             r#"INSERT INTO app_versions (app_id, version, html, source, wasm, manifest, changelog, created_at, prompt)
                VALUES (?,?,?,?,?,?,?,?,?)
                ON CONFLICT (app_id, version) DO UPDATE SET
                  html=excluded.html, source=excluded.source, wasm=excluded.wasm,
                  manifest=excluded.manifest, changelog=excluded.changelog,
                  created_at=excluded.created_at, prompt=excluded.prompt"#,
-        )
+        ))
         .bind(&v.app_id)
         .bind(&v.version)
         .bind(&v.html)
@@ -514,10 +536,10 @@ impl Database {
             Some(p) => p,
             None => return Vec::new(),
         };
-        let rows = sqlx::query(
+        let rows = sqlx::query(self.sql(
             "SELECT app_id, version, html, source, wasm, manifest, changelog, created_at, prompt \
              FROM app_versions WHERE app_id = ? ORDER BY created_at DESC, version DESC",
-        )
+        ))
         .bind(app_id)
         .fetch_all(pool)
         .await
@@ -540,10 +562,10 @@ impl Database {
     /// One version snapshot.
     pub async fn get_version(&self, app_id: &str, version: &str) -> Option<AppVersion> {
         let pool = self.pool.as_ref()?;
-        let row = sqlx::query(
+        let row = sqlx::query(self.sql(
             "SELECT app_id, version, html, source, wasm, manifest, changelog, created_at, prompt \
              FROM app_versions WHERE app_id = ? AND version = ?",
-        )
+        ))
         .bind(app_id)
         .bind(version)
         .fetch_optional(pool)
@@ -569,7 +591,7 @@ impl Database {
             Some(p) => p,
             None => return Vec::new(),
         };
-        let rows = sqlx::query("SELECT * FROM gen_jobs ORDER BY created_at")
+        let rows = sqlx::query(self.sql("SELECT * FROM gen_jobs ORDER BY created_at"))
             .fetch_all(pool)
             .await
             .unwrap_or_default();
@@ -597,7 +619,7 @@ impl Database {
             Some(p) => p,
             None => return,
         };
-        let _ = sqlx::query(
+        let _ = sqlx::query(self.sql(
             r#"INSERT INTO gen_jobs
                (id,user_id,description,status,message,category,app_id,created_at,updated_at,stage,percent,eta_seconds)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
@@ -606,7 +628,7 @@ impl Database {
                  message=excluded.message, category=excluded.category,
                  app_id=excluded.app_id, updated_at=excluded.updated_at,
                  stage=excluded.stage, percent=excluded.percent, eta_seconds=excluded.eta_seconds"#,
-        )
+        ))
         .bind(&job.id)
         .bind(&job.user_id)
         .bind(&job.description)
@@ -629,9 +651,9 @@ impl Database {
             Some(p) => p,
             None => return Vec::new(),
         };
-        let rows = sqlx::query_as::<_, (String,)>(
+        let rows = sqlx::query_as::<_, (String,)>(self.sql(
             "SELECT app_id FROM favorites_ctx WHERE user_id = ? AND ctx = ? ORDER BY created_at",
-        )
+        ))
         .bind(user_id)
         .bind(ctx)
         .fetch_all(pool)
@@ -653,11 +675,11 @@ impl Database {
             None => return favorited,
         };
         if favorited {
-            let _ = sqlx::query(
+            let _ = sqlx::query(self.sql(
                 r#"INSERT INTO favorites_ctx (user_id, app_id, ctx, created_at)
                    VALUES (?, ?, ?, ?)
                    ON CONFLICT (user_id, app_id, ctx) DO NOTHING"#,
-            )
+            ))
             .bind(user_id)
             .bind(app_id)
             .bind(ctx)
@@ -665,9 +687,9 @@ impl Database {
             .execute(pool)
             .await;
         } else {
-            let _ = sqlx::query(
+            let _ = sqlx::query(self.sql(
                 "DELETE FROM favorites_ctx WHERE user_id = ? AND app_id = ? AND ctx = ?",
-            )
+            ))
             .bind(user_id)
             .bind(app_id)
             .bind(ctx)
@@ -680,9 +702,9 @@ impl Database {
     /// Load the cloud data blob of one app for one user in one context.
     pub async fn load_app_data(&self, user_id: &str, app_id: &str, ctx: &str) -> Option<String> {
         let pool = self.pool.as_ref()?;
-        let row: Option<(String,)> = sqlx::query_as(
+        let row: Option<(String,)> = sqlx::query_as(self.sql(
             "SELECT data FROM app_data_ctx WHERE user_id = ? AND app_id = ? AND ctx = ?",
-        )
+        ))
         .bind(user_id)
         .bind(app_id)
         .bind(ctx)
@@ -698,7 +720,7 @@ impl Database {
             Some(p) => p,
             None => return Vec::new(),
         };
-        sqlx::query_as("SELECT user_id, app_id, ctx, data FROM app_data_ctx")
+        sqlx::query_as(self.sql("SELECT user_id, app_id, ctx, data FROM app_data_ctx"))
             .fetch_all(pool)
             .await
             .unwrap_or_default()
@@ -710,13 +732,13 @@ impl Database {
             Some(p) => p,
             None => return,
         };
-        let _ = sqlx::query(
+        let _ = sqlx::query(self.sql(
             r#"INSERT INTO app_data_ctx (user_id, app_id, ctx, data, updated_at)
                VALUES (?, ?, ?, ?, ?)
                ON CONFLICT (user_id, app_id, ctx) DO UPDATE SET
                  data = excluded.data,
                  updated_at = excluded.updated_at"#,
-        )
+        ))
         .bind(user_id)
         .bind(app_id)
         .bind(ctx)
@@ -733,7 +755,7 @@ impl Database {
             None => return 0,
         };
         let row: Option<(i64,)> =
-            sqlx::query_as("SELECT COALESCE(SUM(LENGTH(data)), 0) FROM app_data WHERE user_id = ?")
+            sqlx::query_as(self.sql("SELECT COALESCE(SUM(LENGTH(data)), 0) FROM app_data WHERE user_id = ?"))
                 .bind(user_id)
                 .fetch_optional(pool)
                 .await
@@ -746,10 +768,10 @@ impl Database {
     /// `IF NOT EXISTS`, so this probes via `PRAGMA table_info` and only ALTERs when the column is missing.
     async fn ensure_column(&self, pool: &AnyPool, table: &str, column: &str, ddl: &str) {
         let exists = if self.is_pg {
-            match sqlx::query(
+            match sqlx::query(self.sql(
                 "SELECT column_name FROM information_schema.columns \
                  WHERE table_name = ? AND column_name = ?",
-            )
+            ))
             .bind(table)
             .bind(column)
             .fetch_optional(pool)
@@ -759,7 +781,7 @@ impl Database {
                 Err(_) => false,
             }
         } else {
-            match sqlx::query(&format!("PRAGMA table_info({table})"))
+            match sqlx::query(self.sql(&format!("PRAGMA table_info({table})")))
                 .fetch_all(pool)
                 .await
             {
@@ -774,7 +796,7 @@ impl Database {
         if exists {
             return;
         }
-        let _ = sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
+        let _ = sqlx::query(self.sql(&format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}")))
             .execute(pool)
             .await;
     }
@@ -789,7 +811,7 @@ impl Database {
         let platforms = serde_json::to_string(&app.platforms).unwrap_or_else(|_| "[]".into());
         let capabilities = serde_json::to_string(&app.capabilities).unwrap_or_else(|_| "[]".into());
         let cloud_keys = serde_json::to_string(&app.cloud_keys).unwrap_or_else(|_| "[]".into());
-        let _ = sqlx::query(
+        let _ = sqlx::query(self.sql(
             r#"INSERT INTO apps
                (id,name,description,tags,platforms,capabilities,cloud_keys,template,source,created_at,version,
                 owner,visibility,status,launches,report,review_note,tier,category,share,wasm,html,net,kind,hide_branding,
@@ -813,7 +835,7 @@ impl Database {
                  pending_description=excluded.pending_description, pending_template=excluded.pending_template,
                  pending_created_at=excluded.pending_created_at, pending_html=excluded.pending_html,
                  pending_wasm=excluded.pending_wasm, pending_prompt=excluded.pending_prompt"#,
-        )
+        ))
         .bind(&app.id)
         .bind(&app.name)
         .bind(&app.description)
@@ -862,31 +884,31 @@ impl Database {
         };
         // Irreversible delete: the app row, every version snapshot, favorites, and the app
         // reference on generation jobs. Content alerts stay as an audit trail.
-        let _ = sqlx::query("DELETE FROM apps WHERE id = ?")
+        let _ = sqlx::query(self.sql("DELETE FROM apps WHERE id = ?"))
             .bind(id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM app_versions WHERE app_id = ?")
+        let _ = sqlx::query(self.sql("DELETE FROM app_versions WHERE app_id = ?"))
             .bind(id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM favorites WHERE app_id = ?")
+        let _ = sqlx::query(self.sql("DELETE FROM favorites WHERE app_id = ?"))
             .bind(id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM favorites_ctx WHERE app_id = ?")
+        let _ = sqlx::query(self.sql("DELETE FROM favorites_ctx WHERE app_id = ?"))
             .bind(id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM app_data WHERE app_id = ?")
+        let _ = sqlx::query(self.sql("DELETE FROM app_data WHERE app_id = ?"))
             .bind(id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM app_data_ctx WHERE app_id = ?")
+        let _ = sqlx::query(self.sql("DELETE FROM app_data_ctx WHERE app_id = ?"))
             .bind(id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("UPDATE gen_jobs SET app_id = '' WHERE app_id = ?")
+        let _ = sqlx::query(self.sql("UPDATE gen_jobs SET app_id = '' WHERE app_id = ?"))
             .bind(id)
             .execute(pool)
             .await;
@@ -895,7 +917,7 @@ impl Database {
     /// Load all apps. Returns None when the database is empty or on error.
     pub async fn load_apps(&self) -> Option<Vec<MarketApp>> {
         let pool = self.pool.as_ref()?;
-        let rows = sqlx::query("SELECT * FROM apps")
+        let rows = sqlx::query(self.sql("SELECT * FROM apps"))
             .fetch_all(pool)
             .await
             .ok()?;
@@ -913,7 +935,7 @@ impl Database {
             None => return,
         };
         let installed = serde_json::to_string(&u.installed).unwrap_or_else(|_| "[]".into());
-        match sqlx::query(
+        match sqlx::query(self.sql(
             r#"INSERT INTO users
                (id,name,role,status,apps_generated,launches,incentive,org,created_at,password_hash,installed,ai_api_key,ai_base_url,ai_model,plan,ad_bonus)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -924,7 +946,7 @@ impl Database {
                  password_hash=excluded.password_hash, installed=excluded.installed,
                  ai_api_key=excluded.ai_api_key, ai_base_url=excluded.ai_base_url, ai_model=excluded.ai_model,
                  plan=excluded.plan, ad_bonus=excluded.ad_bonus"#,
-        )
+        ))
         .bind(&u.id)
         .bind(&u.name)
         .bind(&u.role)
@@ -952,7 +974,7 @@ impl Database {
     /// Find a user by username (including password hash), used for login verification.
     pub async fn find_user_by_name(&self, name: &str) -> Option<AppUser> {
         let pool = self.pool.as_ref()?;
-        let row = sqlx::query("SELECT * FROM users WHERE name = ?")
+        let row = sqlx::query(self.sql("SELECT * FROM users WHERE name = ?"))
             .bind(name)
             .fetch_optional(pool)
             .await
@@ -963,7 +985,7 @@ impl Database {
     /// Find a user by id (including password hash).
     pub async fn get_user(&self, id: &str) -> Option<AppUser> {
         let pool = self.pool.as_ref()?;
-        let row = sqlx::query("SELECT * FROM users WHERE id = ?")
+        let row = sqlx::query(self.sql("SELECT * FROM users WHERE id = ?"))
             .bind(id)
             .fetch_optional(pool)
             .await
@@ -974,7 +996,7 @@ impl Database {
     /// Load all users.
     pub async fn load_users(&self) -> Option<Vec<AppUser>> {
         let pool = self.pool.as_ref()?;
-        let rows = sqlx::query("SELECT * FROM users")
+        let rows = sqlx::query(self.sql("SELECT * FROM users"))
             .fetch_all(pool)
             .await
             .ok()?;
@@ -991,10 +1013,10 @@ impl Database {
             Some(p) => p,
             None => return,
         };
-        let _ = sqlx::query(
+        let _ = sqlx::query(self.sql(
             "INSERT INTO prompts (key, value) VALUES ('gen_prompt', ?) \
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        )
+        ))
         .bind(prompt)
         .execute(pool)
         .await;
@@ -1003,7 +1025,7 @@ impl Database {
     /// Load the admin prompt.
     pub async fn load_prompt(&self) -> Option<String> {
         let pool = self.pool.as_ref()?;
-        let row = sqlx::query("SELECT value FROM prompts WHERE key = 'gen_prompt'")
+        let row = sqlx::query(self.sql("SELECT value FROM prompts WHERE key = 'gen_prompt'"))
             .fetch_optional(pool)
             .await
             .ok()??;
@@ -1013,7 +1035,7 @@ impl Database {
     /// Read one admin setting (stored as-is; secrets are already encrypted by the caller).
     pub async fn get_setting(&self, key: &str) -> Option<String> {
         let pool = self.pool.as_ref()?;
-        let row = sqlx::query("SELECT value FROM settings WHERE key = ?")
+        let row = sqlx::query(self.sql("SELECT value FROM settings WHERE key = ?"))
             .bind(key)
             .fetch_optional(pool)
             .await
@@ -1027,10 +1049,10 @@ impl Database {
             Some(p) => p,
             None => return,
         };
-        let _ = sqlx::query(
+        let _ = sqlx::query(self.sql(
             "INSERT INTO settings (key, value) VALUES (?, ?) \
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        )
+        ))
         .bind(key)
         .bind(value)
         .execute(pool)
@@ -1041,7 +1063,7 @@ impl Database {
     pub async fn find_sso_user(&self, provider: &str, subject: &str) -> Option<String> {
         let pool = self.pool.as_ref()?;
         let row =
-            sqlx::query("SELECT user_id FROM sso_identities WHERE provider = ? AND subject = ?")
+            sqlx::query(self.sql("SELECT user_id FROM sso_identities WHERE provider = ? AND subject = ?"))
                 .bind(provider)
                 .bind(subject)
                 .fetch_optional(pool)
@@ -1062,11 +1084,11 @@ impl Database {
             Some(p) => p,
             None => return,
         };
-        let _ = sqlx::query(
+        let _ = sqlx::query(self.sql(
             "INSERT INTO sso_identities (provider, subject, user_id, email, created_at) \
              VALUES (?,?,?,?,?) \
              ON CONFLICT (provider, subject) DO UPDATE SET user_id = excluded.user_id, email = excluded.email",
-        )
+        ))
         .bind(provider)
         .bind(subject)
         .bind(user_id)
@@ -1085,7 +1107,7 @@ impl Database {
             return None;
         }
         let pool = self.pool.as_ref()?;
-        let row = sqlx::query("SELECT user_id FROM user_emails WHERE email = ?")
+        let row = sqlx::query(self.sql("SELECT user_id FROM user_emails WHERE email = ?"))
             .bind(&email)
             .fetch_optional(pool)
             .await
@@ -1103,10 +1125,10 @@ impl Database {
             Some(p) => p,
             None => return,
         };
-        let _ = sqlx::query(
+        let _ = sqlx::query(self.sql(
             "INSERT INTO user_emails (email, user_id) VALUES (?, ?) \
              ON CONFLICT (email) DO NOTHING",
-        )
+        ))
         .bind(&email)
         .bind(user_id)
         .execute(pool)
@@ -1118,10 +1140,10 @@ impl Database {
             Some(p) => p,
             None => return,
         };
-        let _ = sqlx::query(
+        let _ = sqlx::query(self.sql(
             r#"INSERT INTO orgs (id,name,join_code,owner_id,created_at) VALUES (?,?,?,?,?)
                ON CONFLICT (id) DO UPDATE SET name=excluded.name, join_code=excluded.join_code"#,
-        )
+        ))
         .bind(&org.id)
         .bind(&org.name)
         .bind(&org.join_code)
@@ -1133,7 +1155,7 @@ impl Database {
 
     pub async fn get_org(&self, id: &str) -> Option<Org> {
         let pool = self.pool.as_ref()?;
-        let row = sqlx::query("SELECT * FROM orgs WHERE id = ?")
+        let row = sqlx::query(self.sql("SELECT * FROM orgs WHERE id = ?"))
             .bind(id)
             .fetch_optional(pool)
             .await
@@ -1147,7 +1169,7 @@ impl Database {
             return None;
         }
         let pool = self.pool.as_ref()?;
-        let row = sqlx::query("SELECT * FROM orgs WHERE join_code = ?")
+        let row = sqlx::query(self.sql("SELECT * FROM orgs WHERE join_code = ?"))
             .bind(code)
             .fetch_optional(pool)
             .await
@@ -1161,10 +1183,10 @@ impl Database {
             Some(p) => p,
             None => return,
         };
-        let _ = sqlx::query(
+        let _ = sqlx::query(self.sql(
             "INSERT INTO org_members (org_id,user_id,role,created_at) VALUES (?,?,?,?) \
              ON CONFLICT (org_id, user_id) DO UPDATE SET role = excluded.role",
-        )
+        ))
         .bind(org_id)
         .bind(user_id)
         .bind(role)
@@ -1176,7 +1198,7 @@ impl Database {
     /// Role of one user inside one org (`None` = not a member).
     pub async fn org_role(&self, org_id: &str, user_id: &str) -> Option<String> {
         let pool = self.pool.as_ref()?;
-        let row = sqlx::query("SELECT role FROM org_members WHERE org_id = ? AND user_id = ?")
+        let row = sqlx::query(self.sql("SELECT role FROM org_members WHERE org_id = ? AND user_id = ?"))
             .bind(org_id)
             .bind(user_id)
             .fetch_optional(pool)
@@ -1191,10 +1213,10 @@ impl Database {
             Some(p) => p,
             None => return Vec::new(),
         };
-        let rows = sqlx::query(
+        let rows = sqlx::query(self.sql(
             "SELECT o.*, m.role AS member_role FROM orgs o \
              JOIN org_members m ON m.org_id = o.id WHERE m.user_id = ? ORDER BY o.created_at",
-        )
+        ))
         .bind(user_id)
         .fetch_all(pool)
         .await
@@ -1215,11 +1237,11 @@ impl Database {
             Some(p) => p,
             None => return,
         };
-        let _ = sqlx::query(
+        let _ = sqlx::query(self.sql(
             r#"INSERT INTO content_alerts (id,source,ref_id,user_id,text,terms,status,created_at)
                VALUES (?,?,?,?,?,?,?,?)
                ON CONFLICT (id) DO NOTHING"#,
-        )
+        ))
         .bind(&alert.id)
         .bind(&alert.source)
         .bind(&alert.ref_id)
@@ -1238,7 +1260,7 @@ impl Database {
             Some(p) => p,
             None => return Vec::new(),
         };
-        let rows = sqlx::query("SELECT * FROM content_alerts ORDER BY created_at DESC LIMIT ?")
+        let rows = sqlx::query(self.sql("SELECT * FROM content_alerts ORDER BY created_at DESC LIMIT ?"))
             .bind(limit)
             .fetch_all(pool)
             .await
@@ -1262,7 +1284,7 @@ impl Database {
             Some(p) => p,
             None => return,
         };
-        let _ = sqlx::query("UPDATE content_alerts SET status = 'resolved' WHERE id = ?")
+        let _ = sqlx::query(self.sql("UPDATE content_alerts SET status = 'resolved' WHERE id = ?"))
             .bind(id)
             .execute(pool)
             .await;
@@ -1369,4 +1391,31 @@ fn row_to_user(r: &AnyRow) -> AppUser {
         plan: r.try_get("plan").unwrap_or_else(|_| "free".into()),
         ad_bonus: r.try_get::<i64, _>("ad_bonus").unwrap_or(0) as u64,
     }
+}
+
+/// Rewrite `?` placeholders to `$1...$n`, skipping quoted literals.
+fn rewrite_placeholders(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut n = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    for c in sql.chars() {
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            out.push(c);
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            out.push(c);
+            continue;
+        }
+        if c == '?' && !in_single && !in_double {
+            n += 1;
+            out.push_str(&format!("${n}"));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
