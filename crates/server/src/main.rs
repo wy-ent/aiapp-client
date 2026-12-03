@@ -334,6 +334,8 @@ struct AppState {
     auth_secret: String,
     /// Whether database persistence is enabled (determines whether registration/multi-user is available).
     auth_enabled: bool,
+    /// Standalone single-user mode: requests without a token run as the local admin.
+    single_user: bool,
     /// Initial admin username (used for login in dev mode).
     admin_username: String,
     /// Whether the org-shared scope is offered (enterprise / private deployment only).
@@ -762,6 +764,9 @@ pub async fn router() -> Router {
     let moon_bin = moon::ensure_moon_toolchain();
     // Anonymous event reporting (telemetry) client: reports asynchronously to the subscription service when AIAPP_PRO_URL is set
     let telemetry = telemetry::from_env();
+    let single_user = std::env::var("AIAPP_SINGLE_USER")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE"))
+        .unwrap_or(false);
     let state = Arc::new(AppState {
         workdir,
         data_dir: cfg.data_dir.clone(),
@@ -772,6 +777,7 @@ pub async fn router() -> Router {
         storage,
         auth_secret: cfg.auth_secret.clone(),
         auth_enabled,
+        single_user,
         admin_username: cfg.admin_username.clone(),
         admin_password: cfg.admin_password.clone(),
         org_share_enabled: cfg.org_share_enabled,
@@ -1716,9 +1722,154 @@ fn mock_app_content(template: &str, name: &str, lang: &str) -> String {
     }
 }
 
-/// Generate a web "experience" app: ask the subscription service for a self-contained
-/// single-file HTML page, store it on the app entry, and let the runtime area
-/// render it in a sandboxed iframe.
+/// Call the subscription generation service for a single-file HTML app.
+async fn call_pro_html(
+    config: &GenConfig,
+    req: &GenerateRequest,
+) -> Result<serde_json::Value, String> {
+    let url = format!("{}/v1/generate-html", config.pro_url.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(150))
+        .build()
+        .map_err(|e| format!("生成服务客户端初始化失败: {e}"))?;
+    let mut request = client.post(&url).json(&json!({
+        "description": req.description.trim(),
+        "template": req.template,
+        "repair": 1,
+        "standalone": req.standalone,
+        "deploy_domain": req.deploy_domain,
+        "deploy_database": req.deploy_database,
+    }));
+    if !config.pro_api_key.is_empty() {
+        request = request.header("X-Api-Key", &config.pro_api_key);
+    }
+    let response = request.send().await.map_err(|e| {
+        if e.is_timeout() {
+            "生成服务响应超时，请稍后重试".to_string()
+        } else if e.is_connect() {
+            "无法连接生成服务，请确认服务已启动".to_string()
+        } else {
+            format!("调用生成服务失败: {e}")
+        }
+    })?;
+    let status = response.status();
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("生成服务响应解析失败: {e}"))?;
+    if !status.is_success() || body.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let msg = body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("生成服务返回失败");
+        return Err(msg.to_string());
+    }
+    Ok(body)
+}
+
+/// Call an OpenAI-compatible endpoint with the user's own key (standalone mode).
+async fn call_openai_html(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    req: &GenerateRequest,
+) -> Result<serde_json::Value, String> {
+    let base = if base_url.trim().is_empty() {
+        "https://api.openai.com/v1"
+    } else {
+        base_url.trim()
+    };
+    let url = format!("{}/chat/completions", base.trim_end_matches('/'));
+    let model = if model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        model.trim()
+    };
+    let system = r#"你是资深前端工程师。根据用户描述生成一个单文件、零依赖、可交互的 HTML 应用。
+只输出一个 JSON 对象，不要解释、不要 markdown 围栏：
+{"name":"应用名（≤12字）","summary":"一句话介绍","category":"tool","html":"<!DOCTYPE html>..."}
+硬性要求：
+1. 单文件，CSS 在 <style>，JS 在 <script>，不引用任何外部资源（SVG 命名空间除外）。
+2. 数据用 localStorage 持久化，键名加应用前缀；不使用 sessionStorage / IndexedDB / Cookie。
+3. 不使用 alert / confirm / prompt；反馈用页面内提示。
+4. 不使用 fetch / XMLHttpRequest / WebSocket。
+5. 移动端优先，viewport 自适应，按钮最小 44px。
+6. 打开即用，有合理空状态，增删改查真实可用。"#;
+    let body = json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": req.description.trim()}
+        ],
+        "temperature": 0.4
+    });
+    let response = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(150))
+        .build()
+        .map_err(|e| format!("模型客户端初始化失败: {e}"))?
+        .post(&url)
+        .bearer_auth(api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                "模型响应超时，请稍后重试".to_string()
+            } else if e.is_connect() {
+                "无法连接模型服务，请检查 Base URL".to_string()
+            } else {
+                format!("调用模型失败: {e}")
+            }
+        })?;
+    let status = response.status();
+    let payload: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("模型响应解析失败: {e}"))?;
+    if !status.is_success() {
+        let msg = payload
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("模型返回失败");
+        return Err(msg.to_string());
+    }
+    let content = payload
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "模型没有返回内容".to_string())?;
+    let cleaned = content
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let start = cleaned
+        .find('{')
+        .ok_or_else(|| "模型输出中没有 JSON".to_string())?;
+    let end = cleaned
+        .rfind('}')
+        .ok_or_else(|| "模型输出中没有完整 JSON".to_string())?;
+    let value: serde_json::Value = serde_json::from_str(&cleaned[start..=end])
+        .map_err(|e| format!("模型 JSON 解析失败: {e}"))?;
+    let html = value.get("html").and_then(|v| v.as_str()).unwrap_or_default();
+    if !html.to_lowercase().contains("<!doctype html") {
+        return Err("模型没有返回完整的 HTML 页面".into());
+    }
+    Ok(json!({
+        "ok": true,
+        "name": value.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+        "summary": value.get("summary").and_then(|v| v.as_str()).unwrap_or(""),
+        "category": value.get("category").and_then(|v| v.as_str()).unwrap_or(""),
+        "html": html,
+    }))
+}
+
+/// Generate a web "experience" app: prefer the user's own model settings, then the
+/// subscription service, and store the HTML on the app entry for the sandboxed iframe.
 async fn generate_experience(
     state: &AppState,
     auth: &auth::AuthUser,
@@ -1726,7 +1877,6 @@ async fn generate_experience(
 ) -> GenerateResponse {
     let description = req.description.trim();
     let config = GenConfig::from_env();
-    let url = format!("{}/v1/generate-html", config.pro_url.trim_end_matches('/'));
 
     let error_response = |msg: String| GenerateResponse {
         ok: false,
@@ -1738,45 +1888,34 @@ async fn generate_experience(
         app: None,
     };
 
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(150))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => return error_response(format!("生成服务客户端初始化失败: {e}")),
+    let user_ai = {
+        let users = state.users.lock().await;
+        users
+            .iter()
+            .find(|u| u.id == auth.id)
+            .map(|u| (u.ai_api_key.clone(), u.ai_base_url.clone(), u.ai_model.clone()))
     };
-    let mut request = client.post(&url).json(&json!({
-        "description": description,
-        "template": req.template,
-        "repair": 1,
-        "standalone": req.standalone,
-        "deploy_domain": req.deploy_domain,
-        "deploy_database": req.deploy_database,
-    }));
-    if !config.pro_api_key.is_empty() {
-        request = request.header("X-Api-Key", &config.pro_api_key);
-    }
 
-    let response = match request.send().await {
-        Ok(r) => r,
-        Err(e) if e.is_timeout() => return error_response("生成服务响应超时，请稍后重试".into()),
-        Err(e) if e.is_connect() => {
-            return error_response("无法连接生成服务，请确认服务已启动".into())
+    let body = match user_ai {
+        Some((key, base, model)) if !key.trim().is_empty() => {
+            match call_openai_html(&base, &key, &model, req).await {
+                Ok(v) => v,
+                Err(local_err) => {
+                    if config.pro_url.trim().is_empty() {
+                        return error_response(local_err);
+                    }
+                    match call_pro_html(&config, req).await {
+                        Ok(v) => v,
+                        Err(pro_err) => return error_response(format!("{local_err}；{pro_err}")),
+                    }
+                }
+            }
         }
-        Err(e) => return error_response(format!("调用生成服务失败: {e}")),
+        _ => match call_pro_html(&config, req).await {
+            Ok(v) => v,
+            Err(e) => return error_response(e),
+        },
     };
-    let status = response.status();
-    let body: serde_json::Value = match response.json().await {
-        Ok(v) => v,
-        Err(e) => return error_response(format!("生成服务响应解析失败: {e}")),
-    };
-    if !status.is_success() || body.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        let msg = body
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("生成服务返回失败");
-        return error_response(msg.to_string());
-    }
 
     let name = body
         .get("name")
@@ -4039,7 +4178,13 @@ async fn auth_me(
             .find(|u| u.id == auth.id)
             .map(|u| u.name.clone())
     }
-    .unwrap_or_default();
+    .unwrap_or_else(|| {
+        if state.single_user {
+            "本地用户".to_string()
+        } else {
+            String::new()
+        }
+    });
     Json(json!({
         "ok": true,
         "user": { "id": auth.id, "name": name, "role": auth.role },

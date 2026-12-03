@@ -208,6 +208,7 @@ const ROUTES = {
   jobDelete: '/api/job/delete',
   jobRetry: '/api/job/retry',
   usage: '/api/account/usage',
+  settings: '/api/settings',
   adBonus: '/api/quota/ad-bonus',
   versions: (id: string) => `/api/app/${encodeURIComponent(id)}/versions`,
   rollback: (id: string) => `/api/app/${encodeURIComponent(id)}/rollback`,
@@ -363,6 +364,23 @@ export class AiappApi {
   /** Synchronous generation (kept for IDE imports and internal flows). */
   generate(req: GenerateRequest): Promise<GenerateResponse> {
     return this.request(ROUTES.generate, { method: 'POST', body: req });
+  }
+
+  // ---- settings ----
+  settings(): Promise<{
+    ok: boolean;
+    settings: { ai_api_key: string; ai_base_url: string; ai_model: string; has_key: boolean };
+    server?: { backend: string; base_url: string; model: string };
+  }> {
+    return this.request(ROUTES.settings);
+  }
+
+  saveSettings(req: {
+    ai_api_key?: string;
+    ai_base_url?: string;
+    ai_model?: string;
+  }): Promise<{ ok: boolean; error?: string }> {
+    return this.request(ROUTES.settings, { method: 'POST', body: req });
   }
 
   // ---- account usage / quota ----

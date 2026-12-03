@@ -160,6 +160,10 @@ Layering rules:
 | `AIAPP_LICENSE` | — | License token (or place `license.txt` in `DATA_DIR`) |
 | `AIAPP_LICENSE_PUBKEY` | — | Ed25519 public key used to verify the license |
 | `AIAPP_ENFORCE_LICENSE` | `false` | When `true`, generation requires a valid license |
+| `AIAPP_SINGLE_USER` | `false` | Standalone mode: when `true`, requests run as the local admin without login |
+
+After starting the standalone edition, open **Settings → Model API** and fill in Base URL, API Key, and model name.
+The Base URL is OpenAI Chat Completions compatible; leave it empty to use `https://api.openai.com/v1`.
 
 ## Dependencies
 

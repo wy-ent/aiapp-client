@@ -31,7 +31,7 @@ import {
 } from 'element-plus';
 import 'element-plus/dist/index.css';
 import { useAppStore, type ChatDraft, type SortMode, type TabKey } from '../stores/app';
-import type { GenJob, MarketApp } from '../shared/api';
+import { AiappApi, type GenJob, type MarketApp } from '../shared/api';
 import type { Lang } from '../i18n';
 import { resetAppDockIcon } from '../shared/desktop';
 import { useRunnerHost } from './runnerHost';
@@ -39,6 +39,7 @@ import { useRunnerHost } from './runnerHost';
 // PC / Web layout — Element Plus. Mobile is native (`mobile/ios`, `mobile/android`).
 const store = useAppStore();
 const { t } = useI18n();
+const api = new AiappApi();
 
 /** Labels for the stable platform ids shared with the backend. */
 const platformLabels = computed<Record<string, string>>(() => ({
@@ -710,6 +711,45 @@ const runnerErrorText = computed(() =>
 const runnerFrame = ref<HTMLIFrameElement | null>(null);
 useRunnerHost(runnerFrame, store);
 
+// ---- model settings (standalone: user-supplied OpenAI-compatible endpoint) ----
+const aiBaseUrl = ref('');
+const aiApiKey = ref('');
+const aiModel = ref('');
+const aiHasKey = ref(false);
+const aiSaving = ref(false);
+
+async function loadAiSettings() {
+  try {
+    const res = await api.settings();
+    if (!res.ok) return;
+    aiBaseUrl.value = res.settings.ai_base_url || '';
+    aiApiKey.value = res.settings.ai_api_key || '';
+    aiModel.value = res.settings.ai_model || '';
+    aiHasKey.value = !!res.settings.has_key;
+  } catch {
+    // Backend may be older than this UI; keep the form empty.
+  }
+}
+
+async function saveAiSettings() {
+  aiSaving.value = true;
+  try {
+    const res = await api.saveSettings({
+      ai_api_key: aiApiKey.value,
+      ai_base_url: aiBaseUrl.value,
+      ai_model: aiModel.value,
+    });
+    if (res.ok) {
+      aiHasKey.value = aiHasKey.value || !!aiApiKey.value;
+      ElMessage.success(t('saved'));
+    } else {
+      ElMessage.error(res.error || t('save_failed'));
+    }
+  } finally {
+    aiSaving.value = false;
+  }
+}
+
 // ---- misc ----
 
 async function clearAll() {
@@ -738,6 +778,7 @@ function restoreDockIcon() {
 onMounted(() => {
   window.addEventListener('focus', restoreDockIcon);
   restoreDockIcon();
+  void loadAiSettings();
 });
 
 onBeforeUnmount(() => {
@@ -1450,6 +1491,26 @@ onBeforeUnmount(() => {
                   <el-option label="English" value="en" />
                   <el-option label="中文" value="zh" />
                 </el-select>
+              </el-form-item>
+              <el-divider>{{ t('ai_settings') }}</el-divider>
+              <el-form-item :label="t('ai_base_url')">
+                <el-input v-model="aiBaseUrl" placeholder="https://api.openai.com/v1" />
+              </el-form-item>
+              <el-form-item :label="t('ai_api_key')">
+                <el-input
+                  v-model="aiApiKey"
+                  type="password"
+                  show-password
+                  :placeholder="aiHasKey ? t('ai_key_saved') : 'sk-...'"
+                />
+              </el-form-item>
+              <el-form-item :label="t('ai_model')">
+                <el-input v-model="aiModel" placeholder="gpt-4o-mini" />
+              </el-form-item>
+              <el-form-item>
+                <el-button type="primary" :loading="aiSaving" @click="saveAiSettings">
+                  {{ t('save') }}
+                </el-button>
               </el-form-item>
               <el-form-item :label="t('platform')">
                 <span>{{ store.platform }}</span>

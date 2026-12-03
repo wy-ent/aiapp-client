@@ -160,6 +160,10 @@ aiapp-client
 | `AIAPP_LICENSE` | — | 授权 token（也可放 `DATA_DIR/license.txt`） |
 | `AIAPP_LICENSE_PUBKEY` | — | 校验授权用的 Ed25519 公钥 |
 | `AIAPP_ENFORCE_LICENSE` | `false` | 设为 `true` 时，生成需要有效授权 |
+| `AIAPP_SINGLE_USER` | `false` | 单机免登录：设为 `true` 时自动以本地管理员进入 |
+
+单机版启动后，在「设置 → 大模型 API」填写 Base URL、API Key 和模型名即可用自己的模型生成。
+Base URL 兼容 OpenAI Chat Completions，留空默认 `https://api.openai.com/v1`。
 
 ## 依赖
 

@@ -67,11 +67,13 @@ npm run tauri dev
 | `AIAPP_LICENSE` | 授权 token |
 | `AIAPP_LICENSE_PUBKEY` | 验签公钥（hex） |
 | `AIAPP_ENFORCE_LICENSE` | `true` 时无有效授权拒绝生成 |
+| `AIAPP_SINGLE_USER` | `true` 时单机免登录，自动使用本地管理员 |
 | `ADMIN_PASSWORD` | 管理员密码；默认 `admin123` 只用于开发 |
 | `AUTH_SECRET` | JWT 密钥；生产必须设置 |
 
 ## 6. 生成链路
 
+- 单机版在「设置 → 大模型 API」填 Base URL / API Key / Model，直接用用户自己的模型生成。
 - `AIAPP_BACKEND=mock`：本地开发模式，返回内置模板，单机可跑通界面。
 - `AIAPP_BACKEND=pro`：订阅模式，把请求转发到 `AIAPP_PRO_URL`，由订阅服务完成生成。
 - `experience: true` 的请求走订阅服务的生成接口，返回单文件 HTML。
@@ -200,11 +202,13 @@ npm run tauri dev
 | `AIAPP_LICENSE` | License token |
 | `AIAPP_LICENSE_PUBKEY` | Verification key (hex) |
 | `AIAPP_ENFORCE_LICENSE` | `true` rejects generation without a valid license |
+| `AIAPP_SINGLE_USER` | `true` runs requests as the local admin without login |
 | `ADMIN_PASSWORD` | Admin password; default `admin123` is dev-only |
 | `AUTH_SECRET` | JWT secret; set it in production |
 
 ## 6. Generation path
 
+- In the standalone edition, fill Base URL / API Key / Model under **Settings → Model API** to generate with your own model.
 - `AIAPP_BACKEND=mock`: local dev mode with built-in templates; the standalone edition runs fully offline.
 - `AIAPP_BACKEND=pro`: subscription mode; forwards to `AIAPP_PRO_URL`, where generation happens.
 - `experience: true` uses the subscription generation endpoint and returns a single-file HTML app.

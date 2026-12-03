@@ -142,7 +142,21 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        let claims = authenticate(&state.auth_secret, parts)?;
+        let claims = match authenticate(&state.auth_secret, parts) {
+            Ok(claims) => claims,
+            Err(_) if state.single_user => {
+                let id = state
+                    .users
+                    .lock()
+                    .await
+                    .iter()
+                    .find(|u| u.role == "admin")
+                    .map(|u| u.id.clone())
+                    .unwrap_or_else(|| "u_admin".into());
+                return Ok(AuthUser { id, role: "admin".into(), ctx: String::new() });
+            }
+            Err(e) => return Err(e),
+        };
         Ok(AuthUser { id: claims.sub, role: claims.role, ctx: claims.ctx })
     }
 }
@@ -182,7 +196,21 @@ impl FromRequestParts<Arc<AppState>> for AdminUser {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        let claims = authenticate(&state.auth_secret, parts)?;
+        let claims = match authenticate(&state.auth_secret, parts) {
+            Ok(claims) => claims,
+            Err(_) if state.single_user => {
+                let id = state
+                    .users
+                    .lock()
+                    .await
+                    .iter()
+                    .find(|u| u.role == "admin")
+                    .map(|u| u.id.clone())
+                    .unwrap_or_else(|| "u_admin".into());
+                return Ok(AdminUser { id });
+            }
+            Err(e) => return Err(e),
+        };
         if claims.role != "admin" {
             return Err(AuthRejection::forbidden());
         }
