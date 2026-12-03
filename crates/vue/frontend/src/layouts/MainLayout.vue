@@ -277,6 +277,7 @@ const generateHint = computed(() => {
   const err = store.generateError;
   if (!err) return '';
   if (err === 'login_required') return t('login_required');
+  if (err === 'model_setup_required') return t('model_setup_required');
   if (err === 'describe_first') return t('describe_first');
   if (err === 'job_in_progress') return t('job_in_progress');
   if (err === 'needs_detail') return t('needs_detail');
@@ -285,11 +286,6 @@ const generateHint = computed(() => {
 });
 
 async function submitGenerate() {
-  if (!store.user) {
-    authMode.value = 'login';
-    loginOpen.value = true;
-    return;
-  }
   const description = composedDescription.value.trim();
   if (!description) {
     ElMessage.warning(t('create_need_detail'));
@@ -301,6 +297,15 @@ async function submitGenerate() {
     deployDomain: deployDomain.value,
     deployDatabase: deployDatabase.value,
   });
+  if (!job) {
+    if (store.generateError === 'login_required') {
+      authMode.value = 'login';
+      loginOpen.value = true;
+    } else if (store.generateError === 'model_setup_required') {
+      tab.value = 'settings';
+    }
+    return;
+  }
   if (job) {
     store.pushChatMessage({ role: 'assistant', content: t('create_started') });
     deployDomain.value = '';
@@ -731,6 +736,21 @@ async function checkOnboarding() {
 function skipOnboarding() {
   localStorage.setItem('aiapp_onboarding_skipped', '1');
   showOnboarding.value = false;
+}
+
+// ---- edition switch (standalone local / team server) ----
+const edition = ref(localStorage.getItem('aiapp_edition') || 'standalone');
+
+async function switchEdition(value: string) {
+  localStorage.setItem('aiapp_edition', value);
+  if (value === 'team') {
+    authMode.value = 'login';
+    loginOpen.value = true;
+  } else {
+    await store.logout();
+    await store.checkModelSetup();
+    ElMessage.success(t('edition_switched'));
+  }
 }
 
 // ---- editable config file (DATA_DIR/config.toml) ----
@@ -1518,6 +1538,13 @@ onBeforeUnmount(() => {
                   <el-option label="English" value="en" />
                   <el-option label="中文" value="zh" />
                 </el-select>
+              </el-form-item>
+              <el-form-item :label="t('edition')">
+                <el-radio-group v-model="edition" @change="switchEdition">
+                  <el-radio-button label="standalone">{{ t('edition_standalone') }}</el-radio-button>
+                  <el-radio-button label="team">{{ t('edition_team') }}</el-radio-button>
+                </el-radio-group>
+                <div class="edition-hint">{{ t('edition_hint') }}</div>
               </el-form-item>
               <el-divider>{{ t('ai_settings') }}</el-divider>
             </el-form>
@@ -2894,6 +2921,7 @@ onBeforeUnmount(() => {
   .onboarding-card { padding: 20px; }
 }
 
+.edition-hint { margin-top: 6px; color: #98a2b3; font-size: 12px; }
 .config-path {
   margin: 0 0 8px;
   color: #98a2b3;

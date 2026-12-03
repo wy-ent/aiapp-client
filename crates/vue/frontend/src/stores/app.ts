@@ -141,6 +141,8 @@ export const useAppStore = defineStore('app', () => {
   const skills = ref<string[]>([]);
   const templates = ref<TemplateInfo[]>([]);
   const user = ref<CurrentUser | null>(null);
+  /** Standalone mode with no model configured: block generation and point to Settings. */
+  const modelReady = ref(true);
   /** Organizations this account joined; `activeOrg` is "" for the personal space. */
   const orgs = ref<Org[]>([]);
   const activeOrg = ref('');
@@ -769,7 +771,14 @@ export const useAppStore = defineStore('app', () => {
     const message = text.trim();
     if (!message || chatBusy.value) return;
     if (!user.value) {
+      await restoreSession();
+    }
+    if (!user.value) {
       chatError.value = 'login_required';
+      return;
+    }
+    if (!modelReady.value) {
+      chatError.value = 'model_setup_required';
       return;
     }
     const history = chatMessages.value
@@ -806,6 +815,15 @@ export const useAppStore = defineStore('app', () => {
       }
     } catch {
       user.value = null;
+    }
+  }
+
+  async function checkModelSetup() {
+    try {
+      const res = await api.settings();
+      modelReady.value = !(res.ok && res.server?.single_user && !res.settings.has_key);
+    } catch {
+      modelReady.value = true;
     }
   }
 
@@ -855,6 +873,7 @@ export const useAppStore = defineStore('app', () => {
     ready.value = true;
 
     await Promise.all([loadStore(), loadTemplates(), restoreSession(), loadProviders()]);
+    await checkModelSetup();
     await loadContext();
     await loadChatHistory();
 
@@ -1289,7 +1308,14 @@ export const useAppStore = defineStore('app', () => {
       return null;
     }
     if (!user.value) {
+      await restoreSession();
+    }
+    if (!user.value) {
       generateError.value = 'login_required';
+      return null;
+    }
+    if (!modelReady.value) {
+      generateError.value = 'model_setup_required';
       return null;
     }
     generating.value = true;
@@ -1613,6 +1639,8 @@ export const useAppStore = defineStore('app', () => {
     skills,
     templates,
     user,
+    modelReady,
+    checkModelSetup,
     orgs,
     activeOrg,
     loading,
