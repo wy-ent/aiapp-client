@@ -910,6 +910,7 @@ pub async fn router() -> Router {
         .route("/api/settings", get(get_settings))
         .route("/api/settings", post(save_settings))
         .route("/api/settings/test", post(test_settings))
+        .route("/api/settings/models", post(list_models))
         .route("/api/settings/config", get(get_config_file).put(save_config_file))
         // —— Admin (requires admin role) ——
         .route("/api/admin/users", get(admin_users))
@@ -4488,6 +4489,99 @@ async fn save_config_file(
         state.db.save_user(&cloned).await;
     }
     Json(json!({ "ok": true, "path": path.display().to_string() }))
+}
+
+/// POST /api/settings/models — list models exposed by an OpenAI-compatible endpoint.
+#[derive(Deserialize)]
+struct ModelsRequest {
+    #[serde(default)]
+    ai_api_key: String,
+    #[serde(default)]
+    ai_base_url: String,
+}
+
+async fn list_models(
+    State(state): State<Arc<AppState>>,
+    auth: auth::AuthUser,
+    Json(req): Json<ModelsRequest>,
+) -> Json<serde_json::Value> {
+    let saved = {
+        let users = state.users.lock().await;
+        users
+            .iter()
+            .find(|u| u.id == auth.id)
+            .map(|u| (u.ai_api_key.clone(), u.ai_base_url.clone()))
+    };
+    let (saved_key, saved_base) =
+        saved.unwrap_or_else(|| (String::new(), String::new()));
+    let key = if req.ai_api_key.trim().is_empty() || req.ai_api_key.contains("****") {
+        saved_key
+    } else {
+        req.ai_api_key.trim().to_string()
+    };
+    if key.trim().is_empty() {
+        return Json(json!({ "ok": false, "error": "请先填写 API Key" }));
+    }
+    let base = if req.ai_base_url.trim().is_empty() {
+        if saved_base.trim().is_empty() {
+            "https://api.openai.com/v1".to_string()
+        } else {
+            saved_base
+        }
+    } else {
+        req.ai_base_url.trim().to_string()
+    };
+    let url = format!("{}/models", base.trim_end_matches('/'));
+    let response = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+    {
+        Ok(client) => client.get(&url).bearer_auth(&key).send().await,
+        Err(e) => return Json(json!({ "ok": false, "error": format!("客户端初始化失败: {e}") })),
+    };
+    let response = match response {
+        Ok(r) => r,
+        Err(e) => return Json(json!({ "ok": false, "error": format!("连接失败: {e}") })),
+    };
+    let status = response.status();
+    let payload: serde_json::Value = response.json().await.unwrap_or_else(|_| json!({}));
+    if !status.is_success() {
+        let msg = payload
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("模型列表接口返回失败，可手动填写模型名");
+        return Json(json!({ "ok": false, "error": msg }));
+    }
+    let mut models: Vec<String> = payload
+        .get("data")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("id").and_then(|v| v.as_str()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if models.is_empty() {
+        models = payload
+            .get("models")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| {
+                        m.get("id")
+                            .or_else(|| m.get("name"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    models.sort();
+    models.dedup();
+    Json(json!({ "ok": true, "models": models }))
 }
 
 /// POST /api/settings/test — one cheap chat call to validate the endpoint and key.

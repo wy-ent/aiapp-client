@@ -210,6 +210,7 @@ const ROUTES = {
   usage: '/api/account/usage',
   settings: '/api/settings',
   settingsTest: '/api/settings/test',
+  settingsModels: '/api/settings/models',
   settingsConfig: '/api/settings/config',
   adBonus: '/api/quota/ad-bonus',
   versions: (id: string) => `/api/app/${encodeURIComponent(id)}/versions`,
@@ -391,6 +392,13 @@ export class AiappApi {
     ai_model?: string;
   }): Promise<{ ok: boolean; error?: string }> {
     return this.request(ROUTES.settingsTest, { method: 'POST', body: req });
+  }
+
+  listModels(req: {
+    ai_api_key?: string;
+    ai_base_url?: string;
+  }): Promise<{ ok: boolean; models: string[]; error?: string }> {
+    return this.request(ROUTES.settingsModels, { method: 'POST', body: req });
   }
 
   configFile(): Promise<{ ok: boolean; path: string; content: string; error?: string }> {

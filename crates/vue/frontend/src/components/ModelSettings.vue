@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { ElButton, ElForm, ElFormItem, ElInput, ElMessage } from 'element-plus';
+import { ElButton, ElForm, ElFormItem, ElInput, ElMessage, ElOption, ElSelect } from 'element-plus';
 import { AiappApi } from '../shared/api';
 
 const emit = defineEmits<{ saved: [] }>();
@@ -26,6 +26,8 @@ const aiModel = ref('');
 const aiHasKey = ref(false);
 const aiSaving = ref(false);
 const aiTesting = ref(false);
+const loadingModels = ref(false);
+const models = ref<string[]>([]);
 const error = ref('');
 
 async function reload() {
@@ -46,6 +48,26 @@ function pickPreset(preset: (typeof MODEL_PRESETS)[number]) {
   aiBaseUrl.value = preset.base;
   aiModel.value = preset.model;
   error.value = '';
+}
+
+async function fetchModels() {
+  loadingModels.value = true;
+  error.value = '';
+  try {
+    const res = await api.listModels({
+      ai_api_key: aiApiKey.value,
+      ai_base_url: aiBaseUrl.value,
+    });
+    if (res.ok) {
+      models.value = res.models;
+      if (!aiModel.value && res.models.length) aiModel.value = res.models[0];
+      ElMessage.success(t('models_fetched', { n: res.models.length }));
+    } else {
+      error.value = res.error || t('models_failed');
+    }
+  } finally {
+    loadingModels.value = false;
+  }
 }
 
 async function testConnection() {
@@ -116,7 +138,18 @@ defineExpose({ reload });
         <el-input v-model="aiBaseUrl" placeholder="https://api.deepseek.com/v1" />
       </el-form-item>
       <el-form-item :label="t('ai_model')">
-        <el-input v-model="aiModel" placeholder="deepseek-chat" />
+        <div class="model-row">
+          <el-select
+            v-model="aiModel"
+            filterable
+            allow-create
+            default-first-option
+            :placeholder="t('ai_model')"
+          >
+            <el-option v-for="m in models" :key="m" :label="m" :value="m" />
+          </el-select>
+          <el-button :loading="loadingModels" @click="fetchModels">{{ t('fetch_models') }}</el-button>
+        </div>
       </el-form-item>
     </el-form>
     <p v-if="error" class="err">{{ error }}</p>
@@ -147,6 +180,8 @@ defineExpose({ reload });
 }
 .preset span { color: #98a2b3; font-size: 12px; }
 .preset.on { border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15); }
+.model-row { display: flex; gap: 8px; width: 100%; }
+.model-row .el-select { flex: 1; }
 .err { margin: 0 0 12px; color: #d92d20; font-size: 13px; }
 .actions { display: flex; gap: 10px; align-items: center; }
 @media (max-width: 720px) {
