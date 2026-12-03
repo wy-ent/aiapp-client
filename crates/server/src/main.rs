@@ -919,6 +919,8 @@ pub async fn router() -> Router {
         .route("/api/settings/test", post(test_settings))
         .route("/api/settings/models", post(list_models))
         .route("/api/settings/config", get(get_config_file).put(save_config_file))
+        .route("/api/export/migration", get(export_migration))
+        .route("/api/import/migration", post(import_migration))
         // —— Admin (requires admin role) ——
         .route("/api/admin/users", get(admin_users))
         .route("/api/admin/user/toggle", post(admin_user_toggle))
@@ -4270,6 +4272,180 @@ async fn login(State(state): State<Arc<AppState>>, Json(req): Json<AuthRequest>)
 }
 
 /// Current logged-in user info.
+/// GET /api/export/migration — export the caller's apps, versions, and data as one package.
+async fn export_migration(
+    State(state): State<Arc<AppState>>,
+    auth: auth::AuthUser,
+) -> Json<serde_json::Value> {
+    let apps: Vec<MarketApp> = {
+        let market = state.market.lock().await;
+        market
+            .iter()
+            .filter(|a| a.owner == auth.id || (!auth.ctx.is_empty() && a.org == auth.ctx))
+            .cloned()
+            .collect()
+    };
+    let all_data = state.db.load_all_app_data().await;
+    let mut out = Vec::with_capacity(apps.len());
+    for app in apps {
+        let versions = state.db.load_versions(&app.id).await;
+        let data: Vec<serde_json::Value> = all_data
+            .iter()
+            .filter(|(_, app_id, _, _)| app_id == &app.id)
+            .map(|(user_id, _, ctx, data)| {
+                json!({ "user_id": user_id, "ctx": ctx, "data": data })
+            })
+            .collect();
+        out.push(json!({
+            "app": serde_json::to_value(&app).unwrap_or(serde_json::Value::Null),
+            "versions": versions,
+            "data": data,
+        }));
+    }
+    Json(json!({
+        "ok": true,
+        "schema_version": 1,
+        "exported_at": now_secs(),
+        "source": { "single_user": state.single_user, "app_count": out.len() },
+        "apps": out,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ImportData {
+    #[serde(default)]
+    user_id: String,
+    #[serde(default)]
+    ctx: String,
+    #[serde(default)]
+    data: String,
+}
+
+#[derive(Deserialize)]
+struct ImportApp {
+    app: MarketApp,
+    #[serde(default)]
+    versions: Vec<AppVersion>,
+    #[serde(default)]
+    data: Vec<ImportData>,
+}
+
+/// POST /api/import/migration — import a package into the caller's account.
+/// Accepts either the export object directly or `{ "package": ..., "dry_run": true, "on_conflict": "copy" }`.
+/// `dry_run` reports what would happen; `on_conflict` is skip / overwrite / copy.
+async fn import_migration(
+    State(state): State<Arc<AppState>>,
+    auth: auth::AuthUser,
+    Json(body): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let package = body
+        .get("package")
+        .cloned()
+        .unwrap_or_else(|| body.clone());
+    let dry_run = body.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+    let on_conflict = body
+        .get("on_conflict")
+        .and_then(|v| v.as_str())
+        .unwrap_or("skip")
+        .to_string();
+
+    let schema = package.get("schema_version").and_then(|v| v.as_u64()).unwrap_or(0);
+    if schema != 1 {
+        return Json(json!({ "ok": false, "error": "unsupported_schema_version" }));
+    }
+    let Some(items) = package.get("apps").and_then(|v| v.as_array()) else {
+        return Json(json!({ "ok": false, "error": "missing_apps" }));
+    };
+
+    let mut imported = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut results = Vec::new();
+
+    for item in items {
+        let parsed: ImportApp = match serde_json::from_value(item.clone()) {
+            Ok(v) => v,
+            Err(e) => {
+                failed += 1;
+                results.push(json!({ "status": "failed", "error": e.to_string() }));
+                continue;
+            }
+        };
+        let old_id = parsed.app.id.clone();
+        let mut app = parsed.app;
+        let mut new_id = app.id.clone();
+        let exists = {
+            let market = state.market.lock().await;
+            market.iter().any(|a| a.id == app.id)
+        };
+        if exists {
+            match on_conflict.as_str() {
+                "skip" => {
+                    skipped += 1;
+                    results.push(json!({ "old_id": old_id, "status": "skipped" }));
+                    continue;
+                }
+                "overwrite" => {
+                    state.market.lock().await.retain(|a| a.id != app.id);
+                }
+                "copy" => {
+                    let suffix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    new_id = format!("{}_{}", app.id, suffix);
+                    app.id = new_id.clone();
+                }
+                _ => {
+                    failed += 1;
+                    results.push(json!({
+                        "old_id": old_id,
+                        "status": "failed",
+                        "error": "invalid_on_conflict",
+                    }));
+                    continue;
+                }
+            }
+        }
+
+        app.owner = auth.id.clone();
+        app.org = auth.ctx.clone();
+        if !dry_run {
+            state.db.save_app(&app).await;
+            {
+                let mut market = state.market.lock().await;
+                market.retain(|a| a.id != app.id);
+                market.push(app.clone());
+            }
+            for mut version in parsed.versions {
+                version.app_id = new_id.clone();
+                state.db.save_version(&version).await;
+            }
+            for data in parsed.data {
+                state
+                    .db
+                    .save_app_data(&auth.id, &new_id, &auth.ctx, &data.data)
+                    .await;
+            }
+        }
+        imported += 1;
+        results.push(json!({
+            "old_id": old_id,
+            "new_id": new_id,
+            "status": if dry_run { "would_import" } else { "imported" },
+        }));
+    }
+
+    Json(json!({
+        "ok": true,
+        "dry_run": dry_run,
+        "imported": imported,
+        "skipped": skipped,
+        "failed": failed,
+        "apps": results,
+    }))
+}
+
 async fn auth_me(
     State(state): State<Arc<AppState>>,
     auth: auth::AuthUser,

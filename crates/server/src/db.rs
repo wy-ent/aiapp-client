@@ -692,6 +692,18 @@ impl Database {
         row.map(|r| r.0)
     }
 
+    /// Every app-data row, used by the migration exporter.
+    pub async fn load_all_app_data(&self) -> Vec<(String, String, String, String)> {
+        let pool = match self.pool.as_ref() {
+            Some(p) => p,
+            None => return Vec::new(),
+        };
+        sqlx::query_as("SELECT user_id, app_id, ctx, data FROM app_data_ctx")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default()
+    }
+
     /// Upsert the cloud data blob of one app for one user in one context.
     pub async fn save_app_data(&self, user_id: &str, app_id: &str, ctx: &str, data: &str) {
         let pool = match &self.pool {

@@ -401,6 +401,20 @@ export class AiappApi {
     return this.request(ROUTES.settingsModels, { method: 'POST', body: req });
   }
 
+  exportMigration(): Promise<{ ok: boolean; schema_version: number; apps: unknown[] }> {
+    return this.request('/api/export/migration');
+  }
+
+  importMigration(pkg: unknown): Promise<{
+    ok: boolean;
+    imported: number;
+    skipped: number;
+    failed: number;
+    error?: string;
+  }> {
+    return this.request('/api/import/migration', { method: 'POST', body: pkg });
+  }
+
   configFile(): Promise<{ ok: boolean; path: string; content: string; error?: string }> {
     return this.request(ROUTES.settingsConfig);
   }

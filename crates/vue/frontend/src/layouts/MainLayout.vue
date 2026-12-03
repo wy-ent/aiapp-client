@@ -766,6 +766,55 @@ async function switchEdition(value: string) {
   }
 }
 
+// ---- migration (standalone → team) ----
+const migrationInput = ref<HTMLInputElement | null>(null);
+const migrating = ref(false);
+const migrationResult = ref('');
+
+async function exportMigration() {
+  migrating.value = true;
+  try {
+    const data = await api.exportMigration();
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `aiapp-migration-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    ElMessage.success(t('migration_exported'));
+  } finally {
+    migrating.value = false;
+  }
+}
+
+async function importMigration(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  migrating.value = true;
+  migrationResult.value = '';
+  try {
+    const pkg = JSON.parse(await file.text());
+    const res = await api.importMigration(pkg);
+    if (res.ok) {
+      migrationResult.value = t('migration_done', {
+        imported: res.imported,
+        skipped: res.skipped,
+        failed: res.failed,
+      });
+      await store.refreshMyApps();
+    } else {
+      migrationResult.value = res.error || t('save_failed');
+    }
+  } catch (e) {
+    migrationResult.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    migrating.value = false;
+    input.value = '';
+  }
+}
+
 // ---- editable config file (DATA_DIR/config.toml) ----
 const configPath = ref('');
 const configText = ref('');
@@ -1629,6 +1678,27 @@ onBeforeUnmount(() => {
                   {{ t('save') }}
                 </el-button>
               </div>
+            </section>
+
+            <section class="settings-section">
+              <h3>{{ t('migration') }}</h3>
+              <p class="section-desc">{{ t('migration_desc') }}</p>
+              <div class="migration-actions">
+                <el-button :loading="migrating" @click="exportMigration">
+                  {{ t('export_migration') }}
+                </el-button>
+                <el-button :loading="migrating" @click="migrationInput?.click()">
+                  {{ t('import_migration') }}
+                </el-button>
+                <input
+                  ref="migrationInput"
+                  type="file"
+                  accept="application/json,.json"
+                  hidden
+                  @change="importMigration"
+                />
+              </div>
+              <p v-if="migrationResult" class="migration-result">{{ migrationResult }}</p>
             </section>
 
             <section class="settings-section">
@@ -3062,6 +3132,8 @@ onBeforeUnmount(() => {
   font-size: 13px;
 }
 .config-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.migration-actions { display: flex; gap: 8px; }
+.migration-result { margin: 12px 0 0; color: #475467; font-size: 13px; }
 .config-head-actions { display: flex; gap: 8px; }
 .config-path {
   margin: 0 0 8px;
