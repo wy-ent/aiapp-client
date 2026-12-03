@@ -237,6 +237,19 @@ On startup (inside `router()`), the service **concurrently pre-builds the `main.
 
 The enterprise deployment side only **produces anonymous usage events** and reports them to the subscription service when configured (`telemetry.rs`, `POST {PRO_URL}/v1/telemetry`), without touching enterprise private data; fields follow a versioned schema (`docs/telemetry.schema.v1.md`). Reporting failures are silent and do not affect the main flow.
 
+### App data model (JSON first, materialize later)
+
+App data is not stored as one physical table per app. All apps share one detail table, isolated by `(user_id, app_id, ctx)`; the Team edition uses PostgreSQL `JSONB`, the standalone edition uses SQLite `TEXT`.
+
+- **Source data**: `app_data_ctx` holds JSON records; every app shares the same table.
+- **Metadata (planned)**: `app_collections` records each app's fields, types, required flags, and index declarations, so the data can be materialized later.
+- **Reporting**: common fields become generated columns with B-tree indexes; heavy reports use summary tables or materialized views instead of scanning details.
+- **Evolution**: once fields are stable and volume grows, project one `app_id` into physical tables in its own schema; keep the JSON source, dual-write, verify, then switch reads. The frontend does not change.
+- **Write path**: apps use the unified data API, never raw SQL, so dual-write, migration, and auditing stay possible.
+- **Mode switch (planned)**: `storage_mode = json | materialized`, per app rather than global.
+
+Migration: read `app_collections` to generate DDL → backfill from JSON → dual-write → switch reads → keep the source for rollback. No downtime, no data loss.
+
 ## aiapp-format / aiapp-engine / aiapp-host / aiapp-host-bridge (Phase 2 open-source portion)
 
 These components form the platform's **runtime engine** (open source, to attract an ecosystem):

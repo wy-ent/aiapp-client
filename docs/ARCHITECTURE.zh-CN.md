@@ -220,6 +220,19 @@ mobile/android/
 
 企业部署侧只负责**产生匿名使用事件**并在配置后上报订阅服务（`telemetry.rs`，`POST {PRO_URL}/v1/telemetry`），不接触企业隐私数据；字段用 versioned schema（`docs/telemetry.schema.v1.md`）约定。上报失败静默，不影响主流程。
 
+### 应用数据模型（默认 JSON，后期投影）
+
+应用数据不按应用建物理表。统一存一张明细表，按 `(user_id, app_id, ctx)` 隔离；团队版 PostgreSQL 用 `JSONB`，单机版 SQLite 用 `TEXT`。
+
+- **源数据**：`app_data_ctx` 存 JSON 明细，所有应用共用一张表。
+- **元数据（规划）**：`app_collections` 记录每个应用的字段、类型、必填和索引声明，作为后期物化的依据。
+- **报表**：常用统计字段用生成列 + B-tree 索引；重报表走汇总表或物化视图，不实时扫明细。
+- **演进**：字段稳定、数据量变大后，把某个 `app_id` 投影成独立 schema 的物理表；源 JSON 保留，双写校验后切读，前端不改。
+- **写入约束**：应用只走统一数据 API，不直接拼 SQL，保证后期可以双写、迁移和审计。
+- **模式开关（规划）**：`storage_mode = json | materialized`，按应用切换，不按全局切换。
+
+迁移步骤：读 `app_collections` 生成 DDL → 回填 JSON → 双写 → 切读 → 保留源数据可回滚。全过程不停机，数据不丢。
+
 ## aiapp-format / aiapp-engine / aiapp-host / aiapp-host-bridge（Phase 2 开源部分）
 
 这些组件构成平台的**运行时引擎**（开源，吸引生态）：
