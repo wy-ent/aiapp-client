@@ -722,11 +722,21 @@ useRunnerHost(runnerFrame, store);
 
 // ---- model settings (standalone: user-supplied OpenAI-compatible endpoint) ----
 const showOnboarding = ref(false);
+const isStandalone = ref(false);
+const upsellDismissed = ref(localStorage.getItem('aiapp_upsell_dismissed') === '1');
+const upsellOpen = ref(false);
+const showUpsell = computed(() => isStandalone.value && !upsellDismissed.value);
+
+function dismissUpsell() {
+  upsellDismissed.value = true;
+  localStorage.setItem('aiapp_upsell_dismissed', '1');
+}
 
 async function checkOnboarding() {
   try {
     const res = await api.settings();
     if (!res.ok) return;
+    isStandalone.value = !!res.server?.single_user;
     showOnboarding.value =
       !!res.server?.single_user &&
       !res.settings.has_key &&
@@ -1234,6 +1244,33 @@ onBeforeUnmount(() => {
         <!-- My Apps: apps I created + apps I favorited -->
         <template v-else-if="tab === 'desktop'">
           <template v-if="store.user">
+            <div v-if="showUpsell" class="upsell-card">
+              <div class="upsell-head">
+                <div>
+                  <h3>{{ t('upsell_title') }}</h3>
+                  <p>{{ t('upsell_sub') }}</p>
+                </div>
+                <button type="button" class="upsell-close" @click="dismissUpsell">×</button>
+              </div>
+              <div class="upsell-grid">
+                <div>
+                  <b>{{ t('upsell_org') }}</b>
+                  <span>{{ t('upsell_org_desc') }}</span>
+                </div>
+                <div>
+                  <b>{{ t('upsell_share') }}</b>
+                  <span>{{ t('upsell_share_desc') }}</span>
+                </div>
+                <div>
+                  <b>{{ t('upsell_publish') }}</b>
+                  <span>{{ t('upsell_publish_desc') }}</span>
+                </div>
+              </div>
+              <div class="upsell-actions">
+                <el-button type="primary" @click="upsellOpen = true">{{ t('upsell_cta') }}</el-button>
+                <el-button text @click="dismissUpsell">{{ t('upsell_dismiss') }}</el-button>
+              </div>
+            </div>
             <el-empty v-if="store.myApps.length === 0" :description="t('my_apps_empty')" />
             <template v-else>
               <template v-if="store.myCreated.length > 0">
@@ -1607,6 +1644,23 @@ onBeforeUnmount(() => {
         </template>
       </el-main>
     </el-container>
+
+    <!-- Standalone → Team upsell -->
+    <el-dialog v-model="upsellOpen" :title="t('upsell_title')" width="480px">
+      <p class="upsell-dialog-desc">{{ t('upsell_dialog_desc') }}</p>
+      <div class="upsell-dialog-list">
+        <div><b>{{ t('upsell_org') }}</b><span>{{ t('upsell_org_desc') }}</span></div>
+        <div><b>{{ t('upsell_share') }}</b><span>{{ t('upsell_share_desc') }}</span></div>
+        <div><b>{{ t('upsell_publish') }}</b><span>{{ t('upsell_publish_desc') }}</span></div>
+      </div>
+      <p class="upsell-contact">{{ t('upsell_contact') }}</p>
+      <template #footer>
+        <el-button @click="upsellOpen = false">{{ t('close') }}</el-button>
+        <el-button type="primary" @click="dismissUpsell(); upsellOpen = false">
+          {{ t('upsell_dismiss') }}
+        </el-button>
+      </template>
+    </el-dialog>
 
     <!-- Organizations: create / join (one account, many workspaces) -->
     <el-dialog v-model="orgOpen" :title="t('org_title')" width="440px">
@@ -2950,6 +3004,34 @@ onBeforeUnmount(() => {
 }
 
 .edition-hint { margin-top: 6px; color: #98a2b3; font-size: 12px; }
+.upsell-card {
+  margin-bottom: 18px;
+  padding: 18px 20px;
+  border: 1px solid #dbe7ff;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #f5f9ff 0%, #eef4ff 100%);
+}
+.upsell-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.upsell-head h3 { margin: 0 0 4px; font-size: 16px; }
+.upsell-head p { margin: 0; color: #475467; font-size: 13px; line-height: 1.6; }
+.upsell-close {
+  border: 0;
+  background: transparent;
+  color: #667085;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+.upsell-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 16px 0; }
+.upsell-grid div { display: flex; flex-direction: column; gap: 4px; }
+.upsell-grid b { font-size: 13px; }
+.upsell-grid span { color: #667085; font-size: 12px; line-height: 1.5; }
+.upsell-actions { display: flex; gap: 8px; align-items: center; }
+.upsell-dialog-desc { margin: 0 0 14px; color: #475467; line-height: 1.6; }
+.upsell-dialog-list { display: flex; flex-direction: column; gap: 12px; }
+.upsell-dialog-list div { display: flex; flex-direction: column; gap: 3px; }
+.upsell-dialog-list span { color: #667085; font-size: 13px; line-height: 1.5; }
+.upsell-contact { margin: 18px 0 0; color: #667085; font-size: 13px; }
 .settings-page {
   max-width: 860px;
   margin: 0 auto;
