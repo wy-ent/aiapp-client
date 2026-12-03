@@ -24,14 +24,19 @@
     ],
     "security": {
       "csp": "default-src 'self' ipc: http://ipc.localhost; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' data: blob:; style-src 'self' 'unsafe-inline' data:; img-src 'self' asset: https://asset.localhost data: blob: https: http:; media-src 'self' asset: https://asset.localhost data: blob: https: http:; font-src 'self' data: https: http:; connect-src 'self' ipc: http://ipc.localhost http: https: ws: wss:; frame-src 'self' http: https: data: blob:; worker-src 'self' blob:",
-      "dangerousDisableAssetCspModification": ["script-src", "style-src"]
+      "dangerousDisableAssetCspModification": [
+        "script-src",
+        "style-src"
+      ]
     },
     "withGlobalTauri": true
   },
   "plugins": {
     "deep-link": {
       "desktop": {
-        "schemes": ["aiapp"]
+        "schemes": [
+          "aiapp"
+        ]
       }
     }
   },
@@ -47,6 +52,9 @@
     ],
     "category": "DeveloperTool",
     "shortDescription": "aiapp — AI app container (PC/web)",
-    "longDescription": "aiapp is the PC/web client of the aiapp ecosystem: one UI, one backend interface, packaged for macOS / Windows / Linux. Mobile ships as native apps (see mobile/ios and mobile/android)."
+    "longDescription": "aiapp is the PC/web client of the aiapp ecosystem: one UI, one backend interface, packaged for macOS / Windows / Linux. Mobile ships as native apps (see mobile/ios and mobile/android).",
+    "externalBin": [
+      "binaries/aiapp-server"
+    ]
   }
 }

@@ -33,7 +33,7 @@ import 'element-plus/dist/index.css';
 import { useAppStore, type ChatDraft, type SortMode, type TabKey } from '../stores/app';
 import { AiappApi, type GenJob, type MarketApp } from '../shared/api';
 import type { Lang } from '../i18n';
-import { resetAppDockIcon } from '../shared/desktop';
+import { openLocalPath, resetAppDockIcon } from '../shared/desktop';
 import ModelSettings from '../components/ModelSettings.vue';
 import { useRunnerHost } from './runnerHost';
 
@@ -767,6 +767,15 @@ async function loadConfigFile() {
     }
   } catch {
     // Keep the editor empty when the endpoint is unavailable.
+  }
+}
+
+async function openConfigFile() {
+  if (!configPath.value) return;
+  try {
+    await openLocalPath(configPath.value);
+  } catch {
+    ElMessage.info(configPath.value);
   }
 }
 
@@ -1552,7 +1561,13 @@ onBeforeUnmount(() => {
             <ModelSettings />
 
             <el-divider>{{ t('config_file') }}</el-divider>
-            <p class="config-path">{{ configPath }}</p>
+            <div class="config-head">
+              <p class="config-path">{{ configPath }}</p>
+              <div class="config-head-actions">
+                <el-button size="small" @click="openConfigFile">{{ t('open_config_file') }}</el-button>
+                <el-button size="small" @click="showOnboarding = true">{{ t('restart_guide') }}</el-button>
+              </div>
+            </div>
             <el-input
               v-model="configText"
               type="textarea"
@@ -2922,6 +2937,8 @@ onBeforeUnmount(() => {
 }
 
 .edition-hint { margin-top: 6px; color: #98a2b3; font-size: 12px; }
+.config-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.config-head-actions { display: flex; gap: 8px; }
 .config-path {
   margin: 0 0 8px;
   color: #98a2b3;

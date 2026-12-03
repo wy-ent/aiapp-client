@@ -12,10 +12,16 @@
 pub mod bridge;
 pub mod windows;
 
+use std::sync::Mutex;
 use tauri::Manager;
 use tauri_plugin_deep_link::DeepLinkExt;
+use tauri_plugin_shell::process::CommandChild;
+use tauri_plugin_shell::ShellExt;
 
 use aiapp_render::host_api::HostApi;
+
+/// Local backend process bundled as a Tauri sidecar (standalone edition).
+struct BackendSidecar(Mutex<Option<CommandChild>>);
 
 /// Tauri IPC commands exposed to the frontend via `invoke()`.
 pub mod commands {
@@ -75,10 +81,24 @@ pub mod commands {
     /// launcher hands the backend in instead of hard-coding a port.
     #[tauri::command]
     pub fn default_backend() -> Option<String> {
+        if cfg!(debug_assertions) {
+            // `tauri dev` talks to a separately started backend.
+            return std::env::var("AIAPP_BACKEND_URL")
+                .ok()
+                .map(|value| value.trim().trim_end_matches('/').to_string())
+                .filter(|value| !value.is_empty());
+        }
         std::env::var("AIAPP_BACKEND_URL")
             .ok()
             .map(|value| value.trim().trim_end_matches('/').to_string())
             .filter(|value| !value.is_empty())
+            .or_else(|| Some("http://127.0.0.1:18765".to_string()))
+    }
+
+    /// Open a local file with the OS default application.
+    #[tauri::command]
+    pub fn open_path(app: tauri::AppHandle, path: String) -> Result<(), String> {
+        app.shell().open(path, None).map_err(|e| e.to_string())
     }
 
     /// Open (or focus) the native window that runs one app.
@@ -140,6 +160,33 @@ fn set_macos_dock_icon(bytes: Option<&[u8]>) {
     }
 }
 
+/// Start the bundled backend sidecar. Returns `None` when the shell was launched with an
+/// external backend or the sidecar is missing (for example in `tauri dev`).
+fn start_backend_sidecar(app: &tauri::AppHandle, data_dir: &std::path::Path) -> Option<CommandChild> {
+    if std::env::var("AIAPP_BACKEND_URL").is_ok() {
+        return None;
+    }
+    match app.shell().sidecar("aiapp-server") {
+        Ok(command) => match command
+            .env("AIAPP_SINGLE_USER", "true")
+            .env("HOST", "127.0.0.1")
+            .env("PORT", "18765")
+            .env("DATA_DIR", data_dir.to_string_lossy().to_string())
+            .spawn()
+        {
+            Ok((_rx, child)) => Some(child),
+            Err(e) => {
+                eprintln!("[aiapp] backend sidecar failed to start: {e}");
+                None
+            }
+        },
+        Err(e) => {
+            eprintln!("[aiapp] backend sidecar not bundled: {e}");
+            None
+        }
+    }
+}
+
 /// Hand an incoming `aiapp://` URL to the window manager.
 fn handle_deep_link(app: &tauri::AppHandle, url: &str) {
     windows::open_from_url(app, url);
@@ -174,7 +221,17 @@ pub fn run() {
                 .path()
                 .app_local_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("aiapp"));
-            bridge::init(data_dir);
+            bridge::init(data_dir.clone());
+
+            // Standalone desktop build: start the bundled backend on 127.0.0.1:18765.
+            let backend_dir = data_dir.join("backend");
+            let _ = std::fs::create_dir_all(&backend_dir);
+            let sidecar = if cfg!(debug_assertions) {
+                None
+            } else {
+                start_backend_sidecar(app.handle(), &backend_dir)
+            };
+            app.manage(BackendSidecar(Mutex::new(sidecar)));
 
             // Register the `aiapp://` scheme (macOS only works for a bundled app) and listen
             // for links that arrive while the client is already running.
@@ -217,10 +274,22 @@ pub fn run() {
             commands::renderer_mode,
             commands::log,
             commands::default_backend,
+            commands::open_path,
             commands::open_app_window,
             commands::close_app_windows,
             commands::set_dock_icon,
         ])
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::Destroyed = event {
+                    if let Some(state) = window.app_handle().try_state::<BackendSidecar>() {
+                        if let Some(child) = state.0.lock().unwrap().take() {
+                            let _ = child.kill();
+                        }
+                    }
+                }
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running aiapp container");
 }

@@ -81,6 +81,11 @@ export async function defaultBackend(): Promise<string> {
   }
 }
 
+/** Open a local file with the OS default application (desktop only). */
+export async function openLocalPath(path: string): Promise<void> {
+  await invoke('open_path', { path });
+}
+
 export interface DesktopLaunchOptions {
   title?: string;
   backend?: string;
