@@ -956,10 +956,36 @@ pub async fn router() -> Router {
     }
 
     router
+        // Expired licenses become read-only: block business writes, keep login/read/export available.
+        .layer(middleware::from_fn_with_state(state.clone(), writable_guard))
         // Refresh the in-memory cache from the database on every request, keeping data consistent across instances/restarts
         .layer(middleware::from_fn_with_state(state.clone(), refresh_cache))
         .layer(cors)
         .with_state(state)
+}
+
+/// Block business writes when the team license has expired. Login, reads, and exports stay available.
+async fn writable_guard(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let is_write = path == "/api/generate"
+        || path == "/api/publish"
+        || path == "/api/import/migration"
+        || path == "/api/app/external"
+        || (path.starts_with("/api/app/") && path.ends_with("/data") && method == Method::PUT)
+        || (path == "/api/settings" && method == Method::POST);
+    if is_write && license::read_only(&state.data_dir) {
+        return (
+            StatusCode::PAYMENT_REQUIRED,
+            Json(json!({ "ok": false, "error": "license_expired" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 /// Refresh-cache middleware before each request: see [`AppState::refresh`]. Static assets carry no business data, skip.
@@ -5441,12 +5467,29 @@ async fn admin_prompt_reset(
 /// `GET /api/license`：当前授权状态（只验签，不签发）。
 async fn get_license_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let s = license::status(&state.data_dir);
+    let now = chrono::Utc::now().timestamp();
+    let days_left = if s.expire_at > 0 {
+        (s.expire_at - now).div_euclid(86400)
+    } else {
+        0
+    };
+    let read_only = license::read_only(&state.data_dir);
+    let state_name = if s.valid {
+        "active"
+    } else if s.reason == "expired" {
+        "expired"
+    } else {
+        s.reason.as_str()
+    };
     Json(json!({
         "ok": true,
         "enforced": license::enforced(),
         "license": {
             "valid": s.valid,
             "reason": s.reason,
+            "state": state_name,
+            "days_left": days_left,
+            "read_only": read_only,
             "company": s.company,
             "sku": s.sku,
             "seats": s.seats,

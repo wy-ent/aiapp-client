@@ -113,6 +113,7 @@ async fn notify_once(state: &AppState) {
     let now = chrono::Utc::now().timestamp();
     let days = (status.expire_at - now).div_euclid(86400);
     let event = match days {
+        30 => "expiring_30d",
         7 => "expiring_7d",
         1 => "expiring_1d",
         0 => "expired",
@@ -129,38 +130,45 @@ async fn notify_once(state: &AppState) {
     };
     let expiry = format_date(status.expire_at);
     let (subject, body) = match event {
+        "expiring_30d" => (
+            "aiapp 团队版将在 30 天后到期 / Team edition expires in 30 days",
+            format!(
+                "{} 的 aiapp 团队版将于 {} 到期。\n\n请提前安排续费；如需帮助，请联系客服。\n\nTeam edition for {} expires on {}. Please renew in advance; contact support if you need help.\n",
+                status.company, expiry, status.company, expiry
+            ),
+        ),
         "expiring_7d" => (
             "aiapp 团队版将在 7 天后到期 / Team edition expires in 7 days",
             format!(
-                "{} 的 aiapp 团队版将于 {} 到期。\n\n请在到期前完成续费或导出数据：\n1. 管理员可在「设置 → 数据迁移」导出迁移包；\n2. 到期后系统转为只读，导出仍然可用；\n3. 续费后写入立即恢复。\n\nTeam edition for {} expires on {}. Renew or export before then.\n",
+                "{} 的 aiapp 团队版将于 {} 到期。\n\n请尽快完成续费；如需帮助，请联系客服。\n\nTeam edition for {} expires on {}. Please renew soon; contact support if you need help.\n",
                 status.company, expiry, status.company, expiry
             ),
         ),
         "expiring_1d" => (
             "aiapp 团队版将在明天到期 / Team edition expires tomorrow",
             format!(
-                "{} 的 aiapp 团队版将于 {} 到期。请今天完成续费或导出数据。\n\nTeam edition for {} expires on {}. Renew or export today.\n",
+                "{} 的 aiapp 团队版将于 {} 到期。请今天完成续费；如需帮助，请联系客服。\n\nTeam edition for {} expires on {}. Please renew today; contact support if you need help.\n",
                 status.company, expiry, status.company, expiry
             ),
         ),
         "expired" => (
             "aiapp 团队版已到期 / Team edition expired",
             format!(
-                "{} 的 aiapp 团队版已于 {} 到期，系统已转为只读。\n\n导出和登录仍然可用；续费后立即恢复写入。\n\nTeam edition for {} expired on {} and is now read-only. Export and login remain available.\n",
+                "{} 的 aiapp 团队版已于 {} 到期，系统已转为只读。\n\n请联系客服完成续费，续费后立即恢复写入。\n\nTeam edition for {} expired on {} and is now read-only. Contact support to renew; writes resume immediately after renewal.\n",
                 status.company, expiry, status.company, expiry
             ),
         ),
         "expired_7d" => (
             "aiapp 团队版到期已 7 天 / 7 days since expiry",
             format!(
-                "{} 的 aiapp 团队版已到期 7 天。请尽快导出数据或续费，保留期结束后数据将进入归档。\n\n7 days have passed since {} expired. Export or renew before retention ends.\n",
+                "{} 的 aiapp 团队版已到期 7 天。请尽快联系客服续费；保留期结束后数据将进入归档。\n\n7 days have passed since {} expired. Contact support to renew before retention ends.\n",
                 status.company, status.company
             ),
         ),
         _ => (
             "aiapp 数据保留期即将结束 / Retention ends soon",
             format!(
-                "{} 的 aiapp 团队版数据保留期将在 7 天后结束。请立即导出数据或续费。\n\nData retention for {} ends in 7 days. Export or renew now.\n",
+                "{} 的 aiapp 团队版数据保留期将在 7 天后结束。请立即联系客服续费。\n\nData retention for {} ends in 7 days. Contact support to renew now.\n",
                 status.company, status.company
             ),
         ),

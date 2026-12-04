@@ -766,6 +766,36 @@ async function switchEdition(value: string) {
   }
 }
 
+// ---- license banner (team edition expiry) ----
+const licenseState = ref('');
+const licenseDaysLeft = ref(0);
+const licenseReadOnly = ref(false);
+const licenseBannerDismissed = ref(false);
+const showLicenseBanner = computed(
+  () =>
+    !licenseBannerDismissed.value &&
+    (licenseState.value === 'expired' ||
+      (licenseState.value === 'active' && licenseDaysLeft.value <= 30)),
+);
+
+async function checkLicense() {
+  try {
+    const res = await api.license();
+    if (!res.ok || !res.license) return;
+    licenseState.value = res.license.state || res.license.reason || '';
+    licenseDaysLeft.value = res.license.days_left ?? 0;
+    licenseReadOnly.value = !!res.license.read_only;
+  } catch {
+    // Older backend: no banner.
+  }
+}
+
+function contactSupport() {
+  ElMessageBox.alert(t('license_contact_hint'), t('contact_support'), {
+    confirmButtonText: t('close'),
+  });
+}
+
 // ---- migration (standalone → team) ----
 const migrationInput = ref<HTMLInputElement | null>(null);
 const migrating = ref(false);
@@ -885,6 +915,7 @@ onMounted(() => {
   window.addEventListener('focus', restoreDockIcon);
   restoreDockIcon();
   void checkOnboarding();
+  void checkLicense();
   void loadConfigFile();
 });
 
@@ -1075,6 +1106,22 @@ onBeforeUnmount(() => {
           <el-tag size="small" type="success">{{ store.renderer }}</el-tag>
         </span>
       </el-header>
+
+      <div v-if="showLicenseBanner" class="license-banner" :class="{ expired: licenseReadOnly }">
+        <span>
+          {{
+            licenseReadOnly
+              ? t('license_expired_banner')
+              : t('license_expiring_banner', { days: licenseDaysLeft })
+          }}
+        </span>
+        <div class="license-banner-actions">
+          <el-button size="small" type="primary" plain @click="contactSupport">
+            {{ t('contact_support') }}
+          </el-button>
+          <button type="button" class="license-close" @click="licenseBannerDismissed = true">×</button>
+        </div>
+      </div>
 
       <el-main class="content">
         <!-- Chat: conversation + inline app creation -->
@@ -3132,6 +3179,27 @@ onBeforeUnmount(() => {
   font-size: 13px;
 }
 .config-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.license-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px;
+  background: #fffaeb;
+  border-bottom: 1px solid #fedf89;
+  color: #93370d;
+  font-size: 13px;
+}
+.license-banner.expired { background: #fef3f2; border-bottom-color: #fecdca; color: #b42318; }
+.license-banner-actions { display: flex; align-items: center; gap: 8px; }
+.license-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
 .migration-actions { display: flex; gap: 8px; }
 .migration-result { margin: 12px 0 0; color: #475467; font-size: 13px; }
 .config-head-actions { display: flex; gap: 8px; }

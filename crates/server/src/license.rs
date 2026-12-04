@@ -122,6 +122,15 @@ pub fn enforced() -> bool {
     )
 }
 
+/// 到期且启用强制校验时，写操作进入只读模式。
+pub fn read_only(data_dir: &Path) -> bool {
+    if !enforced() {
+        return false;
+    }
+    let s = status(data_dir);
+    !s.valid && s.reason == "expired"
+}
+
 /// 当前授权状态。
 pub fn status(data_dir: &Path) -> LicenseStatus {
     let pubkey = load_pubkey();

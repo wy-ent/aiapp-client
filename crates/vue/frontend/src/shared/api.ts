@@ -401,6 +401,22 @@ export class AiappApi {
     return this.request(ROUTES.settingsModels, { method: 'POST', body: req });
   }
 
+  license(): Promise<{
+    ok: boolean;
+    enforced: boolean;
+    license: {
+      valid: boolean;
+      reason: string;
+      state?: string;
+      days_left?: number;
+      read_only?: boolean;
+      company?: string;
+      expire_at?: number;
+    };
+  }> {
+    return this.request('/api/license');
+  }
+
   exportMigration(): Promise<{ ok: boolean; schema_version: number; apps: unknown[] }> {
     return this.request('/api/export/migration');
   }
