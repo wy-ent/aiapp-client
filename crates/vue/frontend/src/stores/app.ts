@@ -143,6 +143,8 @@ export const useAppStore = defineStore('app', () => {
   const user = ref<CurrentUser | null>(null);
   /** Standalone mode with no model configured: block generation and point to Settings. */
   const modelReady = ref(true);
+  /** Standalone edition: no login UI, the local admin is implicit. */
+  const singleUser = ref(false);
   /** Organizations this account joined; `activeOrg` is "" for the personal space. */
   const orgs = ref<Org[]>([]);
   const activeOrg = ref('');
@@ -821,6 +823,7 @@ export const useAppStore = defineStore('app', () => {
   async function checkModelSetup() {
     try {
       const res = await api.settings();
+      singleUser.value = !!res.server?.single_user;
       modelReady.value = !(res.ok && res.server?.single_user && !res.settings.has_key);
     } catch {
       modelReady.value = true;
@@ -1640,6 +1643,7 @@ export const useAppStore = defineStore('app', () => {
     templates,
     user,
     modelReady,
+    singleUser,
     checkModelSetup,
     orgs,
     activeOrg,

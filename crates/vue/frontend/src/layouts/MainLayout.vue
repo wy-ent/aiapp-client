@@ -305,7 +305,7 @@ async function submitGenerate() {
     deployDatabase: deployDatabase.value,
   });
   if (!job) {
-    if (store.generateError === 'login_required') {
+    if (store.generateError === 'login_required' && !store.singleUser) {
       authMode.value = 'login';
       loginOpen.value = true;
     } else if (store.generateError === 'model_setup_required') {
@@ -679,6 +679,7 @@ watch(
 );
 
 function openAuth(mode: 'login' | 'register' = 'login') {
+  if (store.singleUser) return;
   authMode.value = mode;
   loginOpen.value = true;
 }
@@ -1091,7 +1092,10 @@ onBeforeUnmount(() => {
       <el-header class="topbar">
         <span class="title">{{ tabTitle }}</span>
         <span class="env">
-          <template v-if="store.user">
+          <template v-if="store.singleUser">
+            <el-tag size="small" type="success">{{ t('standalone_mode') }}</el-tag>
+          </template>
+          <template v-else-if="store.user">
             <el-tag size="small" type="success">
               {{ t('signed_in_as', { name: store.user.name }) }}
             </el-tag>
