@@ -1,0 +1,577 @@
+//! Local workspace filesystem helpers: file tree, text read/write and the
+//! starter demo project.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use crate::prefs::home_dir;
+
+const MAX_ENTRIES: usize = 600;
+const MAX_DEPTH: usize = 7;
+const MAX_TEXT_BYTES: u64 = 1024 * 1024;
+const IGNORED_DIRS: &[&str] = &[".git", "node_modules", "target", ".DS_Store", "dist", "_build"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeNode {
+    /// Workspace-relative path using `/` separators.
+    pub rel: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub depth: usize,
+    /// Git status letter shown on the right of the row (M / A / D).
+    pub status: Option<char>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileText {
+    pub rel: String,
+    pub content: String,
+    pub truncated: bool,
+}
+
+/// Default workspace used on first launch: a small starter app with a real git
+/// repository so file / editor / terminal / git panels are usable immediately.
+pub fn default_workspace_dir() -> PathBuf {
+    home_dir().join("aiapp-workspaces").join("crm-app")
+}
+
+/// Reject absolute paths and `..` components so file access never escapes the
+/// workspace root.
+pub fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rel = rel.replace('\\', "/");
+    let candidate = Path::new(&rel);
+    if candidate.is_absolute() {
+        return Err(crate::i18n::tr("拒绝访问工作区之外的绝对路径", "Access denied: absolute path outside the workspace").into());
+    }
+    for component in candidate.components() {
+        match component {
+            Component::Normal(_) | Component::CurDir => {}
+            _ => return Err(crate::i18n::tr("拒绝访问工作区之外的路径", "Access denied: path outside the workspace").into()),
+        }
+    }
+    Ok(root.join(candidate))
+}
+
+fn relative_string(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Flattened tree for rendering: directories are listed first, sorted by name.
+/// `expanded` controls which directories have their children included.
+pub fn scan_tree(
+    root: &Path,
+    expanded: &HashSet<String>,
+    statuses: &HashMap<String, char>,
+) -> Vec<TreeNode> {
+    let mut out = Vec::new();
+    scan_dir(root, root, 0, expanded, statuses, &mut out);
+    out
+}
+
+fn scan_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    expanded: &HashSet<String>,
+    statuses: &HashMap<String, char>,
+    out: &mut Vec<TreeNode>,
+) {
+    if depth > MAX_DEPTH || out.len() >= MAX_ENTRIES {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = read_dir.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| {
+        let path = e.path();
+        let is_dir = path.is_dir();
+        let name = e.file_name().to_string_lossy().to_string();
+        (!is_dir, name.to_lowercase())
+    });
+
+    for entry in entries {
+        if out.len() >= MAX_ENTRIES {
+            return;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || IGNORED_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let path = entry.path();
+        let is_dir = path.is_dir();
+        let rel = relative_string(root, &path);
+        if rel.is_empty() {
+            continue;
+        }
+        let status = if is_dir {
+            None
+        } else {
+            statuses.get(&rel).copied()
+        };
+        out.push(TreeNode {
+            rel: rel.clone(),
+            name,
+            is_dir,
+            depth,
+            status,
+        });
+        if is_dir && expanded.contains(&rel) {
+            scan_dir(root, &path, depth + 1, expanded, statuses, out);
+        }
+    }
+}
+
+/// List workspace-relative file paths (directories are skipped), skipping
+/// hidden folders and common build outputs.
+pub fn list_files(root: &Path, max_files: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_files(root, root, 0, max_files, &mut out);
+    out
+}
+
+fn collect_files(root: &Path, dir: &Path, depth: usize, max_files: usize, out: &mut Vec<String>) {
+    if depth > MAX_DEPTH || out.len() >= max_files {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = read_dir.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if out.len() >= max_files {
+            return;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || IGNORED_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(root, &path, depth + 1, max_files, out);
+        } else {
+            out.push(relative_string(root, &path));
+        }
+    }
+}
+
+pub fn read_text_file(root: &Path, rel: &str) -> Result<FileText, String> {
+    let path = safe_join(root, rel)?;
+    let meta = fs::metadata(&path).map_err(|e| crate::trf!("无法读取 {rel}：{e}", "Unable to read {rel}: {e}"))?;
+    if meta.is_dir() {
+        return Err(crate::trf!("{rel} 是目录", "{rel} is a directory"));
+    }
+    if meta.len() > MAX_TEXT_BYTES {
+        return Err(crate::trf!("{rel} 超过 1 MB，暂不支持在编辑器中打开", "{rel} exceeds 1 MB and cannot be opened in the editor yet"));
+    }
+    let bytes = fs::read(&path).map_err(|e| crate::trf!("无法读取 {rel}：{e}", "Unable to read {rel}: {e}"))?;
+    if bytes.iter().take(4096).any(|b| *b == 0) {
+        return Err(crate::trf!("{rel} 看起来是二进制文件", "{rel} looks like a binary file"));
+    }
+    let content = String::from_utf8_lossy(&bytes).to_string();
+    Ok(FileText {
+        rel: rel.to_string(),
+        content,
+        truncated: false,
+    })
+}
+
+pub fn write_text_file(root: &Path, rel: &str, content: &str) -> Result<(), String> {
+    let path = safe_join(root, rel)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| crate::trf!("无法创建目录：{e}", "Unable to create directory: {e}"))?;
+    }
+    fs::write(&path, content).map_err(|e| crate::trf!("无法保存 {rel}：{e}", "Unable to save {rel}: {e}"))
+}
+
+/// Display name for a workspace: `app.json` name if present, otherwise folder name.
+pub fn workspace_title(root: &Path) -> String {
+    if let Ok(text) = fs::read_to_string(root.join("app.json")) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(name) = value.get("name").and_then(|v| v.as_str()) {
+                if !name.trim().is_empty() {
+                    return name.trim().to_string();
+                }
+            }
+            if let Some(name) = value
+                .get("displayName")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return name.trim().to_string();
+            }
+        }
+    }
+    root.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "workspace".to_string())
+}
+
+/// First file to open when a workspace is loaded.
+pub fn first_openable_file(root: &Path) -> Option<String> {
+    for candidate in ["index.html", "README.md", "src/app.js", "app.json"] {
+        if root.join(candidate).is_file() {
+            return Some(candidate.to_string());
+        }
+    }
+    let tree = scan_tree(root, &HashSet::new(), &HashMap::new());
+    tree.into_iter().find(|n| !n.is_dir).map(|n| n.rel)
+}
+
+/// Create the starter workspace with sample files and a git repository.
+/// Idempotent: existing files are never overwritten.
+pub fn ensure_demo_workspace(root: &Path) -> Result<(), String> {
+    fs::create_dir_all(root.join("src")).map_err(|e| crate::trf!("无法创建工作区目录：{e}", "Unable to create workspace directory: {e}"))?;
+
+    let files: [(&str, &str); 4] = [
+        (
+            "app.json",
+            r#"{
+  "name": "客户跟进系统",
+  "version": "1.0.0",
+  "entry": "index.html"
+}
+"#,
+        ),
+        (
+            "index.html",
+            r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>客户跟进</title>
+  <link rel="stylesheet" href="./src/styles.css" />
+</head>
+<body>
+  <header class="bar">
+    <h1>客户跟进</h1>
+    <button id="sort">按金额排序 ↑</button>
+  </header>
+  <section class="stats">
+    <div class="stat"><span>本月成交</span><b id="total">¥0</b></div>
+    <div class="stat"><span>跟进中</span><b id="following">0</b></div>
+    <div class="stat"><span>本周新增</span><b id="weekly">0</b></div>
+  </section>
+  <table id="clients"></table>
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>
+"#,
+        ),
+        (
+            "src/app.js",
+            r#"const clients = [
+  { name: '华东制造 · 王总', stage: '已成交', amount: 46800 },
+  { name: '新源科技 · 李经理', stage: '跟进中', amount: 32000 },
+  { name: '蓝海贸易 · 周女士', stage: '待联系', amount: 28600 },
+  { name: '恒信物流 · 赵工', stage: '已成交', amount: 21000 },
+  { name: '启明教育 · 陈老师', stage: '跟进中', amount: 0 },
+];
+
+const state = { sort: 'amount', clients };
+const el = (sel) => document.querySelector(sel);
+const formatMoney = (n) => '¥' + n.toLocaleString('zh-CN');
+
+function renderClients(list) {
+  const rows = state.sort === 'amount'
+    ? [...list].sort((a, b) => b.amount - a.amount)
+    : list;
+  const total = rows.reduce((sum, c) => sum + c.amount, 0);
+  el('#total').textContent = formatMoney(total);
+  el('#following').textContent = rows.filter((c) => c.stage === '跟进中').length;
+  el('#weekly').textContent = 9;
+  el('#clients').innerHTML = rows.map((c) => `
+    <tr class="row">
+      <td>${c.name}</td>
+      <td><span class="tag">${c.stage}</span></td>
+      <td class="amt">${c.amount ? formatMoney(c.amount) : '—'}</td>
+    </tr>
+  `).join('');
+}
+
+el('#sort').addEventListener('click', () => {
+  state.sort = state.sort === 'amount' ? 'date' : 'amount';
+  renderClients(state.clients);
+});
+
+renderClients(state.clients);
+"#,
+        ),
+        (
+            "src/styles.css",
+            r#":root {
+  --brand: #2563eb;
+  --ink: #0f172a;
+  --ink-3: #64748b;
+  --line: #e2e8f0;
+  --canvas: #f5f7fb;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 28px;
+  font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: var(--canvas);
+  color: var(--ink);
+}
+.bar { display: flex; align-items: center; gap: 12px; }
+.bar h1 { font-size: 22px; margin: 0; flex: 1; }
+.bar button {
+  height: 32px; padding: 0 14px; border: 1px solid var(--line);
+  border-radius: 8px; background: #fff; color: var(--ink); cursor: pointer;
+}
+.stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 18px 0; }
+.stat { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+.stat span { font-size: 12px; color: var(--ink-3); display: block; }
+.stat b { font-size: 20px; }
+table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 12px; overflow: hidden; }
+td { padding: 12px 14px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.amt { text-align: right; font-weight: 600; }
+.tag {
+  display: inline-block; padding: 2px 8px; border-radius: 999px;
+  font-size: 11px; background: #eff6ff; color: var(--brand);
+}
+"#,
+        ),
+    ];
+
+    for (rel, content) in files {
+        let path = root.join(rel);
+        if !path.exists() {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| crate::trf!("无法创建目录：{e}", "Unable to create directory: {e}"))?;
+            }
+            fs::write(&path, content).map_err(|e| crate::trf!("无法写入 {rel}：{e}", "Unable to write {rel}: {e}"))?;
+        }
+    }
+
+    // Initialize a real git repository so the Git panel works out of the box.
+    if !root.join(".git").exists() {
+        let _ = crate::git::run_git_raw(root, &["init", "-q"]);
+        let _ = crate::git::run_git_raw(root, &["checkout", "-q", "-B", "main"]);
+        let _ = crate::git::run_git_raw(root, &["add", "-A"]);
+        let _ = crate::git::run_git_raw(
+            root,
+            &[
+                "-c",
+                "user.name=aiapp",
+                "-c",
+                "user.email=aiapp@localhost",
+                "commit",
+                "-q",
+                "-m",
+                crate::i18n::tr("chore: 初始化客户跟进系统", "chore: initialize customer follow-up app"),
+            ],
+        );
+    }
+    Ok(())
+}
+
+/// Apply the sample AI change (export CSV + date sort) on top of the starter
+/// workspace so the developer workbench starts with real uncommitted changes.
+/// Does nothing unless the workspace is the untouched demo with a clean tree.
+pub fn apply_demo_ai_change(root: &Path) -> Result<bool, String> {
+    if workspace_title(root) != "客户跟进系统" || !root.join(".git").exists() {
+        return Ok(false);
+    }
+    let status = crate::git::status(root);
+    if !status.is_repo || !status.staged.is_empty() || !status.unstaged.is_empty() {
+        return Ok(false);
+    }
+    let index = r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>客户跟进</title>
+  <link rel="stylesheet" href="./src/styles.css" />
+</head>
+<body>
+  <header class="bar">
+    <h1>客户跟进</h1>
+    <div class="actions">
+      <button id="export">导出 CSV</button>
+      <button id="sort">按金额排序 ↑</button>
+    </div>
+  </header>
+  <section class="stats">
+    <div class="stat"><span>本月成交</span><b id="total">¥0</b></div>
+    <div class="stat"><span>跟进中</span><b id="following">0</b></div>
+    <div class="stat"><span>本周新增</span><b id="weekly">0</b></div>
+  </section>
+  <table id="clients"></table>
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>
+"#;
+    let app_js = r#"const clients = [
+  { name: '华东制造 · 王总', stage: '已成交', amount: 46800, date: '2026-03-18' },
+  { name: '新源科技 · 李经理', stage: '跟进中', amount: 32000, date: '2026-03-20' },
+  { name: '蓝海贸易 · 周女士', stage: '待联系', amount: 28600, date: '2026-03-12' },
+  { name: '恒信物流 · 赵工', stage: '已成交', amount: 21000, date: '2026-03-09' },
+  { name: '启明教育 · 陈老师', stage: '跟进中', amount: 0, date: '2026-03-21' },
+];
+
+const state = { sort: 'amount', clients };
+const el = (sel) => document.querySelector(sel);
+const formatMoney = (n) => '¥' + n.toLocaleString('zh-CN');
+
+function sorted(list) {
+  return state.sort === 'amount'
+    ? [...list].sort((a, b) => b.amount - a.amount)
+    : [...list].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+function renderClients(list) {
+  const rows = sorted(list);
+  const total = rows.reduce((sum, c) => sum + c.amount, 0);
+  el('#total').textContent = formatMoney(total);
+  el('#following').textContent = rows.filter((c) => c.stage === '跟进中').length;
+  el('#weekly').textContent = 9;
+  el('#clients').innerHTML = rows.map((c) => `
+    <tr class="row">
+      <td>${c.name}</td>
+      <td><span class="tag">${c.stage}</span></td>
+      <td class="amt">${c.amount ? formatMoney(c.amount) : '—'}</td>
+    </tr>
+  `).join('');
+}
+
+function exportCsv() {
+  const header = '客户,阶段,金额,日期';
+  const lines = sorted(state.clients).map((c) =>
+    [c.name, c.stage, c.amount, c.date].join(','));
+  const blob = new Blob([[header, ...lines].join('\n')], { type: 'text/csv' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'clients.csv';
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+el('#sort').addEventListener('click', () => {
+  state.sort = state.sort === 'amount' ? 'date' : 'amount';
+  el('#sort').textContent = state.sort === 'amount' ? '按金额排序 ↑' : '按日期排序 ↑';
+  renderClients(state.clients);
+});
+
+el('#export').addEventListener('click', exportCsv);
+
+renderClients(state.clients);
+"#;
+    let styles = r#":root {
+  --brand: #2563eb;
+  --ink: #0f172a;
+  --ink-3: #64748b;
+  --line: #e2e8f0;
+  --canvas: #f5f7fb;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 28px;
+  font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: var(--canvas);
+  color: var(--ink);
+}
+.bar { display: flex; align-items: center; gap: 12px; }
+.bar h1 { font-size: 22px; margin: 0; flex: 1; }
+.actions { display: flex; gap: 8px; }
+.bar button {
+  height: 32px; padding: 0 14px; border: 1px solid var(--line);
+  border-radius: 8px; background: #fff; color: var(--ink); cursor: pointer;
+}
+.bar button:hover { border-color: var(--brand); color: var(--brand); }
+.stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 18px 0; }
+.stat { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+.stat span { font-size: 12px; color: var(--ink-3); display: block; }
+.stat b { font-size: 20px; }
+table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 12px; overflow: hidden; }
+td { padding: 12px 14px; border-bottom: 1px solid var(--line); font-size: 13px; }
+tr:last-child td { border-bottom: none; }
+.amt { text-align: right; font-weight: 600; }
+.tag {
+  display: inline-block; padding: 2px 8px; border-radius: 999px;
+  font-size: 11px; background: #eff6ff; color: var(--brand);
+}
+"#;
+    write_text_file(root, "index.html", index)?;
+    write_text_file(root, "src/app.js", app_js)?;
+    write_text_file(root, "src/styles.css", styles)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "aiapp-ws-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn safe_join_rejects_escape() {
+        let root = Path::new("/tmp/root");
+        assert!(safe_join(root, "../etc/passwd").is_err());
+        assert!(safe_join(root, "/etc/passwd").is_err());
+        assert_eq!(safe_join(root, "src/app.js").unwrap(), root.join("src/app.js"));
+    }
+
+    #[test]
+    fn scan_tree_respects_expanded_and_statuses() {
+        let root = temp_dir("tree");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("index.html"), "hi").unwrap();
+        fs::write(root.join("src/app.js"), "js").unwrap();
+        fs::write(root.join(".hidden"), "x").unwrap();
+
+        let mut statuses = HashMap::new();
+        statuses.insert("index.html".to_string(), 'M');
+        let collapsed = scan_tree(&root, &HashSet::new(), &statuses);
+        assert!(collapsed.iter().any(|n| n.rel == "index.html" && n.status == Some('M')));
+        assert!(collapsed.iter().all(|n| n.name != ".hidden"));
+        assert!(!collapsed.iter().any(|n| n.rel == "src/app.js"));
+
+        let mut expanded = HashSet::new();
+        expanded.insert("src".to_string());
+        let open = scan_tree(&root, &expanded, &statuses);
+        assert!(open.iter().any(|n| n.rel == "src/app.js" && n.depth == 1));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_write_and_reject_binary() {
+        let root = temp_dir("rw");
+        write_text_file(&root, "src/a.txt", "hello").unwrap();
+        assert_eq!(read_text_file(&root, "src/a.txt").unwrap().content, "hello");
+        fs::write(root.join("bin.dat"), [0u8, 1, 2, 0]).unwrap();
+        assert!(read_text_file(&root, "bin.dat").is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn demo_workspace_creates_files_and_title() {
+        let root = temp_dir("demo");
+        ensure_demo_workspace(&root).unwrap();
+        assert_eq!(workspace_title(&root), "客户跟进系统");
+        assert_eq!(first_openable_file(&root).as_deref(), Some("index.html"));
+        let tree = scan_tree(&root, &HashSet::new(), &HashMap::new());
+        assert!(tree.iter().any(|n| n.name == "src" && n.is_dir));
+        assert!(tree.iter().any(|n| n.name == "index.html"));
+        let _ = fs::remove_dir_all(root);
+    }
+}

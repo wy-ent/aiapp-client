@@ -271,6 +271,7 @@ const en = {
   create_reset: 'Start over',
   chat_history: 'Chats',
   new_chat: 'New chat',
+  chat_running: 'Running…',
   delete_chat_confirm: 'Delete this conversation?',
   chat_intro_title: 'What app do you want to build?',
   chat_intro_sub:
@@ -594,6 +595,7 @@ const zh: typeof en = {
   create_reset: '重新描述',
   chat_history: '对话记录',
   new_chat: '新对话',
+  chat_running: '执行中…',
   delete_chat_confirm: '删除这条对话记录？',
   chat_intro_title: '想做一个什么应用？',
   chat_intro_sub: '可以描述想做的应用，也可以让我打开、使用你已有的应用。',

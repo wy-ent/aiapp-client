@@ -78,12 +78,15 @@ npm run build    # emits dist/
 ```
 
 ```bash
-# 3. Desktop client (Tauri 2, macOS / Windows / Linux)
-cd crates/vue
-npm install
-npm run dev      # native window; every app opens in its own window
-npm run build    # bundle (.app / .msi) — install it to register the aiapp:// scheme
+# 3. Desktop client (native GPUI shell, macOS / Windows / Linux)
+#    The main window is painted natively with GPUI; previews use on-demand WebView windows
+cd crates/desktop
+cargo run                         # first launch enters normal mode
+cargo run -- --mode=developer     # enter developer mode directly
+cargo run -- --choose-mode        # show the V0 mode selector
 ```
+
+> The legacy Vue + Tauri shell lives in `crates/vue/src-tauri` and is no longer the default desktop entry; `crates/vue/frontend` still serves the browser version and market/admin pages. `./dev.sh desktop` now launches the GPUI client.
 
 ```bash
 # 4. Native mobile
@@ -113,7 +116,7 @@ Generated output is a self-contained single-file app (an `.aiapp` package with a
 
 ### Runtime
 
-Apps are hosted by a container: system WebView on desktop, native WebView on mobile, a plain browser tab on web. The container supplies storage, notifications and other base capabilities; the app only cares about UI and logic.
+Apps are hosted by a container: the GPUI desktop client paints its main window natively and opens WebView only on demand for preview/mini-program windows; native WebView on mobile; a plain browser tab on web. The container supplies storage, notifications and other base capabilities; the app only cares about UI and logic.
 
 ### Generation pipeline
 
@@ -124,9 +127,10 @@ Natural language → generated project source → compile → package into an ap
 ```
 aiapp-client
 ├── crates/server         Backend: unified HTTP interface + embedded web market frontend
-├── crates/vue            PC client (browser + desktop, one UI)
+├── crates/desktop        Desktop client (native GPUI shell: normal / developer modes, on-demand WebView previews)
+├── crates/vue            Web client and legacy desktop shell
 │   ├── frontend/         Vue 3 + Vite (HostApi bridge / API client / Pinia / i18n / layouts)
-│   └── src-tauri/        Tauri 2 shell: one native window per app, `aiapp://` web hand-off
+│   └── src-tauri/        Legacy Tauri 2 shell (superseded by crates/desktop)
 ├── mobile/               Native mobile
 │   ├── ios/              SwiftUI app (Model / Views / Bridge) + AiappHostBridge (C-ABI)
 │   ├── android/          Jetpack Compose app (data / ui / bridge) + AiappHostBridge (JNI)
@@ -138,7 +142,8 @@ aiapp-client
 Layering rules:
 
 - **One backend interface**: every client (web, desktop, mobile) calls the `/api/*` routes of `crates/server`.
-- **Web is one codebase**: Vue 3 + Element Plus in the browser; desktop ships native shells built with Tauri 2 (Vue 3 + system WebView); app runtime area hosts HTML apps inside a sandboxed iframe.
+- **Native desktop rendering**: the GPUI client (`crates/desktop`) paints its main window natively and creates no WebView there; previews and mini programs open on-demand WebView windows that are released on close.
+- **Web is one codebase**: Vue 3 + Element Plus in the browser; app runtime area hosts HTML apps inside a sandboxed iframe.
 - **Native mobile**: SwiftUI (iOS) / Jetpack Compose (Android) reuse the same backend interface and the same HostApi contract (storage / notification / log / platform).
 - **Runtime data outside the code**: SQLite, WASM artifacts and build projects all live under `DATA_DIR` (default `./data`, git-ignored). The source tree stays read-only; deployments mount that one directory.
 

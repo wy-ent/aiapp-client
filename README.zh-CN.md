@@ -78,12 +78,15 @@ npm run build    # 产出 dist/
 ```
 
 ```bash
-# 3. 桌面客户端（Tauri 2，macOS / Windows / Linux）
-cd crates/vue
-npm install
-npm run dev      # 原生窗口；每个应用单独一个窗口
-npm run build    # 打包 .app / .msi —— 安装后才会注册 aiapp:// 协议
+# 3. 桌面客户端（GPUI 原生主窗口，macOS / Windows / Linux）
+#    主窗口全部由 GPUI 原生绘制；预览/小程序按需使用独立 WebView 窗口
+cd crates/desktop
+cargo run                         # 首次启动直接进入普通模式
+cargo run -- --mode=developer     # 直接进入开发者模式
+cargo run -- --choose-mode        # 显示 V0 模式选择页
 ```
+
+> 旧版 Vue + Tauri 桌面壳位于 `crates/vue/src-tauri`，已不再作为默认桌面客户端；`crates/vue/frontend` 仍用于浏览器版与市场/后台页面。`./dev.sh desktop` 现在启动的是 GPUI 桌面端。
 
 ```bash
 # 4. 移动端
@@ -113,7 +116,7 @@ docker compose up -d
 
 ### 运行方式
 
-应用由宿主容器承载：桌面端用系统 WebView，移动端用原生 WebView，浏览器直接打开。容器负责提供存储、通知等基础能力，应用本身只关心界面和逻辑。
+应用由宿主容器承载：GPUI 桌面端主窗口用原生 GPUI 绘制，预览/小程序按需启动独立 WebView 窗口；移动端用原生 WebView，浏览器直接打开。容器负责提供存储、通知等基础能力，应用本身只关心界面和逻辑。
 
 ### 生成链路
 
@@ -124,9 +127,10 @@ docker compose up -d
 ```
 aiapp-client
 ├── crates/server         后端：统一 HTTP 接口 + 内嵌 Web 市场前端
-├── crates/vue            PC 客户端（浏览器 + 桌面，同一套 UI）
+├── crates/desktop        桌面客户端（GPUI 原生主窗口：普通模式 / 开发者模式，按需 WebView 预览窗）
+├── crates/vue            Web 客户端与旧版桌面壳
 │   ├── frontend/         Vue 3 + Vite（HostApi 桥 / 接口客户端 / Pinia / i18n / 布局）
-│   └── src-tauri/        Tauri 2 壳：每个应用一个独立原生窗口，`aiapp://` 供 Web 唤起
+│   └── src-tauri/        旧版 Tauri 2 壳（已由 crates/desktop 取代）
 ├── mobile/               移动端原生
 │   ├── ios/              SwiftUI 应用（Model / Views / Bridge）+ AiappHostBridge（C-ABI）
 │   ├── android/          Jetpack Compose 应用（data / ui / bridge）+ AiappHostBridge（JNI）
@@ -138,7 +142,8 @@ aiapp-client
 分层约定：
 
 - **接口统一**：所有客户端（Web、桌面、移动）只调用 `crates/server` 暴露的 `/api/*`。
-- **Web 一套代码**：浏览器用 Vue 3 + Element Plus；桌面用 Tauri 2（Vue 3 + 系统 WebView）；应用运行区用 iframe 沙箱承载 HTML 应用。
+- **桌面原生绘制**：GPUI 客户端（`crates/desktop`）主窗口全部原生绘制，不创建 WebView；预览与小程序按需使用独立 WebView 窗口，关闭即释放。
+- **Web 一套代码**：浏览器用 Vue 3 + Element Plus；应用运行区用 iframe 沙箱承载 HTML 应用。
 - **移动端原生**：SwiftUI / Jetpack Compose 复用同一套后端接口与 HostApi 契约。
 - **运行时数据外置**：SQLite、WASM 产物、构建工程全部落在 `DATA_DIR`（默认 `./data`，已忽略提交）。
 

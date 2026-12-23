@@ -137,6 +137,10 @@ export const useAppStore = defineStore('app', () => {
   const chatSessions = ref<ChatSession[]>([]);
   const activeChatId = ref('');
   const chatBusy = ref(false);
+  /** Conversations with an in-flight chat request (drives the list spinner). */
+  const runningSessions = ref<Set<string>>(new Set());
+  /** Conversation that started each generation job, so the spinner follows the right row. */
+  const jobSessions = ref<Record<string, string>>({});
   const chatError = ref('');
   const skills = ref<string[]>([]);
   const templates = ref<TemplateInfo[]>([]);
@@ -709,19 +713,43 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
-  function pushChatMessage(message: ChatMessage) {
-    let session = activeChatSession();
+  function pushChatMessage(message: ChatMessage, sessionId?: string) {
+    // An explicit session id keeps late replies in the conversation that asked for them.
+    let session = sessionId
+      ? chatSessions.value.find((s) => s.id === sessionId) || null
+      : activeChatSession();
     if (!session) {
+      if (sessionId) return; // the target conversation was deleted while in flight
       ensureChatSession();
       session = activeChatSession();
     }
     if (!session) return;
     session.messages.push(message);
     if (session.messages.length > 200) session.messages = session.messages.slice(-200);
-    chatMessages.value = session.messages;
+    if (session.id === activeChatId.value) chatMessages.value = session.messages;
     if (!session.title && message.role === 'user') session.title = titleFromMessages(session.messages);
     session.updated_at = Date.now();
     void saveChatHistory();
+  }
+
+  /** Mark / unmark a conversation as having an in-flight chat request. */
+  function markSessionRunning(id: string, on: boolean) {
+    if (!id) return;
+    const next = new Set(runningSessions.value);
+    if (on) next.add(id);
+    else next.delete(id);
+    runningSessions.value = next;
+  }
+
+  /** True while a conversation is executing (chat reply or app generation in flight). */
+  function isChatSessionBusy(id: string) {
+    if (!id) return false;
+    if (runningSessions.value.has(id)) return true;
+    const owners = jobSessions.value;
+    return jobs.value.some(
+      (j) =>
+        owners[j.id] === id && (j.status === 'pending' || j.status === 'generating'),
+    );
   }
 
   function newChat() {
@@ -783,11 +811,14 @@ export const useAppStore = defineStore('app', () => {
       chatError.value = 'model_setup_required';
       return;
     }
+    ensureChatSession();
+    const sessionId = activeChatId.value;
     const history = chatMessages.value
       .slice(-10)
       .map((m) => ({ role: m.role, content: m.content }));
-    pushChatMessage({ role: 'user', content: message });
+    pushChatMessage({ role: 'user', content: message }, sessionId);
     chatBusy.value = true;
+    markSessionRunning(sessionId, true);
     chatError.value = '';
     try {
       const res = await api.chat(message, history, clientCapabilities());
@@ -796,16 +827,20 @@ export const useAppStore = defineStore('app', () => {
         return;
       }
       skills.value = res.skills || [];
-      pushChatMessage({
-        role: 'assistant',
-        content: res.reply || '',
-        action: res.action || null,
-        skills: res.skills || [],
-      });
+      pushChatMessage(
+        {
+          role: 'assistant',
+          content: res.reply || '',
+          action: res.action || null,
+          skills: res.skills || [],
+        },
+        sessionId,
+      );
     } catch (e) {
       chatError.value = e instanceof Error ? e.message : String(e);
     } finally {
       chatBusy.value = false;
+      markSessionRunning(sessionId, false);
     }
   }
 
@@ -1323,6 +1358,8 @@ export const useAppStore = defineStore('app', () => {
     }
     generating.value = true;
     lastGenerated.value = null;
+    const sessionId = activeChatId.value;
+    markSessionRunning(sessionId, true);
     try {
       const res = await api.startGenerate(text, opts.share || 'private', {
         standalone: opts.standalone,
@@ -1336,11 +1373,14 @@ export const useAppStore = defineStore('app', () => {
         else generateError.value = res.message || res.error || 'generation failed';
         if (res.job) {
           jobs.value = [res.job, ...jobs.value.filter((j) => j.id !== res.job!.id)];
+          if (sessionId) jobSessions.value = { ...jobSessions.value, [res.job.id]: sessionId };
         }
         return null;
       }
       if (res.job) {
         jobs.value = [res.job, ...jobs.value.filter((j) => j.id !== res.job!.id)];
+        // Keep the spinner on the conversation that asked for the app.
+        if (sessionId) jobSessions.value = { ...jobSessions.value, [res.job.id]: sessionId };
         hadActiveJob = true;
         startPolling();
       }
@@ -1350,6 +1390,7 @@ export const useAppStore = defineStore('app', () => {
       return null;
     } finally {
       generating.value = false;
+      markSessionRunning(sessionId, false);
     }
   }
 
@@ -1725,6 +1766,7 @@ export const useAppStore = defineStore('app', () => {
     showAppDetail,
     sendChat,
     pushChatMessage,
+    isChatSessionBusy,
     chatSessions,
     activeChatId,
     newChat,

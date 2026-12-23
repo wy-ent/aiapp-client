@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import {
   ElAlert,
@@ -171,11 +171,124 @@ function looksLikeCreateIntent(text: string) {
   return CREATE_INTENT.test(text.trim());
 }
 
+/**
+ * The chat log is destroyed when the chat tab unmounts, so its scroll offset is
+ * kept here and replayed when the tab (or window) comes back.
+ */
+let chatScrollTop = 0;
+/** Previous scrollTop, used to tell a deliberate upward scroll from content growth. */
+let chatLastScrollTop = 0;
+/** True while the log is pinned to the newest message. */
+const chatStickBottom = ref(true);
+/** Distance from the bottom still counted as "at the latest message". */
+const CHAT_BOTTOM_SLACK = 32;
+
+/** Whether the log is currently showing its newest content. */
+function isChatAtBottom(el: HTMLElement) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= CHAT_BOTTOM_SLACK;
+}
+
+/** Record where the log currently sits (offset + whether it is pinned to the bottom). */
+function snapshotChatScroll() {
+  const el = chatLogEl.value;
+  if (!el) return;
+  chatScrollTop = el.scrollTop;
+  chatLastScrollTop = el.scrollTop;
+  chatStickBottom.value = isChatAtBottom(el);
+}
+
+/**
+ * Only a deliberate upward scroll (scrollTop shrinking) unpins the log.
+ * Content growing underneath — streaming text, job progress, inline options —
+ * never shrinks scrollTop, so the log keeps following the newest output.
+ */
+function onChatScroll() {
+  const el = chatLogEl.value;
+  if (!el) return;
+  const st = el.scrollTop;
+  if (isChatAtBottom(el)) chatStickBottom.value = true;
+  else if (st < chatLastScrollTop - 1) chatStickBottom.value = false;
+  chatLastScrollTop = st;
+  chatScrollTop = st;
+}
+
+/** Jump to the newest message (and stay pinned there). */
 function scrollChat() {
-  requestAnimationFrame(() => {
-    const el = chatLogEl.value;
-    if (el) el.scrollTop = el.scrollHeight;
+  chatStickBottom.value = true;
+  void nextTick(() => {
+    requestAnimationFrame(() => {
+      const el = chatLogEl.value;
+      if (!el) return;
+      el.scrollTop = el.scrollHeight;
+      chatScrollTop = el.scrollTop;
+      chatLastScrollTop = el.scrollTop;
+    });
   });
+}
+
+/** Re-apply the saved offset after the log is re-mounted (tab switch / refocus). */
+function restoreChatScroll() {
+  if (tab.value !== 'chat') return;
+  void nextTick(() => {
+    requestAnimationFrame(() => {
+      const el = chatLogEl.value;
+      if (!el) return;
+      // Pinned conversations land on the latest message; scrolled-up readers keep their place.
+      el.scrollTop = chatStickBottom.value ? el.scrollHeight : chatScrollTop;
+      chatScrollTop = el.scrollTop;
+      chatLastScrollTop = el.scrollTop;
+    });
+  });
+}
+
+/**
+ * The log grows without new messages too (streaming output, job cards, inline
+ * create options), so DOM mutations drive the follow as well.
+ */
+let chatMutationObserver: MutationObserver | null = null;
+let chatResizeObserver: ResizeObserver | null = null;
+let chatFollowFrame = 0;
+
+/** Coalesce bursts of DOM changes into one scroll-to-bottom per frame. */
+function scheduleChatFollow() {
+  if (!chatStickBottom.value || chatFollowFrame) return;
+  chatFollowFrame = requestAnimationFrame(() => {
+    chatFollowFrame = 0;
+    if (!chatStickBottom.value) return;
+    const el = chatLogEl.value;
+    if (!el) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight <= 1) return;
+    el.scrollTop = el.scrollHeight;
+    chatScrollTop = el.scrollTop;
+    chatLastScrollTop = el.scrollTop;
+  });
+}
+
+function stopChatObservers() {
+  chatMutationObserver?.disconnect();
+  chatMutationObserver = null;
+  chatResizeObserver?.disconnect();
+  chatResizeObserver = null;
+  if (chatFollowFrame) {
+    cancelAnimationFrame(chatFollowFrame);
+    chatFollowFrame = 0;
+  }
+}
+
+/** Watch the mounted log for content growth and viewport changes. */
+function observeChatLog(el: HTMLElement | null) {
+  stopChatObservers();
+  if (!el) return;
+  chatMutationObserver = new MutationObserver(() => scheduleChatFollow());
+  chatMutationObserver.observe(el, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+  });
+  if (typeof ResizeObserver !== 'undefined') {
+    chatResizeObserver = new ResizeObserver(() => scheduleChatFollow());
+    chatResizeObserver.observe(el);
+  }
 }
 
 function resetCreate() {
@@ -250,6 +363,37 @@ watch(
   () => {
     restoreCreateDraft();
     scrollChat();
+  },
+);
+
+// Coming back to the chat tab re-mounts the log: put the reader back at the latest message.
+watch(
+  () => tab.value,
+  (next, prev) => {
+    // The watcher runs before the DOM update, so the log is still live when leaving.
+    if (prev === 'chat' && next !== 'chat') snapshotChatScroll();
+    if (next === 'chat' && prev !== 'chat') restoreChatScroll();
+  },
+);
+
+// The log element appears/disappears with the tab: follow its content while mounted.
+watch(
+  chatLogEl,
+  (el) => {
+    observeChatLog(el);
+    if (el) {
+      restoreChatScroll();
+      scheduleChatFollow();
+    }
+  },
+  { flush: 'post' },
+);
+
+// New bubbles keep the log pinned to the bottom, unless the reader scrolled up.
+watch(
+  () => store.chatMessages.length,
+  () => {
+    if (chatStickBottom.value) scrollChat();
   },
 );
 
@@ -444,7 +588,8 @@ function submitChat() {
     if (store.chatError === 'login_required') {
       store.pushChatMessage({ role: 'assistant', content: t('login_to_use') });
     }
-    scrollChat();
+    // Only follow the reply if the reader is still pinned to the newest message.
+    if (chatStickBottom.value) scrollChat();
   });
   scrollChat();
 }
@@ -912,16 +1057,30 @@ function restoreDockIcon() {
   void resetAppDockIcon();
 }
 
-onMounted(() => {
-  window.addEventListener('focus', restoreDockIcon);
+/** Refocusing the window can collapse and reset the chat log's scroll offset. */
+function onWindowFocus() {
   restoreDockIcon();
+  restoreChatScroll();
+}
+
+function onVisibilityChange() {
+  if (!document.hidden) restoreChatScroll();
+}
+
+onMounted(() => {
+  window.addEventListener('focus', onWindowFocus);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  restoreDockIcon();
+  restoreChatScroll();
   void checkOnboarding();
   void checkLicense();
   void loadConfigFile();
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener('focus', restoreDockIcon);
+  window.removeEventListener('focus', onWindowFocus);
+  document.removeEventListener('visibilitychange', onVisibilityChange);
+  stopChatObservers();
 });
 </script>
 
@@ -1080,7 +1239,15 @@ onBeforeUnmount(() => {
           @click="openChatSession(s.id)"
         >
           <div class="session-main">
-            <div class="session-title">{{ s.title || t('new_chat') }}</div>
+            <div class="session-title">
+              <span
+                v-if="store.isChatSessionBusy(s.id)"
+                class="session-spin"
+                :title="t('chat_running')"
+                aria-hidden="true"
+              ></span>
+              <span class="session-title-text">{{ s.title || t('new_chat') }}</span>
+            </div>
             <div class="session-time">{{ fmtChatTime(s.updated_at) }}</div>
           </div>
           <button class="session-del" type="button" @click.stop="removeChatSession(s.id)">×</button>
@@ -1127,7 +1294,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <el-main class="content">
+      <el-main class="content" :class="{ 'content-chat': tab === 'chat' }">
         <!-- Chat: conversation + inline app creation -->
         <template v-if="tab === 'chat'">
           <div class="chat-page">
@@ -1140,7 +1307,7 @@ onBeforeUnmount(() => {
               <el-button size="small" text type="warning" @click="ElMessage.info(t('upgrade_hint'))">{{ t('upgrade') }}</el-button>
             </div>
 
-            <div ref="chatLogEl" class="chat-log">
+            <div ref="chatLogEl" class="chat-log" @scroll.passive="onChatScroll">
               <div
                 v-if="store.chatMessages.length === 0 && createStage !== 'options' && store.jobs.length === 0"
                 class="chat-intro"
@@ -2175,11 +2342,35 @@ onBeforeUnmount(() => {
 }
 
 .session-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  font-size: 13px;
+  color: #111827;
+}
+
+.session-title-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 13px;
-  color: #111827;
+}
+
+/* Runs while the conversation is still executing; the row keeps spinning. */
+.session-spin {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border: 2px solid #dbeafe;
+  border-top-color: #3b82f6;
+  border-radius: 50%;
+  animation: session-spin 0.8s linear infinite;
+}
+
+@keyframes session-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .session-time {
@@ -2702,6 +2893,20 @@ onBeforeUnmount(() => {
   max-width: 1000px;
 }
 
+/* The chat page owns its scroll: the log is the only scroll container, so the
+   main area must not scroll as well (that stole the auto-follow). */
+.content-chat {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.content-chat .chat-page {
+  flex: 1;
+  height: auto;
+  min-height: 0;
+}
+
 .chat-quota {
   margin: 0;
   padding: 0 2px;
@@ -2729,6 +2934,7 @@ onBeforeUnmount(() => {
 
 .chat-log {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 8px 4px;
   display: flex;

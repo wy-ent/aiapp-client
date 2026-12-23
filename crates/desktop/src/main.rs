@@ -1,0 +1,345 @@
+//! aiapp desktop client: a native GPUI shell (gpui-kit) with a normal mode and a
+//! developer mode that share the same local data. WebView is only created on
+//! demand inside a dedicated preview window.
+
+mod agent;
+mod app;
+mod chat;
+mod chat_live;
+mod command_tools;
+mod credentials;
+mod file_tools;
+mod git;
+mod i18n;
+mod model_api;
+mod prefs;
+mod preview;
+mod ssh;
+mod theme;
+mod ui;
+mod views;
+mod workspace;
+
+use gpui_kit::*;
+
+use crate::prefs::LaunchOptions;
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+/// The binary is launched without a `.app` bundle, so macOS shows a generic
+/// terminal icon in the Dock unless we set the application icon explicitly.
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    use objc2::AllocAnyThread as _;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let data = NSData::with_bytes(APP_ICON_PNG);
+    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+        unsafe {
+            app.setApplicationIconImage(Some(&image));
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_dock_icon() {}
+
+fn main() {
+    #[cfg(feature = "snapshot")]
+    if std::env::args().any(|a| a == "--snapshot") {
+        snapshot::run();
+        return;
+    }
+
+    let launch = LaunchOptions::parse(std::env::args());
+    let prefs = prefs::load_prefs();
+    i18n::set_language(prefs.language);
+    theme::set_dark(prefs.theme == prefs::ThemeMode::Dark);
+    if launch.show_mode_select {
+        eprintln!("{}", crate::i18n::tr("aiapp: 模式选择页（--choose-mode / --developer-edition）", "aiapp: mode chooser (--choose-mode / --developer-edition)"));
+    }
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_component_theme(cx);
+            // Must run after gpui-fast-macos creates its GPUIApplication
+            // subclass: calling NSApplication::sharedApplication earlier
+            // instantiates a plain NSApplication without the `platform`
+            // ivar and makes the platform panic on launch.
+            set_dock_icon();
+            // Once the main shell window is gone (even if preview windows are
+            // still open), quit the process instead of leaving it running in the
+            // background. Closing a preview window only releases its WebView.
+            cx.on_window_closed(|cx, _closed| {
+                let has_shell = cx
+                    .windows()
+                    .iter()
+                    .any(|handle| handle.downcast::<preview::PreviewWindow>().is_none());
+                if !has_shell {
+                    cx.quit();
+                }
+            })
+            .detach();
+            let launch = launch.clone();
+            let prefs = prefs.clone();
+            gpui_kit::open_window(app::main_window_options(), cx, move |window, cx| {
+                cx.new(|cx| app::App::new(launch.clone(), prefs.clone(), window, cx))
+            })
+            .detach_and_log_err(cx);
+        });
+}
+
+#[cfg(feature = "snapshot")]
+mod snapshot {
+    use super::*;
+    use std::cell::RefCell;
+    use std::future::Future as _;
+    use std::pin::pin;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, HeadlessAppContext, Task};
+
+    use crate::app::{
+        Activity, AiMessage, App, ChatTray, DevTab, LiveOutput, NormalNav, NormalSettingsTab,
+        ToolTrace,
+    };
+    use crate::chat::{AgentRound, ToolKind};
+    use crate::prefs::{LaunchOptions, Prefs, UiMode};
+
+    fn ready<T: 'static>(task: Task<T>) -> T {
+        let mut task = pin!(task);
+        match task
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(output) => output,
+            std::task::Poll::Pending => panic!("task not ready after run_until_parked"),
+        }
+    }
+
+    pub fn run() {
+        let scenario = std::env::var("AIAPP_SNAPSHOT_SCENARIO").unwrap_or_else(|_| "normal".into());
+        let out_dir = std::env::var("AIAPP_SNAPSHOT_DIR").unwrap_or_else(|_| "/tmp/aiapp-snapshots".into());
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        let mut cx = HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::AllAssets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+
+        let mode = if scenario.starts_with("normal")
+            || matches!(scenario.as_str(), "modal" | "mode-select" | "mode-menu" | "switch-dev")
+        {
+            UiMode::Normal
+        } else {
+            UiMode::Developer
+        };
+        let mut prefs = Prefs::default();
+        prefs.mode = mode;
+        let launch = LaunchOptions {
+            show_mode_select: scenario == "mode-select",
+            forced_mode: Some(mode),
+            workspace: None,
+            load_credentials: false,
+        };
+
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let opening = cx.update(|cx| {
+            let slot = slot.clone();
+            gpui_kit::open_window(
+                gpui_kit::WindowOptions {
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
+                        origin: Default::default(),
+                        size: gpui_kit::size(gpui_kit::px(1360.), gpui_kit::px(880.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let app = cx.new(|cx| App::new(launch.clone(), prefs.clone(), window, cx));
+                    *slot.borrow_mut() = Some(app.clone());
+                    app
+                },
+            )
+        });
+        cx.run_until_parked();
+        let (handle, _) = ready(opening).expect("open window");
+        let app_entity = slot.borrow().clone().expect("app entity");
+
+        cx.update_window(handle, |_root, window, app| {
+            app_entity.update(app, |state, cx| {
+                match scenario.as_str() {
+                    "modal" => state.request_developer_mode(window, cx),
+                    "mode-menu" | "mode-menu-dev" => {
+                        state.mode_menu_open = true;
+                        cx.notify();
+                    }
+                    "switch-dev" => state.set_mode(UiMode::Developer, window, cx),
+                    "switch-normal" => state.set_mode(UiMode::Normal, window, cx),
+                    "normal-settings" => {
+                        state.normal_nav = NormalNav::Settings;
+                        state.normal_settings_tab = NormalSettingsTab::About;
+                        cx.notify();
+                    }
+                    "git" => {
+                        state.dev_tab = DevTab::Git;
+                        state.activity = Activity::Git;
+                        state.refresh_git(window, cx);
+                    }
+                    "remote" => {
+                        state.dev_tab = DevTab::Remote;
+                        state.activity = Activity::Remote;
+                        cx.notify();
+                    }
+                    "settings" => {
+                        state.dev_tab = DevTab::Settings;
+                        cx.notify();
+                    }
+                    "settings-git" => {
+                        state.dev_tab = DevTab::Settings;
+                        state.settings_selected = 3;
+                        cx.notify();
+                    }
+                    "settings-remote" => {
+                        state.dev_tab = DevTab::Settings;
+                        state.settings_selected = 4;
+                        cx.notify();
+                    }
+                    "settings-editor" => {
+                        state.dev_tab = DevTab::Settings;
+                        state.settings_selected = 5;
+                        cx.notify();
+                    }
+                    "chat" => {
+                        state.dev_tab = DevTab::Workbench;
+                        state.activity = Activity::Chat;
+                        cx.notify();
+                    }
+                    "chat-confirm" => {
+                        state.dev_tab = DevTab::Workbench;
+                        state.activity = Activity::Chat;
+                        state.send_ai_message(crate::i18n::tr("给客户列表加一个导出按钮，并按成交金额排序", "Add an export button to the customer list and sort by deal amount"), window, cx);
+                        cx.notify();
+                    }
+                    "chat-mode-tray" => {
+                        state.dev_tab = DevTab::Workbench;
+                        state.activity = Activity::Chat;
+                        state.chat_tray = Some(ChatTray::Mode);
+                        cx.notify();
+                    }
+                    "chat-stream" => {
+                        // Offline rendering of a streaming turn: collapsible
+                        // thinking / tool panels, streamed answer text and the
+                        // user-message jump rail, without any network call.
+                        state.dev_tab = DevTab::Workbench;
+                        state.activity = Activity::Chat;
+                        state.ensure_active_conversation(window, cx);
+                        if let Some(conv_id) = state.chat.active_conversation.clone() {
+                            if let Some(conv) = state.chat.conversation_mut(&conv_id) {
+                                conv.messages.push(AiMessage::user(
+                                    "把客户列表加一个导出按钮，并按成交金额排序",
+                                ));
+                                let mut reply = AiMessage::ai("已读取 src/app.js，准备添加导出按钮。");
+                                reply.push_round(AgentRound {
+                                    reasoning:
+                                        "先确认客户列表的渲染位置，再插入导出按钮与排序逻辑。"
+                                            .to_string(),
+                                    tools: vec![
+                                        ToolTrace::new("read_file", "src/app.js")
+                                            .with_kind(ToolKind::Read)
+                                            .with_target("src/app.js")
+                                            .with_lines(55, 124)
+                                            .with_preview(
+                                                "export function renderCustomers(rows) { … }",
+                                            ),
+                                        ToolTrace::new("edit_file", "src/app.js")
+                                            .with_kind(ToolKind::Edit)
+                                            .with_target("src/app.js")
+                                            .with_diff(14, 1)
+                                            .with_preview(
+                                                "+  <button id=\"export\">导出 CSV</button>",
+                                            ),
+                                        ToolTrace::new("edit_file", "src/agent.rs")
+                                            .with_kind(ToolKind::Edit)
+                                            .with_target("src/agent.rs")
+                                            .with_diff(78, 0),
+                                    ],
+                                    ..Default::default()
+                                });
+                                conv.messages.push(reply);
+                                conv.messages.push(AiMessage::user(
+                                    "导出时按成交金额倒序，只导出当前筛选结果",
+                                ));
+                            }
+                            state.chat_responding.insert(conv_id.clone());
+                            state
+                                .chat_status
+                                .insert(conv_id.clone(), "正在调用模型（第 2 轮）…".to_string());
+                            state.chat_live.insert(
+                                conv_id.clone(),
+                                LiveOutput {
+                                    rounds: vec![AgentRound {
+                                        reasoning:
+                                            "先确认排序字段与筛选结果的数据来源。".to_string(),
+                                        tools: vec![ToolTrace::new(
+                                            "read_file",
+                                            "src/app.js",
+                                        )
+                                        .with_kind(ToolKind::Read)
+                                        .with_target("src/app.js")
+                                        .with_lines(55, 124)
+                                        .with_preview(
+                                            "export function renderCustomers(rows) { … }",
+                                        )],
+                                        ..Default::default()
+                                    }],
+                                    current_reasoning:
+                                        "需要同时处理排序与筛选，先读 src/filters.js…"
+                                            .to_string(),
+                                    current_traces: vec![ToolTrace::new(
+                                        "read_file",
+                                        "src/filters.js",
+                                    )
+                                    .with_kind(ToolKind::Read)
+                                    .with_target("src/filters.js")
+                                    .with_lines(1, 40)
+                                    .with_preview("export const activeFilters = {};")],
+                                    current_content: "正在把导出逻辑挂到工具栏按钮上…"
+                                        .to_string(),
+                                },
+                            );
+                        }
+                        cx.notify();
+                    }
+                    "open-dir" => {
+                        state.dev_tab = DevTab::Workbench;
+                        state.activity = Activity::Chat;
+                        state.open_dir_modal(window, cx);
+                    }
+                    _ => {}
+                }
+            });
+            window.render_frame(app);
+        })
+        .unwrap();
+
+        let image = cx.capture_screenshot(handle).expect("capture screenshot");
+        let path = format!("{out_dir}/{scenario}.png");
+        image.save(&path).expect("save png");
+        eprintln!("saved {path} ({}x{})", image.width(), image.height());
+    }
+}
