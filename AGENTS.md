@@ -17,6 +17,8 @@ You can browse and install extra skills here:
 - 未完成的待办：`crates/desktop/src/app.rs` 与 `crates/desktop/src/views/chat.rs` 的流式对话补丁
   （补丁正文在 `docs/plans/chat-streaming-patch.md`）；
 - 恢复步骤：先跑 `python3 scripts/split-large-rs.py`，再逐个读片段打补丁。
+- **验证红线**：UI 改动只做编译检查，**不做无头渲染 / 像素级验证**；**release 构建只构建不跑测试**
+  （用户用的就是这个仓库的 `target/release/aiapp-desktop`，详见下方「验证方式」）。
 
 ### 大文件规则（重要）
 
@@ -35,14 +37,36 @@ You can browse and install extra skills here:
 它把大 `.rs` 拆成 `<stem>_parts/<stem>_N.rs` 并用 `include!` 包装原文件，原文件备份为 `*.rs.bak`。
 新写 `.rs` 仍建议控制在 30k 字符以内。
 
+### 验证方式（重要）
+
+**不要做无头渲染 / 像素级验证**：不要为了确认 UI 改动而跑快照场景（`--features snapshot`、`chat-stream` 等）、
+不要渲染截图后逐像素比对、不要写临时的 `simulate_mouse_move` / 悬停探针 / 调试子命令去验证界面效果。
+
+UI 改动的验证只做**编译检查**（`cargo check --offline`，必要时 `--all-targets` / `--features snapshot`），
+然后由用户自己启动 app 目视确认；需要行为确认时优先写纯逻辑单元测试（不启动窗口/渲染）。
+这样做是为了避免把 token 花在渲染调试上。
+
+**release 构建不跑测试**：用户当前用的程序就是这个仓库构建出来的 release 产物
+（`crates/desktop/target/release/aiapp-desktop`）。做 release 构建时**只构建，不跑 `cargo test`**：
+
+```bash
+cd crates/desktop && cargo build --release --offline
+```
+
+跑测试会重新编译大量测试二进制、占住 `target/` 目录锁并抢 CPU，拖慢或干扰正在运行的实例。
+需要测试时单独跑 debug 版 `cargo test --offline`（不带 `--release`），并避免在用户正在使用期间长时间占用
+`target/` 锁；release 产物由用户自己启动确认。
+
 ### 命令执行工具（`run_command`）
 
 桌面端 AI 代理内置 `run_command`（`crates/desktop/src/command_tools.rs`），参数为
-`{"command": "..."}` 与可选 `timeout_secs`（默认 120，最大 600）。命令在 workspace 根目录以
+`{"command": "..."}` 与可选 `timeout_secs`（默认 300，上限 300）。命令在 workspace 根目录以
 非交互 shell 运行（stdin 关闭），用于运行构建、测试、lint 等验证命令（如
 `cargo build --offline`、`cargo test --offline`）。权限门控：`ReadOnly` 权限以及 `Ask`/`Plan`
 对话模式下工具不可用；`Ask`/`AutoEdit` 权限每次执行前请求确认；`FullAccess` 自动执行。
-超时或取消会终止进程，输出超过约 24k 字符时保留头尾并标注截断。
+命令在独立进程组中启动，超时（最长 5 分钟）或取消会杀掉整个进程组（含 `cargo` 派生的
+`rustc` 等子进程），读取输出的等待也有上限，因此命令结束后代理一定会拿到结果并继续下一步；
+输出超过约 24k 字符时保留头尾并标注截断。
 
 ## Project Structure
 

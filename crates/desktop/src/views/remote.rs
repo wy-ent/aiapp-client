@@ -442,7 +442,7 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                 ))
                 .child(labeled_field(
                     crate::i18n::tr("主机地址", "Host address"),
-                    Some(crate::i18n::tr("默认端口 :22", "Default port :22")),
+                    Some(crate::i18n::tr("IP 或域名", "IP or domain")),
                     ui::field(
                         &app.remote.host,
                         "remote-host",
@@ -451,7 +451,21 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                         theme::LINE,
                         theme::INK,
                     ),
-                )),
+                ))
+                .child(
+                    div().w(px(92.)).child(labeled_field(
+                        crate::i18n::tr("端口", "Port"),
+                        None,
+                        ui::field(
+                            &app.remote.port,
+                            "remote-port",
+                            32.,
+                            theme::SURFACE_SOFT,
+                            theme::LINE,
+                            theme::INK,
+                        ),
+                    )),
+                ),
         )
         .child(
             h_flex()
@@ -630,7 +644,11 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
             h_flex()
                 .gap(px(6.))
                 .items_center()
-                .child(ui::icon(IconName::LoaderCircle, 13., theme::BRAND_600))
+                .child(ui::spinning_icon(
+                    IconName::LoaderCircle,
+                    13.,
+                    theme::BRAND_600,
+                ))
                 .child(ui::tb(
                     crate::i18n::tr("正在测试连接…", "Testing connection…"),
                     12.,
@@ -1679,7 +1697,29 @@ fn remote_session_aside(
         .child(sess_row(crate::i18n::tr("系统", "System"), system, false))
         .child(sess_row(crate::i18n::tr("延迟", "Latency"), latency, false))
         .child(sess_row(crate::i18n::tr("架构", "Architecture"), arch, false))
-        .child(sess_row(crate::i18n::tr("内存", "Memory"), "—".to_string(), false));
+        .child(sess_row(crate::i18n::tr("内存", "Memory"), "—".to_string(), false))
+        .child(
+            h_flex()
+                .id("remote-open-project")
+                .w_full()
+                .h(px(32.))
+                .rounded(px(7.))
+                .bg(c(theme::BRAND_600))
+                .hover(|s| s.bg(c(0x1D4ED8)))
+                .cursor_pointer()
+                .gap(px(6.))
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .line_height(relative(1.))
+                .font_weight(ui::ui_medium())
+                .text_color(c(theme::SURFACE))
+                .child(ui::icon(IconName::FolderPlus, 12., theme::SURFACE))
+                .child(crate::i18n::tr("打开为项目", "Open as project"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.remote_open_as_project(window, cx);
+                })),
+        );
 
     // Port forwarding.
     let mut pf = v_flex().w_full().gap(px(6.));

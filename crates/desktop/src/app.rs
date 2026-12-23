@@ -2,20 +2,21 @@
 //! workbench. One view owns the whole native shell; WebView preview windows are
 //! opened on demand as separate GPUI windows.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui_kit::component::input::{EditorState, InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{EditorState, InputEvent, InputState, Position, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::chat::{self, ChatStore, Conversation};
 pub use crate::chat::{
-    AiMessage, ChatMode, PatchItem, PermissionMode, RequirementConfirmation, Role, ToolKind,
-    ToolTrace,
+    AiMessage, ChatMode, PatchItem, PermissionMode, RequirementConfirmation, RiskSpan, Role,
+    ToolKind, ToolTrace,
 };
 use crate::git::{self, DiffStats, GitCommit, GitStatus};
 use crate::prefs::{
@@ -24,6 +25,7 @@ use crate::prefs::{
 };
 use crate::preview::{self, PreviewWindow};
 use crate::ssh::{self, ForwardProcess, RemoteEntry, TestReport};
+use crate::target::{RemoteTarget, WorkspaceTarget};
 use crate::views;
 use crate::workspace::{self, TreeNode};
 
@@ -66,6 +68,33 @@ pub enum DevTab {
     Git,
     Remote,
     Settings,
+    /// Project detail page (AI team / memory / files / artifacts), opened from
+    /// the sidebar project menu ("项目详情" / "查看产物").
+    Project,
+}
+
+/// Sections of the project detail page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProjectTab {
+    Team,
+    Memory,
+    Files,
+    Artifacts,
+}
+
+/// State of the project detail page.
+#[derive(Clone, Debug)]
+pub struct ProjectDetail {
+    /// Project key (local canonical path or `ssh://<host>/<dir>`).
+    pub path: String,
+    pub tab: ProjectTab,
+    /// Entries of this project's artifacts directory: `(name, is_dir)`.
+    pub artifacts: Vec<(String, bool)>,
+    pub artifacts_error: Option<String>,
+    /// Whether the artifacts directory was already scanned.
+    pub artifacts_loaded: bool,
+    /// Config files found in the project root: `(rel, present, size)`.
+    pub config_files: Vec<(String, bool, u64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -132,13 +161,21 @@ pub struct OtherTarget {
     pub message_index: usize,
 }
 
+/// Latest user message opened for inline editing in the transcript. Sending the
+/// edit rewrites the message, counts another attempt and restarts the turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatEditTarget {
+    pub conversation_id: String,
+    pub message_index: usize,
+}
+
 /// A write request from the model waiting for the user's approval (Ask mode).
 #[derive(Clone, Debug)]
 pub struct PendingWrites {
     pub conversation_id: String,
     pub message_index: usize,
     pub config: ModelConfig,
-    pub root: PathBuf,
+    pub target: WorkspaceTarget,
     pub permission: PermissionMode,
     pub mode: ChatMode,
     pub pending: crate::agent::PendingWrite,
@@ -150,7 +187,7 @@ pub struct PendingQuestion {
     pub conversation_id: String,
     pub message_index: usize,
     pub config: ModelConfig,
-    pub root: PathBuf,
+    pub target: WorkspaceTarget,
     pub permission: PermissionMode,
     pub mode: ChatMode,
     pub pending: crate::agent::PendingQuestion,
@@ -161,6 +198,19 @@ pub const AUTO_RETRY_DELAY_SECS: u32 = 5;
 /// Maximum automatic retries per failed turn; after that only the manual
 /// retry button stays available.
 pub const AUTO_RETRY_MAX: u32 = 2;
+
+/// How long a copy chip keeps its "已复制" label after being clicked.
+pub const COPIED_FLASH_MS: u64 = 1400;
+
+/// Interval between the repaints that turn a spinner while one is on screen.
+/// A spinner turns once per second (`ui::SPIN_PERIOD_MS`), so this is 10
+/// frames per turn: smooth enough and far cheaper than a 60 fps tick.
+const SPIN_TICK_MS: u64 = 100;
+
+/// Debounce window for writing `chat_store.json`: a burst of edits (a turn
+/// finishing several tool rounds, a plan update, a title change) collapses into
+/// a single write instead of rewriting the whole store each time.
+const CHAT_SAVE_DEBOUNCE_MS: u64 = 500;
 
 /// A failed model turn waiting for an automatic countdown or a manual retry.
 #[derive(Clone, Debug)]
@@ -189,8 +239,12 @@ enum RetryTick {
 /// the chat can render them in chronological order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveOutput {
-    /// Rounds that already finished in this turn.
-    pub rounds: Vec<chat::AgentRound>,
+    /// Rounds that already finished in this turn. Behind an `Arc` so the
+    /// copy-on-write clone in `apply_live_progress` (which happens on every
+    /// streamed delta while the UI holds a snapshot) only shares the finished
+    /// rounds instead of copying all of them; a new round pushes through
+    /// `Arc::make_mut`.
+    pub rounds: Arc<Vec<chat::AgentRound>>,
     /// Reasoning streamed so far in the current round.
     pub current_reasoning: String,
     /// Tool traces of the current round.
@@ -200,13 +254,23 @@ pub struct LiveOutput {
 }
 
 impl LiveOutput {
+    /// Whether nothing has streamed yet. Cheap on purpose: comparing against
+    /// `LiveOutput::default()` walked every round and tool trace, which is the
+    /// cost this whole struct tries to avoid.
+    pub fn is_empty(&self) -> bool {
+        self.rounds.is_empty()
+            && self.current_traces.is_empty()
+            && self.current_content.is_empty()
+            && self.current_reasoning.is_empty()
+    }
+
     /// Completed rounds plus the in-flight current round.
     ///
     /// The trailing round's streamed text is the message body itself (the
     /// caller writes it into `AiMessage::text`), so it is kept out of the
     /// round list to avoid showing the answer twice.
     pub fn into_rounds(self) -> Vec<chat::AgentRound> {
-        let mut rounds = self.rounds;
+        let mut rounds = Arc::try_unwrap(self.rounds).unwrap_or_else(|arc| (*arc).clone());
         if !self.current_reasoning.trim().is_empty() || !self.current_traces.is_empty() {
             rounds.push(chat::AgentRound {
                 reasoning: self.current_reasoning,
@@ -235,11 +299,91 @@ impl LiveOutput {
     }
 }
 
+/// Live view of a running model turn as the chat page renders it: the shared
+/// timeline plus the typewriter reveal offsets.
+///
+/// `output` is an `Arc` into the agent task's own buffer, so a streaming tick
+/// hands the UI a refcount bump instead of a copy of every finished round and
+/// tool preview.
+#[derive(Clone, Default)]
+pub struct LiveView {
+    pub output: Arc<LiveOutput>,
+    /// Byte length of the visible prefix of `output.current_content` (the
+    /// typewriter reveal).
+    pub content_shown: usize,
+    /// Same for `output.current_reasoning`.
+    pub reasoning_shown: usize,
+}
+
+/// Take ownership of the live output behind a shared snapshot, cloning only
+/// when something still holds a reference to it.
+fn unwrap_live(output: Arc<LiveOutput>) -> LiveOutput {
+    Arc::try_unwrap(output).unwrap_or_else(|arc| (*arc).clone())
+}
+
+/// Everything one UI tick needs from a [`LiveTurn`]: the timeline is shared
+/// (`Arc` clone), the rest are a small string and a few scalars.
+struct LiveSnapshot {
+    status: String,
+    output: Arc<LiveOutput>,
+    plan: Option<Vec<chat::PlanStep>>,
+    mode: Option<ChatMode>,
+    context: Option<chat::ContextEstimate>,
+}
+
+fn snapshot_live(turn: &LiveTurn) -> LiveSnapshot {
+    LiveSnapshot {
+        status: turn.status.clone(),
+        output: turn.output.clone(),
+        plan: turn.plan.clone(),
+        mode: turn.mode,
+        context: turn.context,
+    }
+}
+
 /// Live progress of a running model turn (status line + timeline).
 #[derive(Clone, Default)]
 struct LiveTurn {
+    /// Bumped on every progress event so the 16ms UI tick can tell "nothing
+    /// new" apart from "there is something to show" without cloning the whole
+    /// live output first.
+    revision: u64,
     status: String,
-    output: LiveOutput,
+    /// Shared with the UI: the tick clones the `Arc` (a refcount bump) instead
+    /// of the whole timeline, and `apply_live_progress` clones on write only
+    /// when the UI is still holding the previous snapshot.
+    output: Arc<LiveOutput>,
+    /// Latest plan published by the model in this turn (plan mode).
+    plan: Option<Vec<chat::PlanStep>>,
+    /// Mode the agent switched to mid-turn (e.g. edit -> plan once the model
+    /// published a plan); applied to the conversation by the UI.
+    mode: Option<ChatMode>,
+    /// Token usage accumulated in this turn (provider-reported).
+    usage: crate::model_api::Usage,
+    /// Usage of the latest model call of this turn: the only one that
+    /// describes the size of a single request (context occupancy / cache hit).
+    last_usage: crate::model_api::Usage,
+    /// Model calls made in this turn.
+    model_calls: u64,
+    /// Latest context estimate reported by the agent loop.
+    context: Option<chat::ContextEstimate>,
+    /// Messages of the earlier history that were summarized away in this turn
+    /// because the conversation no longer fitted the model window.
+    summarized: usize,
+    /// Messages that were dropped without a summary (the summary call failed).
+    dropped: usize,
+}
+
+/// Provider usage and context info of one finished turn, handed to
+/// [`App::finish_agent_turn`].
+#[derive(Clone, Default)]
+struct TurnStats {
+    usage: crate::model_api::Usage,
+    last_usage: crate::model_api::Usage,
+    model_calls: u64,
+    context: Option<chat::ContextEstimate>,
+    summarized: usize,
+    dropped: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -269,10 +413,15 @@ pub enum RemoteMainTab {
 
 pub struct WorkspaceState {
     pub root: PathBuf,
+    /// Present when the active workspace lives on a remote host over SSH.
+    pub remote: Option<RemoteTarget>,
     pub title: String,
     pub folder_name: String,
     pub expanded: HashSet<String>,
     pub tree: Vec<TreeNode>,
+    /// Last explorer listing error (remote hosts): shown instead of pretending
+    /// the directory is empty.
+    pub tree_error: Option<String>,
     pub statuses: HashMap<String, char>,
     pub tabs: Vec<OpenTab>,
     pub active_tab: usize,
@@ -285,6 +434,16 @@ pub struct WorkspaceState {
     pub ai_input: Entity<TextareaState>,
 }
 
+impl WorkspaceState {
+    /// Unified workspace target: local directory or remote host+dir.
+    pub fn target(&self) -> WorkspaceTarget {
+        match &self.remote {
+            Some(remote) => WorkspaceTarget::Remote(remote.clone()),
+            None => WorkspaceTarget::Local(self.root.clone()),
+        }
+    }
+}
+
 pub struct GitState {
     pub status: GitStatus,
     pub commits: Vec<GitCommit>,
@@ -295,6 +454,10 @@ pub struct GitState {
     pub message_text: String,
     pub message_ai: bool,
     pub last_result: Option<Result<String, String>>,
+    /// Set when the last commit was blocked by the pre-commit secret scan; the
+    /// payload is the "push" flag of that attempt, so the panel can offer
+    /// "commit anyway" with the same action.
+    pub secret_blocked: Option<bool>,
     pub version: String,
     pub remote: Option<String>,
 }
@@ -322,6 +485,8 @@ pub struct RemoteState {
     pub forward_note: Option<String>,
     pub name: Entity<InputState>,
     pub host: Entity<InputState>,
+    /// SSH port, kept in its own field next to the address.
+    pub port: Entity<InputState>,
     pub user: Entity<InputState>,
     pub dir: Entity<InputState>,
     pub key_path: Entity<InputState>,
@@ -337,6 +502,8 @@ pub struct App {
 
     /// Focus handle for the mode-switch confirm dialog (default: stay normal).
     pub dialog_focus: FocusHandle,
+    /// Focus handle of the close-confirmation dialog ("还有对话正在执行").
+    pub quit_confirm_focus: FocusHandle,
     pub normal_nav: NormalNav,
     pub normal_settings_tab: NormalSettingsTab,
     pub normal_search: Entity<InputState>,
@@ -355,19 +522,67 @@ pub struct App {
     pub chat: ChatStore,
     /// Canonical working directory key of the active project.
     pub active_project: String,
+    /// Project detail page state; `Some` while the detail page is shown
+    /// (`dev_tab == DevTab::Project`).
+    pub project_detail: Option<ProjectDetail>,
+    /// Project whose sidebar "more" menu is expanded.
+    pub project_menu: Option<String>,
+    /// Project waiting for the delete confirmation dialog.
+    pub project_delete_confirm: Option<String>,
+    /// Editor of the project memory text (project detail page).
+    pub project_memory_input: Entity<TextareaState>,
     /// Projects whose conversation group is collapsed in the chat list.
     pub chat_collapsed: HashSet<String>,
+    /// Projects whose conversation group shows every chat. Groups without this
+    /// flag stop at [`chat::CONVERSATION_PREVIEW_LIMIT`] and get a "更多" row.
+    pub chat_expanded: HashSet<String>,
     /// Expanded selector tray in the composer (permission / chat mode).
     pub chat_tray: Option<ChatTray>,
-    /// Inline "其他" input for requirement confirmation cards.
+    /// Inline "其他" input for requirement confirmations cards.
     pub chat_other_input: Entity<InputState>,
     pub chat_other_target: Option<OtherTarget>,
+    /// User message currently being edited inline in the transcript.
+    pub chat_edit: Option<ChatEditTarget>,
+    /// Textarea of the inline message editor.
+    pub chat_edit_input: Entity<TextareaState>,
+    /// Unsent composer text per conversation. Switching chats swaps the
+    /// composer to the draft of the chat being opened, so a half-written
+    /// message never shows up in another conversation. In-memory only.
+    pub chat_drafts: HashMap<String, String>,
+    /// Conversation the composer text currently belongs to.
+    pub chat_draft_owner: Option<String>,
+    /// Sidebar search box: searches message content across conversations.
+    pub chat_search_input: Entity<InputState>,
+    /// Current sidebar search query (mirrors the input value).
+    pub chat_search_query: String,
+    /// Limit the sidebar search to the active project only.
+    pub chat_search_project_only: bool,
+    /// Cached hits of the sidebar search for the current query and scope.
+    pub chat_search_hits: Vec<chat::ChatSearchHit>,
+    /// In-chat find bar of the developer chat page.
+    pub chat_find_open: bool,
+    pub chat_find_input: Entity<InputState>,
+    pub chat_find_query: String,
+    /// Index of the focused match of the in-chat find bar.
+    pub chat_find_index: usize,
+    /// Ordinal of the quick-jump rail entry under the pointer, whose user
+    /// message is shown as a hover label next to the rail.
+    pub chat_jump_hover: Option<usize>,
+    /// Conversation waiting for the delete confirmation dialog.
+    pub conversation_delete_confirm: Option<String>,
+    /// A window close was requested while a chat turn was still executing, so
+    /// the "还有对话正在执行" confirmation dialog is on screen.
+    pub quit_confirm: bool,
     /// Conversations currently waiting for a model reply.
     pub chat_responding: HashSet<String>,
     /// Current human-readable progress status per responding conversation.
     pub chat_status: HashMap<String, String>,
     /// Live per-round timeline (thinking + tool calls + streamed text).
-    pub chat_live: HashMap<String, LiveOutput>,
+    pub chat_live: HashMap<String, LiveView>,
+    /// Latest context estimate reported by the running agent turn.
+    pub chat_context_live: HashMap<String, chat::ContextEstimate>,
+    /// Whether the stats panel of the active conversation is open.
+    pub chat_stats_open: bool,
     /// Cancellation flags for in-flight model turns per conversation.
     chat_cancel: HashMap<String, Arc<AtomicBool>>,
     /// Turn generation per conversation; stale background results are ignored.
@@ -384,15 +599,37 @@ pub struct App {
     /// Failed turns waiting for an automatic retry countdown or a manual retry.
     pub chat_retry: HashMap<String, RetryState>,
     retry_timer_seq: u64,
+    /// Whether the spinner repaint ticker is running (see
+    /// [`App::ensure_spin_ticker`]).
+    spin_ticking: bool,
+    /// Whether the conversation store has changes that are not on disk yet
+    /// (see [`App::mark_chat_dirty`]).
+    chat_save_dirty: bool,
+    /// Whether a debounce timer is already waiting to flush the store.
+    chat_save_timer_active: bool,
     /// Pending model write request waiting for approval.
     pub pending_writes: Option<PendingWrites>,
     /// Pending model-requested requirement confirmation waiting for an answer.
     pub pending_question: Option<PendingQuestion>,
+    /// Generation counter for background workspace refreshes (remote targets
+    /// gather everything over SSH off the UI thread; only the newest snapshot
+    /// is applied).
+    ws_refresh_seq: u64,
 
     /// "Open working directory" modal state.
     pub open_dir_open: bool,
     pub open_dir_input: Entity<InputState>,
     pub open_dir_error: Option<String>,
+    /// When true the modal opens a remote directory (SSH) instead of local.
+    pub open_dir_remote: bool,
+    /// Selected saved host name for the remote open flow.
+    pub open_dir_host: Option<String>,
+    /// Remote directory browser state inside the open-dir modal.
+    pub open_dir_browse_entries: Vec<(String, bool)>,
+    pub open_dir_browse_dir: String,
+    pub open_dir_browse_loading: bool,
+    pub open_dir_browse_error: Option<String>,
+    open_dir_browse_seq: u64,
 
     pub ws: WorkspaceState,
     pub git: GitState,
@@ -441,17 +678,33 @@ impl App {
         crate::i18n::set_language(prefs.language);
         crate::theme::set_dark(prefs.theme == ThemeMode::Dark);
         crate::theme::apply_component_theme(cx);
-        let root = launch
+        // A remote project (`ssh://host/dir`) cannot be scanned locally: the
+        // local workspace below is only a placeholder until the SSH target is
+        // restored at the end of the constructor.
+        let startup_key = launch
             .workspace
-            .clone()
-            .or_else(|| {
-                prefs
-                    .last_workspace
-                    .as_ref()
-                    .map(PathBuf::from)
-                    .filter(|p| p.exists())
-            })
-            .unwrap_or_else(workspace::default_workspace_dir);
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string())
+            .or_else(|| prefs.last_workspace.clone());
+        let remote_startup = startup_key
+            .as_deref()
+            .filter(|key| key.starts_with("ssh://"))
+            .map(|key| key.to_string());
+        let root = if remote_startup.is_some() {
+            workspace::default_workspace_dir()
+        } else {
+            launch
+                .workspace
+                .clone()
+                .or_else(|| {
+                    prefs
+                        .last_workspace
+                        .as_ref()
+                        .map(PathBuf::from)
+                        .filter(|p| p.exists())
+                })
+                .unwrap_or_else(workspace::default_workspace_dir)
+        };
         let default_root = workspace::default_workspace_dir();
         let _ = std::fs::create_dir_all(&root);
         if root == default_root {
@@ -466,10 +719,34 @@ impl App {
         let term_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::i18n::tr("输入命令后回车，例如 aiapp dev", "Type a command and press Enter, e.g. aiapp dev"))
         });
-        let ai_input =
-            cx.new(|cx| TextareaState::new(window, cx).placeholder(crate::i18n::tr("描述需求或修改内容…", "Describe your request or changes…")));
+        // Multi-line composer, but Enter sends: `submit_on_enter` makes a plain
+        // Enter submit (emitting `PressEnter` without inserting a newline) and
+        // Shift+Enter insert a newline. ⌘/Ctrl+Enter inserts a newline too (see
+        // the `PressEnter` subscription below).
+        // `auto_grow(1, 10)`: the box is one row tall when empty and grows with
+        // the text, capping at 10 rows (beyond that it scrolls).
+        let ai_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 10)
+                .submit_on_enter(true)
+                .placeholder(crate::i18n::tr("描述需求或修改内容…", "Describe your request or changes…"))
+        });
         let chat_other_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("输入其他要求或补充说明…", "Enter other requirements or notes…")));
+        // Inline editor of a sent user message: multi-line like the composer,
+        // Enter sends the edited message again, Shift+Enter adds a newline.
+        let chat_edit_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 8)
+                .submit_on_enter(true)
+                .placeholder(crate::i18n::tr("编辑这条消息…", "Edit this message…"))
+        });
+        let chat_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::tr("搜索对话内容", "Search chat content"))
+        });
+        let chat_find_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::tr("在当前对话中查找", "Find in this chat"))
+        });
         let open_dir_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::i18n::tr("/path/to/project 或 ~/projects/demo", "/path/to/project or ~/projects/demo"))
         });
@@ -500,6 +777,7 @@ impl App {
             forward_note: None,
             name: cx.new(|cx| InputState::new(window, cx).placeholder("dev-box")),
             host: cx.new(|cx| InputState::new(window, cx).placeholder("10.12.0.8")),
+            port: cx.new(|cx| InputState::new(window, cx).placeholder("22")),
             user: cx.new(|cx| InputState::new(window, cx).placeholder("dev")),
             dir: cx.new(|cx| InputState::new(window, cx).placeholder("~/projects/crm-app")),
             key_path: cx
@@ -513,12 +791,14 @@ impl App {
             remote.auth = host.auth;
             set_input(&remote.name, &host.name, window, cx);
             set_input(&remote.host, &host.host, window, cx);
+            set_input(&remote.port, &host.port.to_string(), window, cx);
             set_input(&remote.user, &host.user, window, cx);
             set_input(&remote.dir, &host.remote_dir, window, cx);
             set_input(&remote.key_path, &host.key_path, window, cx);
         } else {
             let key = "~/.ssh/id_ed25519".to_string();
             set_input(&remote.key_path, &key, window, cx);
+            set_input(&remote.port, "22", window, cx);
         }
 
         let folder_name = root
@@ -528,7 +808,7 @@ impl App {
         let title = workspace::workspace_title(&root);
         let welcome_title = title.clone();
         let status = git::status(&root);
-        let statuses = status.status_map();
+        let statuses = WorkspaceTarget::local(&root).tree_status_map(&status);
         let mut expanded = HashSet::new();
         expanded.insert("src".to_string());
         let tree = workspace::scan_tree(&root, &expanded, &statuses);
@@ -541,15 +821,17 @@ impl App {
         let commits = git::log(&root, 8);
         let version = git::version();
         let remote_summary = git::remote_summary(&root);
-        let suggested = suggest_commit_message(&root, &status);
+        let suggested = suggest_commit_message(&status);
         let commit_msg = cx.new(|cx| TextareaState::new(window, cx).default_value(suggested.clone()));
 
         let mut ws = WorkspaceState {
             title,
             folder_name,
             root: root.clone(),
+            remote: None,
             expanded,
             tree,
+            tree_error: None,
             statuses,
             tabs: Vec::new(),
             active_tab: 0,
@@ -574,7 +856,7 @@ impl App {
         };
 
         // Seed the demo conversation (or reuse persisted records for this project).
-        let patches = patches_from_status(&root, &status);
+        let patches = patches_from_status(&WorkspaceTarget::local(root.clone()), &status);
         let active_conv_id =
             if let Some(existing) = chat_store.projects[project_index].latest_conversation_id() {
                 existing
@@ -689,32 +971,65 @@ impl App {
             }
         };
 
+        // The composer starts empty, bound to the conversation opened at launch.
+        let initial_chat_conversation = chat_store.active_conversation.clone();
+
         let mut app = Self {
             prefs,
             launch,
             screen,
             modal: Modal::None,
             dialog_focus: cx.focus_handle(),
+            quit_confirm_focus: cx.focus_handle(),
             normal_nav: NormalNav::Generate,
             normal_settings_tab: NormalSettingsTab::About,
             normal_search,
             normal_prompt,
             normal_notice: None,
             dev_tab: DevTab::Workbench,
-            activity: Activity::Code,
+            // Land on the most recent chat conversation instead of the code
+            // editor: `chat.active_conversation` is already the latest record.
+            activity: Activity::Chat,
             avatar_menu_open: false,
             more_menu_open: false,
             mode_menu_open: false,
             dev_notice: None,
             chat: chat_store,
             active_project: project_key,
+            project_detail: None,
+            project_menu: None,
+            project_delete_confirm: None,
+            project_memory_input: cx.new(|cx| {
+                TextareaState::new(window, cx).placeholder(crate::i18n::tr(
+                    "记录这个项目的约定、术语或偏好，会随对话一起提供给模型…",
+                    "Notes, conventions and preferences for this project, sent to the model with every chat…",
+                ))
+            }),
             chat_collapsed: HashSet::new(),
+            chat_expanded: HashSet::new(),
             chat_tray: None,
             chat_other_input,
             chat_other_target: None,
+            chat_edit: None,
+            chat_edit_input,
+            chat_drafts: HashMap::new(),
+            chat_draft_owner: initial_chat_conversation,
+            chat_search_input,
+            chat_search_query: String::new(),
+            chat_search_project_only: false,
+            chat_search_hits: Vec::new(),
+            chat_find_open: false,
+            chat_find_input,
+            chat_find_query: String::new(),
+            chat_find_index: 0,
+            chat_jump_hover: None,
+            conversation_delete_confirm: None,
+            quit_confirm: false,
             chat_responding: HashSet::new(),
             chat_status: HashMap::new(),
             chat_live: HashMap::new(),
+            chat_context_live: HashMap::new(),
+            chat_stats_open: false,
             chat_cancel: HashMap::new(),
             chat_turn: HashMap::new(),
             chat_turn_seq: 0,
@@ -722,11 +1037,22 @@ impl App {
             chat_turn_message: HashMap::new(),
             chat_retry: HashMap::new(),
             retry_timer_seq: 0,
+            spin_ticking: false,
+            chat_save_dirty: false,
+            chat_save_timer_active: false,
             pending_writes: None,
             pending_question: None,
             open_dir_open: false,
             open_dir_input,
             open_dir_error: None,
+            open_dir_remote: false,
+            open_dir_host: None,
+            open_dir_browse_entries: Vec::new(),
+            open_dir_browse_dir: String::new(),
+            open_dir_browse_loading: false,
+            open_dir_browse_error: None,
+            open_dir_browse_seq: 0,
+            ws_refresh_seq: 0,
             ws,
             git: GitState {
                 status,
@@ -738,6 +1064,7 @@ impl App {
                 message_text: suggested,
                 message_ai: true,
                 last_result: None,
+                secret_blocked: None,
                 version,
                 remote: remote_summary,
             },
@@ -764,23 +1091,22 @@ impl App {
             settings_model_key_seq: 0,
             _subscriptions: Vec::new(),
         };
-        if app.launch.load_credentials {
-            let errors = crate::credentials::sync_models(&mut app.prefs.models);
-            if !errors.is_empty() {
-                app.settings_model_key_error = Some(errors.join("；"));
-            }
-            if let Some(model) = app
-                .prefs
-                .models
-                .iter()
-                .find(|m| m.id == app.settings_model_selected)
-                .cloned()
-            {
-                app.sync_model_editor_inputs(&model, window, cx);
+        // Reopen the remote project that was active when the app last ran.
+        if let Some(key) = remote_startup {
+            if let Some(target) = app.target_for_project_key(&key) {
+                app.switch_target(target, window, cx);
+            } else {
+                app.dev_notice = Some(crate::trf!(
+                    "找不到远程项目「{key}」对应的主机配置，已打开本地工作区",
+                    "No saved host for the remote project {key}; opened the local workspace instead"
+                ));
             }
         }
+        if app.launch.load_credentials {
+            app.load_model_credentials(window, cx);
+        }
         let _ = prefs::save_prefs(&app.prefs);
-        let _ = chat::save_store(&app.chat);
+        app.mark_chat_dirty(cx);
         let title = window_title(&app);
         window.set_window_title(&title);
 
@@ -827,13 +1153,23 @@ impl App {
         );
         app._subscriptions.push(sub);
 
-        // AI input: the composer is multi-line, so Enter inserts a newline and
-        // only ⌘/Ctrl+Enter (or the send button) submits the message.
+        // AI input: the composer is multi-line with `submit_on_enter`, so a plain
+        // Enter sends the message. Shift+Enter inserts a newline inside the
+        // textarea state; ⌘/Ctrl+Enter never inserts one there, so it is inserted
+        // here. The send / newline shortcuts are the swapped pair.
         let sub = cx.subscribe_in(
             &app.ws.ai_input,
             window,
             |this, state, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { secondary: true, .. } = event {
+                if let InputEvent::PressEnter { secondary, shift } = event {
+                    // Shift+Enter already inserted a newline in the textarea.
+                    if *shift {
+                        return;
+                    }
+                    if *secondary {
+                        state.update(cx, |state, cx| state.insert("\n", window, cx));
+                        return;
+                    }
                     let text = state.read(cx).value().to_string();
                     if text.trim().is_empty() {
                         return;
@@ -854,6 +1190,59 @@ impl App {
                     let text = state.read(cx).value().to_string();
                     state.update(cx, |state, cx| state.set_value(String::new(), window, cx));
                     this.submit_other_confirmation(&text, window, cx);
+                }
+            },
+        );
+        app._subscriptions.push(sub);
+
+        // Inline message editor: Enter sends the edited message again,
+        // Shift+Enter already inserted a newline inside the textarea.
+        let sub = cx.subscribe_in(
+            &app.chat_edit_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary, shift } = event {
+                    if *shift {
+                        return;
+                    }
+                    if *secondary {
+                        state.update(cx, |state, cx| state.insert("\n", window, cx));
+                        return;
+                    }
+                    this.submit_edit_message(window, cx);
+                }
+            },
+        );
+        app._subscriptions.push(sub);
+
+        // Sidebar search: filters conversation content while typing.
+        let sub = cx.subscribe_in(
+            &app.chat_search_input,
+            window,
+            |this, state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = state.read(cx).value().to_string();
+                    this.set_chat_search_query(value, cx);
+                }
+            },
+        );
+        app._subscriptions.push(sub);
+
+        // In-chat find bar: Enter jumps to the next match, Shift+Enter to the
+        // previous one.
+        let sub = cx.subscribe_in(
+            &app.chat_find_input,
+            window,
+            |this, state, event: &InputEvent, _window, cx| {
+                match event {
+                    InputEvent::Change => {
+                        let value = state.read(cx).value().to_string();
+                        this.set_chat_find_query(value, cx);
+                    }
+                    InputEvent::PressEnter { shift, .. } => {
+                        this.step_chat_find(!*shift, cx);
+                    }
+                    _ => {}
                 }
             },
         );
@@ -1013,6 +1402,22 @@ impl App {
         );
         app._subscriptions.push(sub);
 
+        // Startup lands on the latest chat conversation, so put keyboard focus on
+        // the composer right away: the caret is visible and Enter sends at once.
+        if app.screen == Screen::Developer {
+            app.focus_chat_input(window, cx);
+        }
+
+        // Closing the window while a conversation is still executing must be
+        // confirmed first (see `request_close_confirm`): returning `false`
+        // from this hook keeps the window open.
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            !weak
+                .update(cx, |this, cx| this.request_close_confirm(window, cx))
+                .unwrap_or(false)
+        });
+
         app
     }
 
@@ -1026,10 +1431,75 @@ impl App {
         }
         self.prefs.language = language;
         crate::i18n::set_language(language);
+        // Placeholders are baked into the input states when they are created,
+        // so a language switch has to push the new strings in explicitly.
+        self.refresh_placeholders(window, cx);
         let _ = prefs::save_prefs(&self.prefs);
         let title = window_title(self);
         window.set_window_title(&title);
         cx.notify();
+    }
+
+    /// Re-apply every placeholder that depends on the UI language.
+    fn refresh_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        macro_rules! placeholder {
+            ($entity:expr, $zh:literal, $en:literal) => {
+                $entity.update(cx, |state, cx| {
+                    state.set_placeholder(crate::i18n::tr($zh, $en), window, cx)
+                });
+            };
+        }
+        placeholder!(
+            self.ws.term_input,
+            "输入命令后回车，例如 aiapp dev",
+            "Type a command and press Enter, e.g. aiapp dev"
+        );
+        placeholder!(
+            self.ws.ai_input,
+            "描述需求或修改内容…",
+            "Describe your request or changes…"
+        );
+        placeholder!(
+            self.chat_other_input,
+            "输入其他要求或补充说明…",
+            "Enter other requirements or notes…"
+        );
+        placeholder!(self.chat_edit_input, "编辑这条消息…", "Edit this message…");
+        placeholder!(self.chat_search_input, "搜索对话内容", "Search chat content");
+        placeholder!(
+            self.chat_find_input,
+            "在当前对话中查找",
+            "Find in this chat"
+        );
+        placeholder!(
+            self.project_memory_input,
+            "记录这个项目的约定、术语或偏好，会随对话一起提供给模型…",
+            "Notes, conventions and preferences for this project, sent to the model with every chat…"
+        );
+        placeholder!(
+            self.open_dir_input,
+            "/path/to/project 或 ~/projects/demo",
+            "/path/to/project or ~/projects/demo"
+        );
+        placeholder!(self.normal_search, "搜索设置 ⌘K", "Search settings ⌘K");
+        placeholder!(
+            self.normal_prompt,
+            "描述你想做的应用，例如：一个客户跟进表",
+            "Describe the app you want, e.g. a customer follow-up table"
+        );
+        placeholder!(self.remote.filter_input, "搜索主机", "Search hosts");
+        placeholder!(
+            self.remote.term_input,
+            "输入远程命令后回车",
+            "Type a remote command and press Enter"
+        );
+        placeholder!(self.remote.password, "SSH 登录密码", "SSH login password");
+        placeholder!(self.settings_model_name, "例如 DeepSeek", "e.g. DeepSeek");
+        placeholder!(
+            self.settings_model_provider,
+            "OpenAI 兼容",
+            "OpenAI compatible"
+        );
     }
 
     pub fn set_theme(&mut self, theme: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
@@ -1079,7 +1549,8 @@ impl App {
             UiMode::Developer => {
                 self.screen = Screen::Developer;
                 self.dev_tab = DevTab::Workbench;
-                self.activity = Activity::Code;
+                // Entering developer mode lands on the latest chat conversation.
+                self.activity = Activity::Chat;
                 self.refresh_workspace(window, cx);
             }
         }
@@ -1121,17 +1592,34 @@ impl App {
     // ---------------------------------------------------------------------
 
     pub fn refresh_tree(&mut self) {
-        let statuses = self.git.status.status_map();
+        let statuses = self.ws.target().tree_status_map(&self.git.status);
         self.ws.statuses = statuses.clone();
-        self.ws.tree = workspace::scan_tree(&self.ws.root, &self.ws.expanded, &statuses);
+        match self.ws.target().scan_tree(&self.ws.expanded, &statuses) {
+            Ok(tree) => {
+                self.ws.tree = tree;
+                self.ws.tree_error = None;
+            }
+            Err(err) => {
+                self.ws.tree.clear();
+                self.ws.tree_error = Some(err);
+            }
+        }
     }
 
     pub fn refresh_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.ws.root.clone();
-        self.git.status = git::status(&root);
-        self.git.commits = git::log(&root, 8);
+        // A remote workspace needs a burst of SSH round-trips (status, log,
+        // remote, tree, diff, patches). Running them here froze the window for
+        // seconds — most visibly right after approving a permission
+        // confirmation. Collect the snapshot in the background instead.
+        if self.ws.target().is_remote() {
+            self.spawn_remote_refresh(None, window, cx);
+            return;
+        }
+        let target = self.ws.target();
+        self.git.status = target.git_status();
+        self.git.commits = target.git_log(8);
         self.git.version = git::version();
-        self.git.remote = git::remote_summary(&root);
+        self.git.remote = target.git_remote_summary();
         self.refresh_tree();
         // Keep selection valid or fall back to the first changed file.
         let still_there = self.git.selected.as_ref().is_some_and(|(path, staged)| {
@@ -1159,9 +1647,9 @@ impl App {
     }
 
     fn refresh_diff(&mut self) {
-        let root = self.ws.root.clone();
+        let target = self.ws.target();
         if let Some((path, staged)) = self.git.selected.clone() {
-            match git::diff(&root, &path, staged) {
+            match target.git_diff(&path, staged) {
                 Ok(text) => {
                     self.git.diff_stats = git::diff_stats(&text);
                     self.git.diff_text = text;
@@ -1178,12 +1666,20 @@ impl App {
     }
 
     pub fn refresh_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ws.title = workspace::workspace_title(&self.ws.root);
+        if self.ws.target().is_remote() {
+            self.spawn_remote_refresh(None, window, cx);
+            return;
+        }
+        let target = self.ws.target();
+        // Re-scan the remote workspace for repositories (a `git init` in the
+        // terminal must show up without reopening the project).
+        target.refresh_remote_repos();
+        self.ws.title = target.title();
         self.refresh_git(window, cx);
         // Reload open tabs from disk (unless dirty).
         for tab in self.ws.tabs.iter_mut() {
             if !tab.dirty() {
-                if let Ok(file) = workspace::read_text_file(&self.ws.root, &tab.rel) {
+                if let Ok(file) = target.read_text_file(&tab.rel) {
                     tab.content = file.content.clone();
                     tab.saved = file.content;
                 }
@@ -1198,12 +1694,162 @@ impl App {
         cx.notify();
     }
 
+    /// Refresh the explorer / Git panel for a remote workspace without blocking
+    /// the UI thread. Every field of the snapshot costs one or more SSH
+    /// round-trips, so all of it happens on a background thread and the result
+    /// is applied in [`App::apply_remote_refresh`]. `attach_patches_for` names
+    /// the conversation whose last reply should receive the change summary
+    /// (used right after a turn wrote files).
+    fn spawn_remote_refresh(
+        &mut self,
+        attach_patches_for: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.ws.target();
+        if !target.is_remote() {
+            return;
+        }
+        self.ws_refresh_seq = self.ws_refresh_seq.wrapping_add(1);
+        let seq = self.ws_refresh_seq;
+        let expanded = self.ws.expanded.clone();
+        let selected = self.git.selected.clone();
+        let tabs: Vec<(usize, String)> = self
+            .ws
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| !tab.dirty())
+            .map(|(index, tab)| (index, tab.rel.clone()))
+            .collect();
+        let task = cx.background_spawn(async move {
+            collect_remote_refresh(target, expanded, selected, tabs, true)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let snapshot = task.await;
+            let _ = this.update_in(cx, move |this, window, cx| {
+                // A newer refresh was queued or the workspace switched while the
+                // SSH calls were running: drop this stale snapshot.
+                if this.ws_refresh_seq != seq || this.ws.target() != snapshot.target {
+                    return;
+                }
+                this.apply_remote_refresh(snapshot, attach_patches_for, window, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn apply_remote_refresh(
+        &mut self,
+        snapshot: RemoteRefresh,
+        attach_patches_for: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_remote_title(snapshot.title.clone(), window, cx);
+        self.ws.statuses = snapshot.statuses;
+        match snapshot.tree {
+            Ok(tree) => {
+                self.ws.tree = tree;
+                self.ws.tree_error = None;
+            }
+            Err(err) => {
+                self.ws.tree.clear();
+                self.ws.tree_error = Some(err);
+            }
+        }
+        self.git.status = snapshot.status;
+        self.git.commits = snapshot.commits;
+        self.git.version = snapshot.version;
+        self.git.remote = snapshot.remote;
+        self.git.selected = snapshot.selected;
+        self.git.diff_stats = snapshot.diff_stats;
+        self.git.diff_text = snapshot.diff_text;
+        // Reload the open tabs that are not dirty (same rule as the local path).
+        let mut active_changed: Option<String> = None;
+        for (index, rel, content) in snapshot.tabs {
+            let Some(tab) = self.ws.tabs.get_mut(index) else {
+                continue;
+            };
+            if tab.rel != rel || tab.dirty() || tab.content == content {
+                continue;
+            }
+            tab.content = content.clone();
+            tab.saved = content;
+            if index == self.ws.active_tab {
+                active_changed = Some(tab.content.clone());
+            }
+        }
+        if let Some(content) = active_changed {
+            self.ws.editor.update(cx, |editor, cx| {
+                editor.set_value(content, window, cx);
+            });
+        }
+        if !snapshot.patches.is_empty() {
+            match attach_patches_for {
+                Some(conversation_id) => {
+                    self.attach_patches_to_reply(&conversation_id, snapshot.patches);
+                }
+                None => self.refresh_ai_patches(snapshot.patches),
+            }
+        }
+        if self.git.message_text.trim().is_empty() {
+            self.regenerate_commit_message(window, cx);
+        }
+        cx.notify();
+    }
+
     pub fn toggle_dir(&mut self, rel: &str, cx: &mut Context<Self>) {
         if !self.ws.expanded.remove(rel) {
             self.ws.expanded.insert(rel.to_string());
         }
-        self.refresh_tree();
+        // Expanding a folder on a remote host is an SSH round-trip: scan the
+        // tree in the background so the click never stalls the window.
+        if self.ws.target().is_remote() {
+            self.spawn_remote_tree_refresh(cx);
+        } else {
+            self.refresh_tree();
+        }
         cx.notify();
+    }
+
+    /// Re-scan the remote explorer tree off the UI thread.
+    fn spawn_remote_tree_refresh(&mut self, cx: &mut Context<Self>) {
+        let target = self.ws.target();
+        if !target.is_remote() {
+            return;
+        }
+        self.ws_refresh_seq = self.ws_refresh_seq.wrapping_add(1);
+        let seq = self.ws_refresh_seq;
+        let expanded = self.ws.expanded.clone();
+        let status = self.git.status.clone();
+        cx.spawn(async move |this, cx| {
+            let task = cx.background_spawn(async move {
+                let statuses = target.tree_status_map(&status);
+                let tree = target.scan_tree(&expanded, &statuses);
+                (target, statuses, tree)
+            });
+            let (target, statuses, tree) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.ws_refresh_seq != seq || this.ws.target() != target {
+                    return;
+                }
+                this.ws.statuses = statuses;
+                match tree {
+                    Ok(tree) => {
+                        this.ws.tree = tree;
+                        this.ws.tree_error = None;
+                    }
+                    Err(err) => {
+                        this.ws.tree.clear();
+                        this.ws.tree_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn open_file(&mut self, rel: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1211,7 +1857,7 @@ impl App {
             self.activate_tab(index, window, cx);
             return;
         }
-        match workspace::read_text_file(&self.ws.root, rel) {
+        match self.ws.target().read_text_file(rel) {
             Ok(file) => {
                 self.ws.tabs.push(OpenTab {
                     rel: rel.to_string(),
@@ -1262,7 +1908,7 @@ impl App {
         let Some(tab) = self.ws.tabs.get(self.ws.active_tab).cloned() else {
             return;
         };
-        match workspace::write_text_file(&self.ws.root, &tab.rel, &tab.content) {
+        match self.ws.target().write_text_file(&tab.rel, &tab.content) {
             Ok(()) => {
                 let saved = tab.content.clone();
                 if let Some(tab) = self.ws.tabs.get_mut(self.ws.active_tab) {
@@ -1297,7 +1943,7 @@ impl App {
             .term_lines
             .push(TermLine::new(format!("$ {command}"), LineKind::Prompt));
         self.ws.output_lines.clear();
-        let root = self.ws.root.clone();
+        let target = self.ws.target();
         match command {
             "clear" | "cls" => {
                 self.ws.term_lines.clear();
@@ -1328,7 +1974,7 @@ impl App {
                     .push(TermLine::new(crate::i18n::tr("✓ 工作区检查通过", "✓ Workspace checks passed"), LineKind::Ok));
             }
             _ => {
-                let output = run_shell_command(&root, command);
+                let output = target.run_shell(command);
                 for line in output.lines() {
                     let kind = LineKind::Normal;
                     self.ws.term_lines.push(TermLine::new(line, kind));
@@ -1361,20 +2007,83 @@ impl App {
         self.chat.conversation_mut(&id)
     }
 
+    /// Toggle the per-conversation stats panel.
+    pub fn toggle_chat_stats(&mut self, cx: &mut Context<Self>) {
+        self.chat_stats_open = !self.chat_stats_open;
+        cx.notify();
+    }
+
+    /// Estimate the request context split (system prompt + tool definitions +
+    /// history) of a conversation.
+    ///
+    /// Memoized: the estimate rebuilds the whole request (system prompt,
+    /// history JSON, tool definitions) and counts its tokens, so it costs
+    /// O(conversation). The chat view asks for it on every frame — every
+    /// keystroke, every scroll tick, every streaming frame — so recomputing it
+    /// each time made a long conversation crawl.
+    pub fn estimate_conversation_context(
+        &self,
+        conversation_id: &str,
+    ) -> Option<chat::ContextEstimate> {
+        let conv = self.chat.conversation(conversation_id)?;
+        let target = self
+            .chat
+            .find_conversation_project(conversation_id)
+            .and_then(|key| self.target_for_project_key(&key))
+            .unwrap_or_else(|| self.ws.target());
+        let project_context = self.project_prompt_context(conversation_id);
+        let root_label = target.display_root();
+        let key = context_estimate_key(conv, &root_label, &project_context);
+        if let Some(hit) = CONTEXT_ESTIMATE_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .as_ref()
+                .filter(|(cached, _)| *cached == key)
+                .map(|(_, estimate)| *estimate)
+        }) {
+            return Some(hit);
+        }
+        let permission = conv.permission.effective(conv.mode);
+        let tools = crate::agent::agent_tool_definitions(permission, conv.mode);
+        let messages = build_agent_messages_excluding(conv, &root_label, None, &project_context);
+        let breakdown = chat::estimate_messages_tokens(&messages, &tools);
+        let estimate = chat::ContextEstimate {
+            total: breakdown.total(),
+            breakdown,
+        };
+        CONTEXT_ESTIMATE_CACHE.with(|cache| {
+            *cache.borrow_mut() = Some((key, estimate));
+        });
+        Some(estimate)
+    }
+
     /// Ensure the active workspace has a project and an active conversation.
     pub fn ensure_active_conversation(
         &mut self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<String> {
-        let key = chat::canonical_key(&self.ws.root);
+        let target = self.ws.target();
+        let key = target.project_key();
         let title = self.ws.title.clone();
         let now = chat::now_ms();
-        let project_index = self.chat.ensure_project(&key, &title, now);
+        let project_index = match &self.ws.remote {
+            Some(remote) => self.chat.ensure_remote_project(
+                &key,
+                &title,
+                chat::RemoteProjectRef {
+                    host_name: remote.host_name.clone(),
+                    dir: remote.dir.clone(),
+                },
+                now,
+            ),
+            None => self.chat.ensure_project(&key, &title, now),
+        };
         self.active_project = key;
         if let Some(project) = self.chat.projects.get(project_index) {
             if let Some(id) = project.latest_conversation_id() {
                 self.chat.set_active_conversation(&id);
+                self.sync_chat_draft(window, cx);
                 return Some(id);
             }
         }
@@ -1383,15 +2092,17 @@ impl App {
             None => return None,
         };
         let welcome = vec![AiMessage::ai(crate::trf!("项目「{name}」已创建。\n工作目录：{path}\n描述需求即可开始；需求不明确时我会先向你确认。", "Project {name} created.\nWorking directory: {path}\nDescribe your request to start; if anything is ambiguous I will confirm with you first."))];
+        let (permission, mode) = self.project_chat_defaults(project_index);
         let id = self.chat.create_conversation(
             project_index,
             crate::i18n::tr("新对话", "New Chat"),
-            PermissionMode::default(),
-            ChatMode::default(),
+            permission,
+            mode,
             welcome,
             now,
         );
         self.chat.set_active_conversation(&id);
+        self.sync_chat_draft(window, cx);
         Some(id)
     }
 
@@ -1410,6 +2121,9 @@ impl App {
         let Some(conversation_id) = self.chat.active_conversation.clone() else {
             return;
         };
+        // The text left the composer for good: it is no longer a draft of this
+        // chat, so switching away and back must not bring it up again.
+        self.chat_drafts.remove(&conversation_id);
         let now = chat::now_ms();
         // A new request supersedes a pending write confirmation in this chat.
         if self
@@ -1453,19 +2167,46 @@ impl App {
                 }
             }
         }
-        let config = self
-            .prefs
-            .active_model_config()
-            .cloned()
-            .filter(model_ready);
+        // Sending while the model is still streaming interrupts the running
+        // turn instead of making the user wait for it to finish.
+        if self.chat_responding.contains(&conversation_id) {
+            self.interrupt_conversation(&conversation_id, None);
+        }
+        // An open inline editor is abandoned by a brand new request.
+        self.chat_edit = None;
+        // A new request supersedes any pending automatic retry in this chat.
+        self.chat_retry.remove(&conversation_id);
+        if let Some(conv) = self.chat.conversation_mut(&conversation_id) {
+            conv.messages.push(AiMessage::user_request(&text));
+            conv.updated_at = now;
+        }
+        self.chat_other_target = None;
+        self.chat_tray = None;
+        self.dev_notice = None;
+        self.dispatch_turn(conversation_id, window, cx);
+    }
+
+    /// Send the conversation's last user request to the model: build the
+    /// history, launch the background turn and (while the chat still carries a
+    /// placeholder title) ask the model for one. Used both by a brand new
+    /// message and by an edited message that is sent again.
+    fn dispatch_turn(
+        &mut self,
+        conversation_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = chat::now_ms();
+        let config = self.model_config_for_conversation(&conversation_id);
         let Some(config) = config else {
             self.chat_retry.remove(&conversation_id);
             if let Some(conv) = self.chat.conversation_mut(&conversation_id) {
-                conv.messages.push(AiMessage::user(&text));
                 // No model available to name the chat: keep the first-line
                 // fallback title so the conversation is still identifiable.
                 if conv.title_is_placeholder() {
-                    conv.title = chat::title_from_text(&text);
+                    if let Some(text) = last_user_text(conv) {
+                        conv.title = chat::title_from_text(&text);
+                    }
                 }
                 conv.updated_at = now;
                 conv.messages.push(AiMessage::ai(crate::i18n::tr(
@@ -1482,32 +2223,36 @@ impl App {
                 )
                 .to_string(),
             );
-            let _ = chat::save_store(&self.chat);
+            self.mark_chat_dirty(cx);
             cx.notify();
             return;
         };
-        if self.chat_responding.contains(&conversation_id) {
-            self.dev_notice = Some(
-                crate::i18n::tr(
-                    "AI 正在回复，请稍候…",
-                    "The AI is still replying, please wait…",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        let root = self.ws.root.clone();
-        // A new request supersedes any pending automatic retry in this chat.
-        self.chat_retry.remove(&conversation_id);
+        let target = self.ws.target();
         // The first message no longer names the conversation: the title is
         // generated by the model, with the first line only as a fallback.
-        let provisional_title = chat::title_from_text(&text);
+        let first_text = self
+            .chat
+            .conversation(&conversation_id)
+            .and_then(last_user_text)
+            .unwrap_or_default();
+        let provisional_title = chat::title_from_text(&first_text);
+        // Project memory + AI team of the owning project go into the prompt.
+        let project_context = self.project_prompt_context(&conversation_id);
         let (permission, mode, messages, needs_auto_title) = {
             let Some(conv) = self.chat.conversation_mut(&conversation_id) else {
                 return;
             };
-            conv.messages.push(AiMessage::user(&text));
+            // Requests whose earlier turn was stopped are dispatched again
+            // together with the new message, so they count another attempt.
+            // The brand new request is the last message and was already
+            // counted when it was created.
+            let pending: Vec<usize> = conv.pending_user_requests();
+            let last = conv.messages.len().saturating_sub(1);
+            for index in pending {
+                if index < last {
+                    conv.messages[index].bump_attempts();
+                }
+            }
             let needs_auto_title = conv.accepts_auto_title(&provisional_title);
             if needs_auto_title {
                 // Shown until the model returns a real title.
@@ -1516,18 +2261,18 @@ impl App {
             conv.updated_at = now;
             let permission = conv.permission;
             let mode = conv.mode;
-            let messages = build_agent_messages(conv, &config, &root);
+            let messages = build_agent_messages(conv, &target.display_root(), &project_context);
             (permission, mode, messages, needs_auto_title)
         };
         self.chat_other_target = None;
         self.chat_tray = None;
         self.dev_notice = None;
-        let _ = chat::save_store(&self.chat);
+        self.mark_chat_dirty(cx);
         let title_config = config.clone();
         self.start_agent_turn(
             conversation_id.clone(),
             config,
-            root,
+            target,
             permission,
             mode,
             messages,
@@ -1538,12 +2283,189 @@ impl App {
             self.spawn_auto_title(
                 conversation_id,
                 title_config,
-                text.clone(),
+                first_text,
                 provisional_title,
                 window,
                 cx,
             );
         }
+    }
+
+    /// Rewrite the latest sent user message and send it to the model again.
+    /// The message keeps its position in the transcript, the attempt counter
+    /// goes up and any reply that already followed it is dropped.
+    pub fn submit_edit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.chat_edit.clone() else {
+            return;
+        };
+        let text = self.chat_edit_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let now = chat::now_ms();
+        let Some(conv) = self.chat.conversation_mut(&target.conversation_id) else {
+            self.chat_edit = None;
+            cx.notify();
+            return;
+        };
+        if !conv.edit_user_message(target.message_index, &text, now) {
+            return;
+        }
+        let conversation_id = target.conversation_id;
+        self.chat_edit = None;
+        self.chat_edit_input
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        // Hand the caret back to the composer once the edit is on its way.
+        self.ws
+            .ai_input
+            .update(cx, |state, cx| state.focus(window, cx));
+        // The edited request supersedes a running turn and any pending retry.
+        if self.chat_responding.contains(&conversation_id) {
+            self.interrupt_conversation(&conversation_id, None);
+        }
+        self.chat_retry.remove(&conversation_id);
+        self.chat_other_target = None;
+        self.chat_tray = None;
+        self.dev_notice = None;
+        self.dispatch_turn(conversation_id, window, cx);
+    }
+
+    /// Open the inline editor on a user message, prefilled with its text. Only
+    /// the latest request is editable: re-sending an earlier one would discard
+    /// every message that followed it.
+    pub fn begin_edit_message(
+        &mut self,
+        message_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conversation_id) = self.chat.active_conversation.clone() else {
+            return;
+        };
+        if self.chat_responding.contains(&conversation_id) {
+            return;
+        }
+        let Some(conv) = self.chat.conversation(&conversation_id) else {
+            return;
+        };
+        let latest_user = conv
+            .messages
+            .iter()
+            .rposition(|msg| msg.role == Role::User);
+        if latest_user != Some(message_index) {
+            return;
+        }
+        let Some(msg) = conv.messages.get(message_index).cloned() else {
+            return;
+        };
+        self.chat_edit = Some(ChatEditTarget {
+            conversation_id,
+            message_index,
+        });
+        self.chat_edit_input.update(cx, |state, cx| {
+            state.set_value(msg.text.clone(), window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Close the inline editor without sending anything.
+    pub fn cancel_edit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_edit.take().is_none() {
+            return;
+        }
+        self.chat_edit_input
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        self.ws
+            .ai_input
+            .update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Copy `text` to the clipboard and flash the "已复制" label on the copy
+    /// chip `key` for a moment. Clicking a copy chip used to be completely
+    /// silent, which made it feel like the click did nothing.
+    pub fn copy_with_feedback(
+        &mut self,
+        key: impl Into<String>,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+        let seq = crate::chat_live::mark_chip_copied(&key.into());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(COPIED_FLASH_MS))
+                .await;
+            // A newer click owns the label now; leave its state alone.
+            if crate::chat_live::clear_chip_copied(seq) {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Mark the conversation store as changed and arm a debounced save.
+    ///
+    /// `chat_store.json` can be well over 10MB, so serialising and writing it
+    /// on every edit — 60+ call sites, some inside the streaming loop — blocked
+    /// the UI thread for tens of milliseconds at a time. Instead the flag is
+    /// set here, at most one debounce timer is in flight, and the actual write
+    /// happens once on a background thread after the edits stop.
+    pub fn mark_chat_dirty(&mut self, cx: &mut Context<Self>) {
+        self.chat_save_dirty = true;
+        if self.chat_save_timer_active {
+            return;
+        }
+        self.chat_save_timer_active = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(CHAT_SAVE_DEBOUNCE_MS))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.chat_save_timer_active = false;
+                this.flush_chat_save(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Write the conversation store to disk (on a background thread) if it has
+    /// unsaved changes. A failed write leaves the store dirty so the next
+    /// change retries it.
+    pub fn flush_chat_save(&mut self, cx: &mut Context<Self>) {
+        if !self.chat_save_dirty {
+            return;
+        }
+        self.chat_save_dirty = false;
+        // Ephemeral runs (the offscreen snapshot harness) must never replace
+        // the user's real conversation history.
+        if crate::prefs::is_ephemeral() {
+            return;
+        }
+        // Snapshot for the background thread: the UI keeps mutating the live
+        // store, so the serialisation needs an owned copy of its own.
+        let snapshot = self.chat.clone();
+        let path = chat::store_path();
+        let task = cx.background_spawn(async move { chat::save_store_to(&path, &snapshot) });
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(()) => {}
+            Err(err) => {
+                eprintln!(
+                    "{}",
+                    crate::trf!(
+                        "aiapp: 保存对话记录失败：{err}",
+                        "aiapp: failed to save the conversation store: {err}",
+                        err = err
+                    )
+                );
+                // Keep the store dirty so the next change retries the write
+                // instead of losing the edits silently.
+                let _ = this.update(cx, |this, _| this.chat_save_dirty = true);
+            }
+        })
+        .detach();
     }
 
     /// Ask the model for a short conversation title in the background and
@@ -1578,7 +2500,7 @@ impl App {
                 }
                 conv.title = title;
                 conv.title_auto = auto;
-                let _ = chat::save_store(&this.chat);
+                this.mark_chat_dirty(cx);
                 cx.notify();
             });
         })
@@ -1589,7 +2511,7 @@ impl App {
         &mut self,
         conversation_id: String,
         config: ModelConfig,
-        root: PathBuf,
+        target: WorkspaceTarget,
         permission: PermissionMode,
         mode: ChatMode,
         messages: Vec<serde_json::Value>,
@@ -1597,7 +2519,7 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         let config_for_task = config.clone();
-        let root_for_task = root.clone();
+        let target_for_task = target.clone();
         // A fresh turn starts from the mode the user currently has selected;
         // from then on the handle is live so mid-turn switches apply at once.
         let live = self.live_permission(&conversation_id, permission);
@@ -1605,14 +2527,22 @@ impl App {
         self.launch_agent_turn(
             conversation_id,
             config,
-            root,
+            target,
             permission,
             mode,
             None,
             move |cancel, progress| {
+                let tools = crate::agent::agent_tool_definitions(live.get(), mode);
+                let messages = crate::agent::compact_messages_if_needed(
+                    &config_for_task,
+                    messages,
+                    &tools,
+                    cancel,
+                    progress,
+                );
                 crate::agent::run_with_live_permission(
                     &config_for_task,
-                    &root_for_task,
+                    &target_for_task,
                     live,
                     mode,
                     messages,
@@ -1642,7 +2572,7 @@ impl App {
         &mut self,
         conversation_id: String,
         config: ModelConfig,
-        root: PathBuf,
+        target: WorkspaceTarget,
         permission: PermissionMode,
         mode: ChatMode,
         target_message: Option<usize>,
@@ -1689,64 +2619,94 @@ impl App {
         let cancel_for_task = cancel.clone();
         let progress_for_task: ProgressCallback = Arc::new(move |event| {
             if let Ok(mut guard) = progress_slot.lock() {
-                match &event {
-                    // A new model round starts a fresh timeline entry; the
-                    // previous round's thinking, text and tool calls are kept
-                    // so they stay rendered before the new round.
-                    crate::agent::Progress::CallingModel { .. } => {
-                        let finished = chat::AgentRound {
-                            reasoning: std::mem::take(&mut guard.output.current_reasoning),
-                            content: std::mem::take(&mut guard.output.current_content),
-                            tools: std::mem::take(&mut guard.output.current_traces),
-                            confirmation: None,
-                        };
-                        if !finished.reasoning.trim().is_empty()
-                            || !finished.content.trim().is_empty()
-                            || !finished.tools.is_empty()
-                        {
-                            guard.output.rounds.push(finished);
-                        }
-                    }
-                    crate::agent::Progress::ReasoningDelta { text } => {
-                        guard.output.current_reasoning.push_str(text);
-                    }
-                    crate::agent::Progress::ContentDelta { text } => {
-                        guard.output.current_content.push_str(text);
-                    }
-                    crate::agent::Progress::ToolDone { trace } => {
-                        guard.output.current_traces.push(trace.clone());
-                    }
-                    crate::agent::Progress::RunningTool { .. } => {}
-                }
-                let status = progress_text(&event);
-                if !status.is_empty() {
-                    guard.status = status;
-                }
+                apply_live_progress(&mut guard, &event);
             }
         });
         let task_slot = live_slot.clone();
         let task = cx.background_spawn(async move {
             let result = run(cancel_for_task.as_ref(), progress_for_task.as_ref());
-            let output = task_slot
+            let (output, stats) = task_slot
                 .lock()
-                .map(|guard| guard.output.clone())
+                .map(|guard| {
+                    (
+                        guard.output.clone(),
+                        TurnStats {
+                            usage: guard.usage.clone(),
+                            last_usage: guard.last_usage.clone(),
+                            model_calls: guard.model_calls,
+                            context: guard.context,
+                            summarized: guard.summarized,
+                            dropped: guard.dropped,
+                        },
+                    )
+                })
                 .unwrap_or_default();
             done_for_task.store(true, Ordering::SeqCst);
-            (result, output)
+            (result, output, stats)
         });
         cx.spawn_in(window, async move |this, cx| {
+            // Streaming text is revealed character by character (typewriter)
+            // instead of jumping in whatever chunks the network delivers.
+            let mut reveal = crate::chat_live::LiveReveal::default();
+            // Frames we keep ticking after the turn finished so a trailing
+            // burst finishes revealing instead of landing all at once. Bounded
+            // so leftover text can never hold the finished message back.
+            const MAX_FLUSH_FRAMES: usize = 45;
+            let mut flush_frames = 0usize;
+            // Revision of the shared live state already on screen, plus whether
+            // the typewriter is still catching up. A tick with nothing new to
+            // show (the model thinking, a tool still running) clones nothing
+            // and repaints nothing.
+            let mut last_revision = u64::MAX;
+            let mut pending = false;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(60))
+                    .timer(Duration::from_millis(crate::chat_live::REVEAL_TICK_MS))
                     .await;
                 let is_done = done_flag.load(Ordering::SeqCst);
-                let live = live_slot
-                    .lock()
-                    .map(|guard| guard.clone())
-                    .unwrap_or_default();
-                if !live.status.is_empty() || live.output != LiveOutput::default() {
+                // Snapshot the live state: `Arc::clone` for the timeline, so a
+                // tick costs a refcount bump instead of a copy of every round
+                // and tool preview the turn has produced so far.
+                let fresh = match live_slot.lock() {
+                    Ok(guard) if guard.revision != last_revision || is_done => {
+                        last_revision = guard.revision;
+                        Some(snapshot_live(&guard))
+                    }
+                    _ => None,
+                };
+                let live = match fresh {
+                    Some(live) => live,
+                    None => {
+                        if pending {
+                            // Still revealing text that already arrived: re-read
+                            // it (bounded by MAX_FLUSH_FRAMES once the turn ends).
+                            match live_slot.lock() {
+                                Ok(guard) => snapshot_live(&guard),
+                                Err(_) => break,
+                            }
+                        } else if is_done {
+                            break;
+                        } else {
+                            continue;
+                        }
+                    }
+                };
+                // Typewriter: only the visible prefix lengths are computed here,
+                // the streamed buffers themselves are never copied or trimmed.
+                let (content_shown, reasoning_shown, still_pending) =
+                    reveal.frame(&live.output);
+                pending = still_pending;
+                let context = live.context;
+                if !live.status.is_empty()
+                    || !live.output.is_empty()
+                    || live.plan.is_some()
+                    || live.mode.is_some()
+                    || context.is_some()
+                {
                     let cid = conversation_id.clone();
                     let status = live.status;
+                    let plan = live.plan;
+                    let switched_mode = live.mode;
                     let output = live.output;
                     let _ = this.update_in(cx, move |this, _window, cx| {
                         if this.chat_turn.get(&cid).copied() != Some(turn) {
@@ -1760,9 +2720,54 @@ impl App {
                             this.chat_status.insert(cid.clone(), status);
                             changed = true;
                         }
-                        if this.chat_live.get(&cid) != Some(&output) {
-                            this.chat_live.insert(cid.clone(), output);
+                        // The agent switched mode mid-turn (edit -> plan once
+                        // the model published a plan): reflect it on the
+                        // conversation so the mode selector matches.
+                        if let Some(mode) = switched_mode {
+                            if let Some(conv) = this.chat.conversation_mut(&cid) {
+                                if conv.mode != mode {
+                                    conv.mode = mode;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        // Plan updates from the model are stored on the
+                        // conversation so the plan list above the composer
+                        // keeps showing the progress (and survives a restart).
+                        if let Some(steps) = plan {
+                            if let Some(conv) = this.chat.conversation_mut(&cid) {
+                                if conv.plan != steps {
+                                    conv.plan = steps;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        // Cheap change check: same shared timeline and same
+                        // reveal offsets means nothing to repaint. Comparing
+                        // the whole `LiveOutput` (as before) walked every
+                        // round, trace and preview on every frame.
+                        let view = LiveView {
+                            output,
+                            content_shown,
+                            reasoning_shown,
+                        };
+                        let live_changed = match this.chat_live.get(&cid) {
+                            Some(prev) => {
+                                !Arc::ptr_eq(&prev.output, &view.output)
+                                    || prev.content_shown != view.content_shown
+                                    || prev.reasoning_shown != view.reasoning_shown
+                            }
+                            None => true,
+                        };
+                        if live_changed {
+                            this.chat_live.insert(cid.clone(), view);
                             changed = true;
+                        }
+                        if let Some(estimate) = context {
+                            if this.chat_context_live.get(&cid) != Some(&estimate) {
+                                this.chat_context_live.insert(cid.clone(), estimate);
+                                changed = true;
+                            }
                         }
                         if changed {
                             cx.notify();
@@ -1770,19 +2775,23 @@ impl App {
                     });
                 }
                 if is_done {
-                    break;
+                    flush_frames += 1;
+                    if !pending || flush_frames >= MAX_FLUSH_FRAMES {
+                        break;
+                    }
                 }
             }
-            let (result, live_output) = task.await;
+            let (result, live_output, turn_stats) = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.finish_agent_turn(
                     conversation_id,
                     turn,
                     config,
-                    root,
+                    target,
                     permission,
                     mode,
                     live_output,
+                    turn_stats,
                     result,
                     window,
                     cx,
@@ -1804,28 +2813,29 @@ impl App {
             conversation_id,
             message_index,
             config,
-            root,
+            target,
             permission,
             mode,
             pending,
         } = pending_writes;
         let config_for_task = config.clone();
-        let root_for_task = root.clone();
+        let target_for_task = target.clone();
         // Reuse the live handle: it may already hold a newer mode than the one
         // captured when the confirmation card was created.
         let live = self.live_permission(&conversation_id, permission);
         let current = live.get();
+        let target_message = self.continuation_target(&conversation_id, message_index);
         self.launch_agent_turn(
             conversation_id,
             config,
-            root,
+            target,
             current,
             mode,
-            Some(message_index),
+            target_message,
             move |cancel, progress| {
                 crate::agent::continue_after_write_with_live_permission(
                     &config_for_task,
-                    &root_for_task,
+                    &target_for_task,
                     live,
                     mode,
                     pending,
@@ -1850,27 +2860,28 @@ impl App {
             conversation_id,
             message_index,
             config,
-            root,
+            target,
             permission,
             mode,
             pending,
         } = pending_question;
         let config_for_task = config.clone();
-        let root_for_task = root.clone();
+        let target_for_task = target.clone();
         let live = self.live_permission(&conversation_id, permission);
         let current = live.get();
         let answer = answer.trim().to_string();
+        let target_message = self.continuation_target(&conversation_id, message_index);
         self.launch_agent_turn(
             conversation_id,
             config,
-            root,
+            target,
             current,
             mode,
-            Some(message_index),
+            target_message,
             move |cancel, progress| {
                 crate::agent::continue_after_question_with_live_permission(
                     &config_for_task,
-                    &root_for_task,
+                    &target_for_task,
                     live,
                     mode,
                     pending,
@@ -1884,42 +2895,220 @@ impl App {
         );
     }
 
-    /// Cancel the in-flight model turn of the active conversation. The
-    /// background curl process is killed by the cancellation flag; the stale
-    /// background result is ignored via the turn generation check.
+    /// Cancel the in-flight model turn of `conversation_id` and keep whatever
+    /// already streamed as an assistant message. `placeholder` is used when
+    /// nothing visible arrived yet; `None` then adds no message at all (used
+    /// when a new request interrupts the turn). The background curl process is
+    /// killed by the cancellation flag and the stale background result is
+    /// ignored via the turn generation check.
+    ///
+    /// The kept message is flagged `interrupted`: it is not an answer, so the
+    /// request it belongs to stays pending and the next turn dispatches it
+    /// again together with whatever the user sends next.
+    ///
+    /// Returns true when a turn was actually interrupted.
+    fn interrupt_conversation(
+        &mut self,
+        conversation_id: &str,
+        placeholder: Option<&str>,
+    ) -> bool {
+        if !self.chat_responding.contains(conversation_id) {
+            return false;
+        }
+        if let Some(flag) = self.chat_cancel.get(conversation_id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.chat_responding.remove(conversation_id);
+        self.chat_cancel.remove(conversation_id);
+        self.chat_status.remove(conversation_id);
+        let output = self
+            .chat_live
+            .remove(conversation_id)
+            .map(|view| unwrap_live(view.output))
+            .unwrap_or_default();
+        self.chat_context_live.remove(conversation_id);
+        self.chat_turn.remove(conversation_id);
+        self.chat_turn_message.remove(conversation_id);
+        self.chat_retry.remove(conversation_id);
+        // Keep whatever the model already streamed; only fall back to the
+        // placeholder when nothing visible had arrived yet.
+        let partial = output.current_text();
+        if !partial.is_empty() || placeholder.is_some() {
+            if let Some(conv) = self.chat.conversation_mut(conversation_id) {
+                let text = if partial.is_empty() {
+                    placeholder.unwrap_or_default().to_string()
+                } else {
+                    partial
+                };
+                let mut msg = AiMessage::ai_interrupted(text);
+                msg.rounds = output.into_rounds();
+                conv.messages.push(msg);
+                conv.updated_at = chat::now_ms();
+            }
+        }
+        true
+    }
+
+    /// Stop button of the composer: cancel the running turn and leave the
+    /// stopped request editable in place. The request stays pending, so the
+    /// next message sent continues it instead of superseding it.
     pub fn stop_ai_message(&mut self, cx: &mut Context<Self>) {
         let Some(conversation_id) = self.chat.active_conversation.clone() else {
             return;
         };
-        if !self.chat_responding.contains(&conversation_id) {
+        if !self.interrupt_conversation(
+            &conversation_id,
+            Some(crate::i18n::tr(
+                "已停止生成。继续发送消息时会接着处理这条需求。",
+                "Generation stopped. The next message will continue this request.",
+            )),
+        ) {
             return;
         }
-        if let Some(flag) = self.chat_cancel.get(&conversation_id) {
-            flag.store(true, Ordering::SeqCst);
-        }
-        self.chat_responding.remove(&conversation_id);
-        self.chat_cancel.remove(&conversation_id);
-        self.chat_status.remove(&conversation_id);
-        let output = self.chat_live.remove(&conversation_id).unwrap_or_default();
-        self.chat_turn.remove(&conversation_id);
-        self.chat_turn_message.remove(&conversation_id);
-        self.chat_retry.remove(&conversation_id);
-        if let Some(conv) = self.chat.conversation_mut(&conversation_id) {
-            // Keep whatever the model already streamed; only fall back to the
-            // placeholder when nothing visible had arrived yet.
-            let partial = output.current_text();
-            let mut msg = AiMessage::ai(if partial.is_empty() {
-                crate::i18n::tr("已停止生成。", "Generation stopped.").to_string()
-            } else {
-                partial
-            });
-            msg.rounds = output.into_rounds();
-            conv.messages.push(msg);
-            conv.updated_at = chat::now_ms();
-        }
-        let _ = chat::save_store(&self.chat);
+        self.mark_chat_dirty(cx);
         self.dev_notice = None;
         cx.notify();
+    }
+
+    /// Whether the chat page of `conversation_id` is on screen right now, i.e.
+    /// the developer shell shows the workbench chat with that conversation.
+    fn conversation_on_screen(&self, conversation_id: &str) -> bool {
+        self.activity == Activity::Chat
+            && self.dev_tab == DevTab::Workbench
+            && self.chat.active_conversation.as_deref() == Some(conversation_id)
+    }
+
+    /// Flag a conversation whose reply just finished, so the chat list shows a
+    /// green dot. Nothing is flagged while the user is looking at that chat.
+    fn flag_finished_conversation(&mut self, conversation_id: &str) {
+        if self.conversation_on_screen(conversation_id) {
+            return;
+        }
+        self.chat.mark_conversation_unread(conversation_id);
+    }
+
+    /// Clear the green dot of the active conversation: it is being viewed.
+    /// Called while rendering the chat page so returning from another tab (or
+    /// clicking back into the conversation) removes the dot right away.
+    pub fn clear_active_conversation_unread(&mut self, cx: &mut Context<Self>) {
+        let Some(conversation_id) = self.chat.active_conversation.clone() else {
+            return;
+        };
+        if self.chat.mark_conversation_read(&conversation_id) {
+            self.mark_chat_dirty(cx);
+        }
+    }
+
+    /// Whether any conversation is executing right now (a spinner is shown for
+    /// it in the chat list).
+    fn has_running_chat_turn(&self) -> bool {
+        !self.chat_responding.is_empty()
+            || self.chat_retry.values().any(retry_counting_down)
+    }
+
+    /// Titles of the executing conversations, in the order the chat list shows
+    /// them (project order, then conversation order inside the project).
+    pub fn running_conversation_titles(&self) -> Vec<String> {
+        let ids = executing_chat_ids(&self.chat_responding, &self.chat_retry);
+        titles_in_chat_list_order(&self.chat, &ids)
+    }
+
+    /// A window close was requested. While a conversation is still executing,
+    /// keep the window open and raise the confirmation dialog instead: closing
+    /// would kill the turn (and its in-flight edits) mid-way.
+    ///
+    /// Returns whether the close was held back.
+    fn request_close_confirm(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.has_running_chat_turn() {
+            return false;
+        }
+        if !self.quit_confirm {
+            self.quit_confirm = true;
+            // The dialog owns the keyboard while it is up (Esc = cancel).
+            window.focus(&self.quit_confirm_focus, cx);
+            cx.notify();
+        }
+        true
+    }
+
+    /// Whether the close-confirmation dialog should be on screen. The warning
+    /// only makes sense while something is still executing, so it dismisses
+    /// itself once the last running conversation finishes.
+    pub fn quit_confirm_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.quit_confirm && !self.has_running_chat_turn() {
+            self.quit_confirm = false;
+            // The dialog held the keyboard: hand it back to the composer.
+            if self.screen == Screen::Developer {
+                self.focus_chat_input(window, cx);
+            }
+        }
+        self.quit_confirm
+    }
+
+    /// "关闭客户端" of the close confirmation: really quit the app.
+    pub fn confirm_quit(&mut self, cx: &mut Context<Self>) {
+        self.quit_confirm = false;
+        cx.quit();
+    }
+
+    /// "取消" of the close confirmation: stay in the app, the executing turns
+    /// keep running.
+    pub fn cancel_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quit_confirm = false;
+        // Hand the keyboard back to the composer: the dialog took the focus.
+        if self.screen == Screen::Developer {
+            self.focus_chat_input(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Whether a spinner is on screen: a chat turn in flight, a failed turn
+    /// waiting for its automatic retry, or a remote connection being tested.
+    fn spinner_running(&self) -> bool {
+        self.has_running_chat_turn() || self.remote.testing
+    }
+
+    /// Keep the window repainting while a spinner is on screen.
+    ///
+    /// [`crate::ui::spinning_icon`] takes its angle from the wall clock, so the
+    /// icon only turns when the window repaints. gpui's own `with_animation`
+    /// was tried first: it asks for an animation frame, yet the icon stayed
+    /// still in the running app, so the repaints are driven here instead.
+    /// Called while rendering the developer shell, which draws every spinner;
+    /// the ticker stops as soon as nothing is spinning and the next render
+    /// starts it again.
+    pub fn ensure_spin_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.spin_ticking || !self.spinner_running() {
+            return;
+        }
+        self.spin_ticking = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(SPIN_TICK_MS))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.spinner_running() {
+                            cx.notify();
+                            true
+                        } else {
+                            this.spin_ticking = false;
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1928,23 +3117,42 @@ impl App {
         conversation_id: String,
         turn: u64,
         config: ModelConfig,
-        root: PathBuf,
+        ws_target: WorkspaceTarget,
         permission: PermissionMode,
         mode: ChatMode,
-        live_output: LiveOutput,
+        live_output: Arc<LiveOutput>,
+        turn_stats: TurnStats,
         result: Result<crate::agent::AgentResult, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Record token usage and model calls even when the turn was superseded:
+        // the tokens were really spent.
+        if turn_stats.model_calls > 0 || !turn_stats.usage.is_zero() {
+            if let Some(conv) = self.chat.conversation_mut(&conversation_id) {
+                conv.stats
+                    .record_usage(turn_stats.model_calls, &turn_stats.usage);
+                conv.stats.record_last_request(&turn_stats.last_usage);
+            }
+        }
         if self.chat_turn.get(&conversation_id).copied() != Some(turn) {
+            self.mark_chat_dirty(cx);
             return;
         }
+        // The model may have switched the mode mid-turn (edit -> plan once it
+        // published a plan); continue with what the conversation says now.
+        let mode = self
+            .chat
+            .conversation(&conversation_id)
+            .map(|conv| conv.mode)
+            .unwrap_or(mode);
         self.chat_turn.remove(&conversation_id);
         self.chat_cancel.remove(&conversation_id);
         self.chat_status.remove(&conversation_id);
         self.chat_responding.remove(&conversation_id);
         self.chat_live.remove(&conversation_id);
-        let rounds = live_output.into_rounds();
+        self.chat_context_live.remove(&conversation_id);
+        let rounds = unwrap_live(live_output).into_rounds();
         // Set when this turn continues an existing reply (after a confirmation):
         // the output is merged into that message instead of showing up as a
         // brand-new reply.
@@ -1994,19 +3202,20 @@ impl App {
                     }
                     if let Some(message_index) = message_index {
                         self.pending_question = Some(PendingQuestion {
-                            conversation_id,
+                            conversation_id: conversation_id.clone(),
                             message_index,
                             config,
-                            root: root.clone(),
+                            target: ws_target.clone(),
                             permission,
                             mode,
                             pending: question,
                         });
                     }
-                    if outcome.wrote_files && self.ws.root == root {
+                    if outcome.wrote_files && self.ws.target() == ws_target {
                         self.refresh_workspace(window, cx);
                     }
-                    let _ = chat::save_store(&self.chat);
+                    self.record_turn_context(&conversation_id, &turn_stats);
+                    self.mark_chat_dirty(cx);
                     cx.notify();
                     return;
                 }
@@ -2016,6 +3225,9 @@ impl App {
                         .iter()
                         .all(|call| call.name == "run_command");
                     let mut items: Vec<String> = Vec::new();
+                    // Raw command texts of this request, used to mark the
+                    // high-risk keywords inside the approval card.
+                    let mut commands: Vec<String> = Vec::new();
                     for call in &pending.calls {
                         let parsed = serde_json::from_str::<serde_json::Value>(&call.arguments).ok();
                         if call.name == "run_command" {
@@ -2024,6 +3236,7 @@ impl App {
                                 .and_then(|value| value.get("command"))
                                 .and_then(serde_json::Value::as_str)
                             {
+                                commands.push(command.to_string());
                                 items.push(crate::trf!(
                                     "命令 `{command}`",
                                     "command `{command}`",
@@ -2077,6 +3290,10 @@ impl App {
                             crate::i18n::tr("拒绝修改", "Deny changes").to_string(),
                         ]
                     };
+                    let highlights = confirmation_highlights(&question, &commands);
+                    let confirmation =
+                        RequirementConfirmation::permission(question, options)
+                            .with_highlights(highlights);
                     let mut message_index = target;
                     if let Some(conv) = self.chat.conversation_mut(&conversation_id) {
                         match message_index {
@@ -2091,18 +3308,14 @@ impl App {
                                     &outcome.reasoning,
                                     replace_target == Some(index),
                                 );
-                                msg.set_pending_confirmation(
-                                    RequirementConfirmation::permission(question, options),
-                                );
+                                msg.set_pending_confirmation(confirmation.clone());
                                 msg.commit_prompt = false;
                                 conv.updated_at = chat::now_ms();
                             }
                             _ => {
                                 let mut msg = AiMessage::ai(outcome.text);
                                 append_rounds(&mut msg, rounds, &outcome.reasoning);
-                                msg.set_pending_confirmation(
-                                    RequirementConfirmation::permission(question, options),
-                                );
+                                msg.set_pending_confirmation(confirmation.clone());
                                 conv.messages.push(msg);
                                 conv.updated_at = chat::now_ms();
                                 message_index = Some(conv.messages.len() - 1);
@@ -2111,27 +3324,31 @@ impl App {
                     }
                     if let Some(message_index) = message_index {
                         self.pending_writes = Some(PendingWrites {
-                            conversation_id,
+                            conversation_id: conversation_id.clone(),
                             message_index,
                             config,
-                            root: root.clone(),
+                            target: ws_target.clone(),
                             permission,
                             mode,
                             pending,
                         });
                     }
-                    if outcome.wrote_files && self.ws.root == root {
+                    if outcome.wrote_files && self.ws.target() == ws_target {
                         self.refresh_workspace(window, cx);
                     }
-                    let _ = chat::save_store(&self.chat);
+                    self.record_turn_context(&conversation_id, &turn_stats);
+                    self.mark_chat_dirty(cx);
                     cx.notify();
                     return;
                 }
 
                 let wrote_files = outcome.wrote_files;
-                let patches = if wrote_files {
-                    let status = git::status(&root);
-                    patches_from_status(&root, &status)
+                // Remote targets compute the change summary with the background
+                // refresh below: doing it here would run one SSH `git diff` per
+                // changed file on the UI thread.
+                let patches = if wrote_files && !ws_target.is_remote() {
+                    let status = ws_target.git_status();
+                    patches_from_status(&ws_target, &status)
                 } else {
                     Vec::new()
                 };
@@ -2166,16 +3383,30 @@ impl App {
                         }
                     }
                 }
-                let _ = chat::save_store(&self.chat);
-                if wrote_files && self.ws.root == root {
-                    self.refresh_workspace(window, cx);
+                // The reply is complete: flag a green dot unless the user is
+                // watching this conversation right now.
+                self.flag_finished_conversation(&conversation_id);
+                self.record_turn_context(&conversation_id, &turn_stats);
+                self.mark_chat_dirty(cx);
+                if wrote_files && self.ws.target() == ws_target {
+                    if ws_target.is_remote() {
+                        // Refresh off the UI thread and hand the change summary
+                        // to the reply that just wrote files.
+                        self.spawn_remote_refresh(Some(conversation_id.clone()), window, cx);
+                    } else {
+                        self.refresh_workspace(window, cx);
+                    }
                 }
                 cx.notify();
             }
             Err(err) => {
                 let cancelled = err == crate::model_api::REQUEST_CANCELLED;
                 let text = if cancelled {
-                    crate::i18n::tr("已停止生成。", "Generation stopped.").to_string()
+                    crate::i18n::tr(
+                        "已停止生成。继续发送消息时会接着处理这条需求。",
+                        "Generation stopped. The next message will continue this request.",
+                    )
+                    .to_string()
                 } else {
                     crate::trf!(
                         "调用模型失败：{err}",
@@ -2195,11 +3426,18 @@ impl App {
                                 "",
                                 replace_target == Some(index),
                             );
+                            // A cancelled turn is not an answer either: the
+                            // request stays pending for the next message.
+                            msg.interrupted = cancelled;
                             conv.updated_at = chat::now_ms();
                             error_index = Some(index);
                         }
                         _ => {
-                            let mut msg = AiMessage::ai(text);
+                            let mut msg = if cancelled {
+                                AiMessage::ai_interrupted(text)
+                            } else {
+                                AiMessage::ai(text)
+                            };
                             append_rounds(&mut msg, rounds, "");
                             conv.messages.push(msg);
                             conv.updated_at = chat::now_ms();
@@ -2239,10 +3477,27 @@ impl App {
                         self.schedule_retry_countdown(conversation_id.clone(), window, cx);
                     }
                 }
-                let _ = chat::save_store(&self.chat);
+                self.record_turn_context(&conversation_id, &turn_stats);
+                self.mark_chat_dirty(cx);
                 cx.notify();
             }
         }
+    }
+
+    /// Store the context split reported by the turn that just finished, keyed
+    /// to the conversation's current message count, plus how many earlier
+    /// messages the turn had to summarize away or drop to fit the model window
+    /// (so the composer can warn that the context was insufficient).
+    fn record_turn_context(&mut self, conversation_id: &str, stats: &TurnStats) {
+        let Some(conv) = self.chat.conversation_mut(conversation_id) else {
+            return;
+        };
+        if let Some(estimate) = stats.context {
+            conv.stats.last_breakdown = estimate.breakdown;
+            conv.stats.last_message_count = conv.messages.len();
+        }
+        conv.stats.last_summarized = stats.summarized;
+        conv.stats.last_dropped = stats.dropped;
     }
 
     /// Retry the failed model call of the active conversation right away.
@@ -2251,7 +3506,32 @@ impl App {
             return;
         };
         if !self.chat_retry.contains_key(&conversation_id) {
-            return;
+            // The retry state lives in memory only. After a restart (or any
+            // reload from disk) the failed reply is still there but its state
+            // is gone, so rebuild one from the error text and keep the button
+            // working.
+            let failed_index = self
+                .chat
+                .conversation(&conversation_id)
+                .and_then(|conv| {
+                    let last = conv.messages.last()?;
+                    (last.role == Role::Ai && is_model_error_text(&last.text))
+                        .then(|| conv.messages.len() - 1)
+                });
+            let Some(message_index) = failed_index else {
+                return;
+            };
+            self.chat_retry.insert(
+                conversation_id.clone(),
+                RetryState {
+                    message_index,
+                    // Automatic retries are already spent; the manual button
+                    // stays available from here on.
+                    auto_attempts: AUTO_RETRY_MAX,
+                    seconds_left: None,
+                    timer_id: 0,
+                },
+            );
         }
         self.start_retry(&conversation_id, window, cx);
         cx.notify();
@@ -2314,6 +3594,42 @@ impl App {
 
     /// Re-run the failed turn behind a retryable error message, reusing its
     /// message slot so the retried answer replaces the error text.
+    /// Resolve a project key (local path or `ssh://host/dir`) to a workspace
+    /// target, rebuilding the remote connection from saved prefs + credentials.
+    pub fn target_for_project_key(&self, key: &str) -> Option<WorkspaceTarget> {
+        if let Some(project) = self.chat.projects.iter().find(|p| p.path == key) {
+            if let Some(remote) = &project.remote {
+                return self.remote_target_for(&remote.host_name, &remote.dir);
+            }
+        }
+        // Keys of absolute remote directories can be rebuilt without the chat
+        // store (needed to restore a remote workspace at startup).
+        if let Some((host_name, dir)) = parse_remote_project_key(key) {
+            return self.remote_target_for(&host_name, &dir);
+        }
+        if key.starts_with("ssh://") {
+            return None;
+        }
+        Some(WorkspaceTarget::Local(PathBuf::from(key)))
+    }
+
+    /// Build a remote target from a saved host name + remote directory.
+    fn remote_target_for(&self, host_name: &str, dir: &str) -> Option<WorkspaceTarget> {
+        let host = self
+            .prefs
+            .hosts
+            .iter()
+            .find(|h| h.name == host_name)
+            .cloned()?;
+        let password = crate::credentials::read_ssh_password(&host.name);
+        Some(WorkspaceTarget::Remote(RemoteTarget {
+            host_name: host.name.clone(),
+            host,
+            dir: dir.to_string(),
+            password,
+        }))
+    }
+
     fn start_retry(
         &mut self,
         conversation_id: &str,
@@ -2328,11 +3644,7 @@ impl App {
             return;
         };
         let message_index = state.message_index;
-        let config = self
-            .prefs
-            .active_model_config()
-            .cloned()
-            .filter(model_ready);
+        let config = self.model_config_for_conversation(&conversation_id);
         let Some(config) = config else {
             self.chat_retry.remove(conversation_id);
             self.dev_notice = Some(
@@ -2345,11 +3657,12 @@ impl App {
             cx.notify();
             return;
         };
-        let root = self
+        let target = self
             .chat
             .find_conversation_project(conversation_id)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.ws.root.clone());
+            .and_then(|key| self.target_for_project_key(&key))
+            .unwrap_or_else(|| self.ws.target());
+        let project_context = self.project_prompt_context(conversation_id);
         let (permission, mode, messages) = {
             let Some(conv) = self.chat.conversation_mut(conversation_id) else {
                 self.chat_retry.remove(conversation_id);
@@ -2368,7 +3681,13 @@ impl App {
             let mode = conv.mode;
             // Leave the failed error message out of the history so the model
             // does not see its own error text as an assistant reply.
-            let messages = build_agent_messages_excluding(conv, &config, &root, Some(message_index));
+            let messages =
+                build_agent_messages_excluding(
+                    conv,
+                    &target.display_root(),
+                    Some(message_index),
+                    &project_context,
+                );
             (permission, mode, messages)
         };
         if let Some(state) = self.chat_retry.get_mut(conversation_id) {
@@ -2376,25 +3695,33 @@ impl App {
             state.seconds_left = None;
             state.timer_id = 0;
         }
-        let _ = chat::save_store(&self.chat);
+        self.mark_chat_dirty(cx);
         self.chat_other_target = None;
         self.chat_tray = None;
         self.dev_notice = None;
         let config_for_task = config.clone();
-        let root_for_task = root.clone();
+        let target_for_task = target.clone();
         let live = self.live_permission(conversation_id, permission);
         live.set(permission);
         self.launch_agent_turn(
             conversation_id.to_string(),
             config,
-            root,
+            target,
             permission,
             mode,
             Some(message_index),
             move |cancel, progress| {
+                let tools = crate::agent::agent_tool_definitions(live.get(), mode);
+                let messages = crate::agent::compact_messages_if_needed(
+                    &config_for_task,
+                    messages,
+                    &tools,
+                    cancel,
+                    progress,
+                );
                 crate::agent::run_with_live_permission(
                     &config_for_task,
-                    &root_for_task,
+                    &target_for_task,
                     live,
                     mode,
                     messages,
@@ -2459,7 +3786,7 @@ impl App {
             }
             conv.updated_at = now;
         }
-        let _ = chat::save_store(&self.chat);
+        self.mark_chat_dirty(cx);
         self.chat_other_target = None;
         self.continue_agent_turn(pending, decision, window, cx);
         true
@@ -2472,6 +3799,32 @@ impl App {
             .update(cx, |state, cx| state.set_value(value, window, cx));
         self.ws.ai_input.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
+    }
+
+    /// Point the composer at the draft of the conversation that is now active,
+    /// stashing the text typed for the conversation being left. Every path that
+    /// changes `chat.active_conversation` calls this, so a half-written message
+    /// stays with its own chat instead of leaking into the next one. Unsent
+    /// drafts live in memory only; nothing is written to the chat store.
+    pub fn sync_chat_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.chat.active_conversation.clone();
+        if self.chat_draft_owner == active {
+            return;
+        }
+        let typed = self.ws.ai_input.read(cx).value().to_string();
+        let draft = swap_composer_draft(
+            &mut self.chat_drafts,
+            &mut self.chat_draft_owner,
+            active,
+            &typed,
+        );
+        let caret = draft_caret_position(&draft);
+        self.ws.ai_input.update(cx, |state, cx| {
+            state.set_value(draft, window, cx);
+            if let Some(caret) = caret {
+                state.set_cursor_position(caret, window, cx);
+            }
+        });
     }
 
     /// Put keyboard focus on the chat composer so its blinking caret is
@@ -2504,7 +3857,7 @@ impl App {
             conv.permission = mode;
             conv.updated_at = now;
         }
-        let _ = chat::save_store(&self.chat);
+        self.mark_chat_dirty(cx);
         self.chat_tray = None;
         if let Some(conversation_id) = conversation_id {
             // The running turn reads this handle before every tool call, so the
@@ -2541,7 +3894,7 @@ impl App {
                     if let Some(conv) = self.chat.conversation_mut(&conversation_id) {
                         conv.resolve_pending_confirmations(mode.label());
                     }
-                    let _ = chat::save_store(&self.chat);
+                    self.mark_chat_dirty(cx);
                     self.continue_agent_turn(
                         pending,
                         crate::agent::PendingDecision::Recheck,
@@ -2562,6 +3915,7 @@ impl App {
                     pending.message_index,
                     &answer,
                     false,
+                    cx,
                 );
                 self.continue_question_turn(pending, &answer, window, cx);
                 resumed = true;
@@ -2571,7 +3925,7 @@ impl App {
             if !resumed && mode != PermissionMode::Ask && !has_pending_question {
                 if let Some(conv) = self.chat.conversation_mut(&conversation_id) {
                     if conv.resolve_pending_confirmations(mode.label()) {
-                        let _ = chat::save_store(&self.chat);
+                        self.mark_chat_dirty(cx);
                     }
                 }
             }
@@ -2584,7 +3938,7 @@ impl App {
         if let Some(conv) = self.active_conversation_mut() {
             conv.mode = mode;
             conv.updated_at = now;
-            let _ = chat::save_store(&self.chat);
+            self.mark_chat_dirty(cx);
         }
         self.chat_tray = None;
         cx.notify();
@@ -2652,6 +4006,7 @@ impl App {
                 target.message_index,
                 &text,
                 true,
+                cx,
             );
             self.continue_question_turn(pending, &text, window, cx);
             cx.notify();
@@ -2665,7 +4020,7 @@ impl App {
         ) {
             Ok(()) => {
                 self.chat_other_target = None;
-                let _ = chat::save_store(&self.chat);
+                self.mark_chat_dirty(cx);
                 self.start_model_turn_for_conversation(target.conversation_id, window, cx);
             }
             Err(err) => {
@@ -2705,7 +4060,7 @@ impl App {
             return;
         }
         if let Some(pending) = self.take_matching_question(&conversation_id, message_index) {
-            self.record_confirmation_answer(&conversation_id, message_index, &answer, false);
+            self.record_confirmation_answer(&conversation_id, message_index, &answer, false, cx);
             self.continue_question_turn(pending, &answer, window, cx);
             cx.notify();
             return;
@@ -2713,7 +4068,7 @@ impl App {
         match self.resolve_legacy_confirmation(&conversation_id, message_index, &answer, false) {
             Ok(()) => {
                 self.chat_other_target = None;
-                let _ = chat::save_store(&self.chat);
+                self.mark_chat_dirty(cx);
                 self.start_model_turn_for_conversation(conversation_id, window, cx);
             }
             Err(err) => {
@@ -2721,6 +4076,18 @@ impl App {
             }
         }
         cx.notify();
+    }
+
+    /// Message a confirmation continuation merges into: the reply that holds
+    /// the confirmation card, but only while it is still the last message of
+    /// the conversation. A custom "其他" answer appends a user message after
+    /// that reply, so the continuation has to start a new reply after it —
+    /// otherwise the answer would end up below the whole continuation once the
+    /// turn finishes.
+    fn continuation_target(&self, conversation_id: &str, message_index: usize) -> Option<usize> {
+        self.chat
+            .conversation(conversation_id)
+            .and_then(|conv| continuation_target_index(&conv.messages, message_index))
     }
 
     fn take_matching_question(
@@ -2746,6 +4113,7 @@ impl App {
         message_index: usize,
         answer: &str,
         custom: bool,
+        cx: &mut Context<Self>,
     ) {
         let now = chat::now_ms();
         if let Some(conv) = self.chat.conversation_mut(conversation_id) {
@@ -2769,7 +4137,7 @@ impl App {
         }) {
             self.chat_other_target = None;
         }
-        let _ = chat::save_store(&self.chat);
+        self.mark_chat_dirty(cx);
     }
 
     /// Resolve a confirmation card from an older version that has no pending
@@ -2830,11 +4198,7 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let config = self
-            .prefs
-            .active_model_config()
-            .cloned()
-            .filter(model_ready);
+        let config = self.model_config_for_conversation(&conversation_id);
         let Some(config) = config else {
             if let Some(conv) = self.chat.conversation_mut(&conversation_id) {
                 conv.messages.push(AiMessage::ai(crate::i18n::tr(
@@ -2843,7 +4207,7 @@ impl App {
                 )));
                 conv.updated_at = chat::now_ms();
             }
-            let _ = chat::save_store(&self.chat);
+            self.mark_chat_dirty(cx);
             self.dev_notice = Some(
                 crate::i18n::tr(
                     "尚未配置可用的大模型 API（设置 → 大模型 API）。",
@@ -2865,8 +4229,9 @@ impl App {
             cx.notify();
             return;
         }
-        let root = self.ws.root.clone();
+        let target = self.ws.target();
         self.chat_retry.remove(&conversation_id);
+        let project_context = self.project_prompt_context(&conversation_id);
         let (permission, mode, messages) = {
             let Some(conv) = self.chat.conversation_mut(&conversation_id) else {
                 return;
@@ -2874,17 +4239,17 @@ impl App {
             conv.updated_at = chat::now_ms();
             let permission = conv.permission;
             let mode = conv.mode;
-            let messages = build_agent_messages(conv, &config, &root);
+            let messages = build_agent_messages(conv, &target.display_root(), &project_context);
             (permission, mode, messages)
         };
         self.chat_other_target = None;
         self.chat_tray = None;
         self.dev_notice = None;
-        let _ = chat::save_store(&self.chat);
+        self.mark_chat_dirty(cx);
         self.start_agent_turn(
             conversation_id,
             config,
-            root,
+            target,
             permission,
             mode,
             messages,
@@ -2903,18 +4268,22 @@ impl App {
         let welcome = vec![AiMessage::ai(
             crate::i18n::tr("新对话已创建。描述你想做的修改；需求不明确时我会先向你确认。", "New chat created. Describe the changes you want; if anything is ambiguous I will confirm with you first."),
         )];
+        let (permission, mode) = self.project_chat_defaults(project_index);
         let id = self.chat.create_conversation(
             project_index,
             crate::i18n::tr("新对话", "New Chat"),
-            PermissionMode::default(),
-            ChatMode::default(),
+            permission,
+            mode,
             welcome,
             now,
         );
         self.chat.set_active_conversation(&id);
+        // A brand-new chat starts with an empty composer; whatever was typed
+        // for the previous chat stays with that chat.
+        self.sync_chat_draft(window, cx);
         self.chat_other_target = None;
         self.chat_tray = None;
-        let _ = chat::save_store(&self.chat);
+        self.mark_chat_dirty(cx);
         self.dev_tab = DevTab::Workbench;
         self.activity = Activity::Chat;
         self.focus_chat_input(window, cx);
@@ -2929,18 +4298,9 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current_key = chat::canonical_key(&self.ws.root);
-        if path != current_key {
-            let dir = PathBuf::from(path);
-            if !dir.is_dir() {
-                self.dev_notice = Some(crate::trf!(
-                    "工作目录不存在：{path}",
-                    "Working directory does not exist: {path}"
-                ));
-                cx.notify();
-                return;
-            }
-            self.switch_workspace(dir, window, cx);
+        let current_key = self.ws.target().project_key();
+        if path != current_key && !self.switch_to_project_key(path, window, cx) {
+            return;
         }
         // The new conversation must be visible right away.
         self.chat_collapsed.remove(path);
@@ -2957,32 +4317,606 @@ impl App {
         let Some(project_path) = self.chat.find_conversation_project(conversation_id) else {
             return;
         };
-        let current_key = chat::canonical_key(&self.ws.root);
-        if project_path != current_key {
-            let dir = PathBuf::from(&project_path);
-            let is_dir = dir.is_dir();
-            if !is_dir {
-                self.dev_notice = Some(crate::trf!("工作目录不存在：{project_path}", "Working directory does not exist: {project_path}"));
-                cx.notify();
-                return;
-            }
-            self.switch_workspace(dir, window, cx);
+        let current_key = self.ws.target().project_key();
+        if project_path != current_key && !self.switch_to_project_key(&project_path, window, cx) {
+            return;
         }
+        // A chat picked from search can sit past the preview limit: expand its
+        // group so the selected row is actually on screen.
+        let hidden_by_preview = self
+            .chat
+            .projects
+            .iter()
+            .find(|p| p.path == project_path)
+            .and_then(|p| p.conversation_rank(conversation_id))
+            .is_some_and(chat::rank_is_hidden_by_preview);
         if self.chat.set_active_conversation(conversation_id) {
+            if hidden_by_preview {
+                self.chat_expanded.insert(project_path.clone());
+            }
             self.active_project = project_path;
             self.chat_other_target = None;
+            // The inline editor belongs to the conversation it was opened in.
+            self.chat_edit = None;
             self.chat_tray = None;
-            let _ = chat::save_store(&self.chat);
+            self.chat_find_index = 0;
+            // Opening the conversation clears its "finished reply" dot.
+            self.chat.mark_conversation_read(conversation_id);
+            if self.chat_search_project_only {
+                self.refresh_chat_search();
+            }
+            self.mark_chat_dirty(cx);
             self.dev_tab = DevTab::Workbench;
             self.activity = Activity::Chat;
         }
+        // The composer follows the conversation: its own draft (or an empty box)
+        // replaces whatever was typed for the chat we just left.
+        self.sync_chat_draft(window, cx);
         self.focus_chat_input(window, cx);
     }
 
     pub fn toggle_project_group(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.project_menu = None;
         if !self.chat_collapsed.remove(path) {
             self.chat_collapsed.insert(path.to_string());
+            // Collapsing the whole group resets it to the default preview:
+            // re-opening the project shows the newest chats again.
+            self.chat_expanded.remove(path);
         }
+        cx.notify();
+    }
+
+    /// Show every conversation of a project group ("更多") or go back to the
+    /// default preview of [`chat::CONVERSATION_PREVIEW_LIMIT`] chats ("收起").
+    pub fn set_conversation_group_expanded(
+        &mut self,
+        path: &str,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_menu = None;
+        let changed = if expanded {
+            self.chat_expanded.insert(path.to_string())
+        } else {
+            self.chat_expanded.remove(path)
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Conversation content search (sidebar) + in-chat find bar
+    // ---------------------------------------------------------------------
+
+    /// Recompute the sidebar search hits for the current query and scope.
+    pub fn refresh_chat_search(&mut self) {
+        if self.chat_search_query.trim().is_empty() {
+            self.chat_search_hits.clear();
+            return;
+        }
+        let scope = if self.chat_search_project_only {
+            Some(self.active_project.as_str())
+        } else {
+            None
+        };
+        self.chat_search_hits =
+            chat::search_conversations(&self.chat.projects, &self.chat_search_query, scope, 60);
+    }
+
+    pub fn set_chat_search_query(&mut self, query: String, cx: &mut Context<Self>) {
+        self.chat_search_query = query;
+        self.refresh_chat_search();
+        cx.notify();
+    }
+
+    /// Switch the sidebar search between "this project" and "all projects".
+    pub fn toggle_chat_search_scope(&mut self, cx: &mut Context<Self>) {
+        self.chat_search_project_only = !self.chat_search_project_only;
+        self.refresh_chat_search();
+        cx.notify();
+    }
+
+    pub fn clear_chat_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_search_query.clear();
+        self.chat_search_hits.clear();
+        set_input(&self.chat_search_input, "", window, cx);
+        cx.notify();
+    }
+
+    /// Open a sidebar search hit: select its conversation and highlight the
+    /// same term inside it with the find bar.
+    pub fn open_chat_search_hit(
+        &mut self,
+        conversation_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_conversation(conversation_id, window, cx);
+        let query = self.chat_search_query.clone();
+        if query.trim().is_empty() {
+            return;
+        }
+        self.chat_find_open = true;
+        self.chat_find_query = query.clone();
+        self.chat_find_index = 0;
+        set_input(&self.chat_find_input, &query, window, cx);
+        self.release_chat_scroll();
+        cx.notify();
+    }
+
+    /// Jumping to a match must not be pulled back to the bottom by the
+    /// streaming auto-scroll pin of the message list.
+    fn release_chat_scroll(&self) {
+        if let Some(conv_id) = self.chat.active_conversation.clone() {
+            crate::chat_live::release_scroll(&format!("{conv_id}:page"));
+        }
+    }
+
+    pub fn toggle_chat_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_find_open = !self.chat_find_open;
+        if self.chat_find_open {
+            self.chat_find_input
+                .update(cx, |state, cx| state.focus(window, cx));
+        } else {
+            self.chat_find_query.clear();
+            self.chat_find_index = 0;
+            set_input(&self.chat_find_input, "", window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_chat_find_query(&mut self, query: String, cx: &mut Context<Self>) {
+        self.chat_find_query = query;
+        self.chat_find_index = 0;
+        if !self.chat_find_query.trim().is_empty() {
+            self.release_chat_scroll();
+        }
+        cx.notify();
+    }
+
+    /// Number of matches of the in-chat find bar in the active conversation.
+    pub fn chat_find_total(&self) -> usize {
+        if self.chat_find_query.trim().is_empty() {
+            return 0;
+        }
+        self.active_conversation()
+            .map(|conv| {
+                chat::conversation_find_matches(&conv.messages, &self.chat_find_query).len()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Move the in-chat find bar to the next / previous match (wraps around).
+    pub fn step_chat_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let total = self.chat_find_total();
+        if total == 0 {
+            self.chat_find_index = 0;
+        } else {
+            // The stored index can be stale after the query or the conversation
+            // changed, so clamp it to the current match list first.
+            let current = self.chat_find_index.min(total - 1);
+            self.chat_find_index = if forward {
+                (current + 1) % total
+            } else {
+                (current + total - 1) % total
+            };
+        }
+        self.release_chat_scroll();
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------------
+    // Conversation deletion
+    // ---------------------------------------------------------------------
+
+    /// Sidebar "删除对话": ask for confirmation before dropping the record.
+    pub fn request_delete_conversation(
+        &mut self,
+        conversation_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.conversation_delete_confirm = Some(conversation_id.to_string());
+        cx.notify();
+    }
+
+    pub fn cancel_delete_conversation(&mut self, cx: &mut Context<Self>) {
+        self.conversation_delete_confirm = None;
+        cx.notify();
+    }
+
+    /// Delete one conversation: its messages and the related caches are
+    /// dropped, while the project and the files on disk stay untouched. The
+    /// active conversation falls back to the newest chat of the same project.
+    pub fn delete_conversation(
+        &mut self,
+        conversation_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.conversation_delete_confirm = None;
+        let title = self
+            .chat
+            .conversation(conversation_id)
+            .map(|conv| conv.title.clone())
+            .unwrap_or_default();
+        // Stop a reply that is still streaming for the deleted chat.
+        if let Some(cancel) = self.chat_cancel.remove(conversation_id) {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        if self.chat.remove_conversation(conversation_id).is_none() {
+            return;
+        }
+        self.chat_live.remove(conversation_id);
+        self.chat_status.remove(conversation_id);
+        self.chat_responding.remove(conversation_id);
+        self.chat_retry.remove(conversation_id);
+        self.chat_permission.remove(conversation_id);
+        self.chat_turn.remove(conversation_id);
+        self.chat_turn_message.remove(conversation_id);
+        // The deleted chat's unsent draft goes with it.
+        self.chat_drafts.remove(conversation_id);
+        if self.chat_draft_owner.as_deref() == Some(conversation_id) {
+            // Deleting the chat the composer belongs to drops its text too,
+            // instead of carrying it over into the chat that becomes active.
+            self.chat_draft_owner = None;
+            self.ws
+                .ai_input
+                .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        }
+        if self
+            .chat_other_target
+            .as_ref()
+            .is_some_and(|target| target.conversation_id == conversation_id)
+        {
+            self.chat_other_target = None;
+        }
+        if self
+            .chat_edit
+            .as_ref()
+            .is_some_and(|target| target.conversation_id == conversation_id)
+        {
+            self.chat_edit = None;
+        }
+        self.chat_find_index = 0;
+        self.refresh_chat_search();
+        // The active conversation falls back to the newest chat of the project;
+        // the composer follows it.
+        self.sync_chat_draft(window, cx);
+        self.mark_chat_dirty(cx);
+        self.dev_notice = Some(crate::trf!(
+            "已删除对话「{title}」",
+            "Deleted chat \"{title}\""
+        ));
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------------
+    // Project detail page + project menu actions
+    // ---------------------------------------------------------------------
+
+    /// Default permission / chat mode for a new conversation in a project,
+    /// taken from the project's AI team configuration when it is set.
+    fn project_chat_defaults(&self, project_index: usize) -> (PermissionMode, ChatMode) {
+        self.chat
+            .projects
+            .get(project_index)
+            .map(|project| {
+                (
+                    project.team.permission.unwrap_or_default(),
+                    project.team.mode.unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    /// Prompt fragment of the project that owns a conversation (its memory and
+    /// AI team). Empty when the conversation has no project or nothing is set.
+    fn project_prompt_context(&self, conversation_id: &str) -> String {
+        self.chat
+            .find_conversation_project(conversation_id)
+            .and_then(|key| self.chat.projects.iter().find(|p| p.path == key))
+            .map(|project| project.prompt_context())
+            .unwrap_or_default()
+    }
+
+    /// Model configuration used for a conversation: the project's own model
+    /// choice when it has one, otherwise the globally active model. `None`
+    /// when the chosen model cannot actually be called.
+    fn model_config_for_conversation(&self, conversation_id: &str) -> Option<ModelConfig> {
+        if let Some(key) = self.chat.find_conversation_project(conversation_id) {
+            if let Some(project) = self.chat.projects.iter().find(|p| p.path == key) {
+                let id = project.team.model_id.trim();
+                if !id.is_empty() {
+                    if let Some(model) = self.prefs.models.iter().find(|m| m.id == id) {
+                        return Some(model.clone()).filter(model_ready);
+                    }
+                }
+            }
+        }
+        self.prefs
+            .active_model_config()
+            .cloned()
+            .filter(model_ready)
+    }
+
+    /// Open the project detail page (AI team / memory / files / artifacts).
+    pub fn open_project_detail(
+        &mut self,
+        path: &str,
+        tab: ProjectTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_menu = None;
+        let memory = self
+            .chat
+            .projects
+            .iter()
+            .find(|p| p.path == path)
+            .map(|p| p.memory.clone())
+            .unwrap_or_default();
+        self.project_memory_input
+            .update(cx, |state, cx| state.set_value(memory, window, cx));
+        self.project_detail = Some(ProjectDetail {
+            path: path.to_string(),
+            tab,
+            artifacts: Vec::new(),
+            artifacts_error: None,
+            artifacts_loaded: false,
+            config_files: Vec::new(),
+        });
+        self.dev_tab = DevTab::Project;
+        self.refresh_project_detail();
+        cx.notify();
+    }
+
+    /// Re-scan the artifacts directory and the config files of the open
+    /// project. Cheap enough to call on every tab switch.
+    pub fn refresh_project_detail(&mut self) {
+        let Some(detail) = self.project_detail.as_ref() else {
+            return;
+        };
+        let path = detail.path.clone();
+        let artifacts_dir = prefs::project_artifacts_dir(&path);
+        let (artifacts, artifacts_error) = scan_artifacts_dir(&artifacts_dir);
+        let config_files = project_config_files(&path);
+        if let Some(state) = self.project_detail.as_mut() {
+            state.artifacts = artifacts;
+            state.artifacts_error = artifacts_error;
+            state.artifacts_loaded = true;
+            state.config_files = config_files;
+        }
+    }
+
+    pub fn set_project_tab(&mut self, tab: ProjectTab, cx: &mut Context<Self>) {
+        if let Some(detail) = self.project_detail.as_mut() {
+            detail.tab = tab;
+        }
+        self.refresh_project_detail();
+        cx.notify();
+    }
+
+    /// Leave the project detail page (back to the chat / workbench).
+    pub fn close_project_detail(&mut self, cx: &mut Context<Self>) {
+        self.project_detail = None;
+        if self.dev_tab == DevTab::Project {
+            self.dev_tab = DevTab::Workbench;
+        }
+        cx.notify();
+    }
+
+    /// Sidebar "浏览文件": open the project in the code workbench explorer.
+    pub fn browse_project_files(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_menu = None;
+        let current_key = self.ws.target().project_key();
+        if path != current_key && !self.switch_to_project_key(path, window, cx) {
+            return;
+        }
+        self.dev_tab = DevTab::Workbench;
+        self.activity = Activity::Code;
+        cx.notify();
+    }
+
+    /// Sidebar "打开终端": switch to the project and land in a terminal that is
+    /// already sitting in the project's working directory.
+    pub fn open_project_terminal(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_menu = None;
+        let current_key = self.ws.target().project_key();
+        if path != current_key && !self.switch_to_project_key(path, window, cx) {
+            return;
+        }
+        self.dev_tab = DevTab::Workbench;
+        self.activity = Activity::Code;
+        self.ws.term_tab = TermTab::Terminal;
+        // Every command runs with the workspace root as its working directory,
+        // so show the automatic `cd` instead of leaving the terminal blank.
+        let dir = self.ws.target().display_root();
+        self.ws
+            .term_lines
+            .push(TermLine::new(format!("$ cd {dir}"), LineKind::Prompt));
+        self.ws
+            .term_input
+            .update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Open one file of a project in the code workbench editor (used by the
+    /// file configuration list on the project detail page).
+    pub fn open_project_file(
+        &mut self,
+        path: &str,
+        rel: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_key = self.ws.target().project_key();
+        if path != current_key && !self.switch_to_project_key(path, window, cx) {
+            return;
+        }
+        self.dev_tab = DevTab::Workbench;
+        self.activity = Activity::Code;
+        self.open_file(rel, window, cx);
+        cx.notify();
+    }
+
+    /// Sidebar "查看产物": project detail page on the artifacts tab.
+    pub fn open_project_artifacts(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_project_detail(path, ProjectTab::Artifacts, window, cx);
+    }
+
+    /// Sidebar "删除项目": ask for confirmation before dropping the history.
+    pub fn request_delete_project(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.project_menu = None;
+        self.project_delete_confirm = Some(path.to_string());
+        cx.notify();
+    }
+
+    pub fn cancel_delete_project(&mut self, cx: &mut Context<Self>) {
+        self.project_delete_confirm = None;
+        cx.notify();
+    }
+
+    /// Delete a project: its conversation history and related caches are
+    /// dropped, while the files on disk are left untouched.
+    pub fn delete_project(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_delete_confirm = None;
+        self.project_menu = None;
+        let removed = self.chat.remove_project(path);
+        for id in &removed {
+            self.chat_live.remove(id);
+            self.chat_status.remove(id);
+            self.chat_responding.remove(id);
+            self.chat_retry.remove(id);
+            self.chat_cancel.remove(id);
+            self.chat_permission.remove(id);
+            self.chat_turn.remove(id);
+            self.chat_turn_message.remove(id);
+            // Unsent drafts of the dropped chats are dropped with them.
+            self.chat_drafts.remove(id);
+            if self.chat_draft_owner.as_deref() == Some(id.as_str()) {
+                // The composer belonged to a chat that no longer exists: its
+                // text must not follow us into another conversation.
+                self.chat_draft_owner = None;
+                self.ws
+                    .ai_input
+                    .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+            }
+        }
+        self.chat_collapsed.remove(path);
+        self.chat_expanded.remove(path);
+        if self.project_detail.as_ref().is_some_and(|d| d.path == path) {
+            self.project_detail = None;
+            if self.dev_tab == DevTab::Project {
+                self.dev_tab = DevTab::Workbench;
+            }
+        }
+        if self.active_project == path {
+            self.active_project = self
+                .chat
+                .projects
+                .iter()
+                .max_by_key(|p| p.last_opened_at)
+                .map(|p| p.path.clone())
+                .unwrap_or_default();
+        }
+        // Dropping the active chat moves the selection elsewhere; the composer
+        // shows the draft of whichever conversation ends up active.
+        self.sync_chat_draft(window, cx);
+        self.mark_chat_dirty(cx);
+        self.refresh_chat_search();
+        self.dev_notice = Some(crate::trf!(
+            "已删除项目「{path}」的对话记录（文件未被删除）",
+            "Deleted the chat history of \"{path}\" (files were kept)"
+        ));
+        cx.notify();
+    }
+
+    /// Persist the project memory text edited on the detail page.
+    pub fn save_project_memory(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.project_memory_input.read(cx).value().to_string();
+        if let Some(project) = self.chat.project_mut(path) {
+            project.memory = text;
+        }
+        self.mark_chat_dirty(cx);
+        self.dev_notice = Some(
+            crate::i18n::tr("已保存项目记忆", "Project memory saved").to_string(),
+        );
+        let _ = window;
+        cx.notify();
+    }
+
+    /// Model chosen for a project (`""` = follow the global active model).
+    pub fn set_project_model(&mut self, path: &str, model_id: &str, cx: &mut Context<Self>) {
+        if let Some(project) = self.chat.project_mut(path) {
+            project.team.model_id = model_id.to_string();
+        }
+        self.mark_chat_dirty(cx);
+        cx.notify();
+    }
+
+    pub fn set_project_permission(
+        &mut self,
+        path: &str,
+        permission: Option<PermissionMode>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(project) = self.chat.project_mut(path) {
+            project.team.permission = permission;
+        }
+        self.mark_chat_dirty(cx);
+        cx.notify();
+    }
+
+    pub fn set_project_chat_mode(
+        &mut self,
+        path: &str,
+        mode: Option<ChatMode>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(project) = self.chat.project_mut(path) {
+            project.team.mode = mode;
+        }
+        self.mark_chat_dirty(cx);
+        cx.notify();
+    }
+
+    /// Turn one AI team member on or off for a project.
+    pub fn toggle_project_member(
+        &mut self,
+        path: &str,
+        member_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(project) = self.chat.project_mut(path) {
+            match project.team.members.iter().position(|m| m == member_id) {
+                Some(index) => {
+                    project.team.members.remove(index);
+                }
+                None => project.team.members.push(member_id.to_string()),
+            }
+        }
+        self.mark_chat_dirty(cx);
         cx.notify();
     }
 
@@ -2996,9 +4930,202 @@ impl App {
         self.avatar_menu_open = false;
         self.more_menu_open = false;
         self.mode_menu_open = false;
+        self.reset_open_dir_browse();
         set_input(&self.open_dir_input, "", window, cx);
         self.open_dir_input
             .update(cx, |state, cx| state.focus(window, cx));
+        // Reopening the modal in remote mode lists the default host right away
+        // instead of leaving an empty panel with nothing to pick.
+        if self.open_dir_remote {
+            if self.open_dir_host.is_none() {
+                self.open_dir_host = self.prefs.hosts.first().map(|h| h.name.clone());
+            }
+            if self.open_dir_host.is_some() {
+                self.open_dir_browse_remote("", window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Clear remote directory browser state.
+    fn reset_open_dir_browse(&mut self) {
+        self.open_dir_browse_seq = self.open_dir_browse_seq.wrapping_add(1);
+        self.open_dir_browse_entries.clear();
+        self.open_dir_browse_dir.clear();
+        self.open_dir_browse_loading = false;
+        self.open_dir_browse_error = None;
+    }
+
+    /// Toggle the open-dir modal between local and remote (SSH) directories.
+    pub fn open_dir_set_remote(&mut self, remote: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dir_remote = remote;
+        self.open_dir_error = None;
+        if remote && self.open_dir_host.is_none() {
+            self.open_dir_host = self.prefs.hosts.first().map(|h| h.name.clone());
+        }
+        self.reset_open_dir_browse();
+        // Reset the path field: local and remote paths are different kinds.
+        set_input(&self.open_dir_input, "", window, cx);
+        self.open_dir_input
+            .update(cx, |state, cx| state.focus(window, cx));
+        // Switching to remote lists the selected host's default directory at
+        // once, so the user picks from real entries instead of an empty panel.
+        if remote && self.open_dir_host.is_some() {
+            self.open_dir_browse_remote("", window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Select a saved host for the remote open flow.
+    pub fn open_dir_select_host(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dir_host = Some(name.to_string());
+        self.open_dir_error = None;
+        self.reset_open_dir_browse();
+        if let Some(host) = self.prefs.hosts.iter().find(|h| h.name == name) {
+            set_input(&self.open_dir_input, &host.remote_dir, window, cx);
+        }
+        // List the host's saved directory right away (falls back to `~`).
+        self.open_dir_browse_remote("", window, cx);
+        cx.notify();
+    }
+
+    /// Pick a local directory with the native picker and fill the modal input.
+    pub fn open_dir_browse_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dir_error = None;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(crate::i18n::tr("选择工作目录", "Choose working directory").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(dir) = paths.into_iter().next() {
+                        let raw = dir.to_string_lossy().to_string();
+                        set_input(&this.open_dir_input, &raw, window, cx);
+                        this.open_dir_error = None;
+                        cx.notify();
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
+                    this.open_dir_error = Some(crate::trf!(
+                        "无法打开目录选择对话框：{err}",
+                        "Unable to open the directory picker: {err}"
+                    ));
+                    cx.notify();
+                }
+                Err(_) => {}
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// List a remote directory for the open-dir modal browser.
+    pub fn open_dir_browse_remote(
+        &mut self,
+        dir: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host_name) = self.open_dir_host.clone() else {
+            self.open_dir_browse_error = Some(crate::i18n::tr(
+                "请选择一个远程主机",
+                "Please select a remote host",
+            ).to_string());
+            cx.notify();
+            return;
+        };
+        let Some(host) = self.prefs.hosts.iter().find(|h| h.name == host_name).cloned() else {
+            self.open_dir_browse_error = Some(crate::trf!(
+                "找不到远程主机配置：{host_name}",
+                "Remote host config not found: {host_name}"
+            ));
+            cx.notify();
+            return;
+        };
+        let dir = dir.trim().to_string();
+        let dir = if dir.is_empty() {
+            let fallback = host.remote_dir.trim();
+            if fallback.is_empty() {
+                "~".to_string()
+            } else {
+                fallback.to_string()
+            }
+        } else {
+            dir
+        };
+        self.open_dir_browse_seq = self.open_dir_browse_seq.wrapping_add(1);
+        let seq = self.open_dir_browse_seq;
+        self.open_dir_browse_loading = true;
+        self.open_dir_browse_error = None;
+        self.open_dir_browse_dir = dir.clone();
+        let password = crate::credentials::read_ssh_password(&host.name);
+        let host_for_task = host.clone();
+        let dir_for_task = dir.clone();
+        let task = cx.background_spawn(async move {
+            ssh::list_remote_dir_shallow(&host_for_task, password.as_deref(), &dir_for_task)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.open_dir_browse_seq != seq {
+                    return;
+                }
+                this.open_dir_browse_loading = false;
+                match result {
+                    Ok(entries) => {
+                        this.open_dir_browse_entries = browse_items_from_entries(entries);
+                        let dir_now = this.open_dir_browse_dir.clone();
+                        set_input(&this.open_dir_input, &dir_now, window, cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.open_dir_browse_entries.clear();
+                        this.open_dir_browse_error = Some(err);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Enter a remote subdirectory in the modal browser.
+    pub fn open_dir_browse_remote_enter(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = join_remote_path(&self.open_dir_browse_dir, name);
+        self.open_dir_browse_remote(&next, window, cx);
+    }
+
+    /// Go to the parent directory in the modal browser.
+    pub fn open_dir_browse_remote_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = remote_parent_path(&self.open_dir_browse_dir);
+        self.open_dir_browse_remote(&parent, window, cx);
+    }
+
+    /// Jump to the filesystem root in the modal browser (`~` has no parent).
+    pub fn open_dir_browse_remote_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dir_browse_remote("/", window, cx);
+    }
+
+    /// Use the browsed remote directory as the working directory input.
+    pub fn open_dir_browse_remote_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self.open_dir_browse_dir.clone();
+        if !dir.is_empty() {
+            set_input(&self.open_dir_input, &dir, window, cx);
+        }
+        // Close the browser: keeping `open_dir_browse_dir` while clearing the
+        // entries made the panel report "该目录为空" right after picking.
+        self.reset_open_dir_browse();
         cx.notify();
     }
 
@@ -3044,7 +5171,65 @@ impl App {
 
     pub fn submit_open_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.open_dir_input.read(cx).value().to_string();
-        self.open_dir_and_close(&raw, window, cx);
+        if self.open_dir_remote {
+            self.open_remote_dir_and_close(&raw, window, cx);
+        } else {
+            self.open_dir_and_close(&raw, window, cx);
+        }
+    }
+
+    /// Open a remote directory (from the open-dir modal) as a project.
+    pub fn open_remote_dir_and_close(
+        &mut self,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dir = raw.trim().to_string();
+        if dir.is_empty() {
+            self.open_dir_error = Some(crate::i18n::tr(
+                "请输入远程工作目录路径",
+                "Please enter the remote working directory path",
+            ).to_string());
+            cx.notify();
+            return;
+        }
+        let Some(host_name) = self.open_dir_host.clone() else {
+            self.open_dir_error = Some(crate::i18n::tr(
+                "请选择一个远程主机",
+                "Please select a remote host",
+            ).to_string());
+            cx.notify();
+            return;
+        };
+        let Some(host) = self.prefs.hosts.iter().find(|h| h.name == host_name).cloned() else {
+            self.open_dir_error = Some(crate::trf!(
+                "找不到远程主机配置：{host_name}",
+                "Remote host config not found: {host_name}"
+            ));
+            cx.notify();
+            return;
+        };
+        let password = crate::credentials::read_ssh_password(&host.name);
+        let mut host = host;
+        host.remote_dir = dir.clone();
+        let remote = RemoteTarget {
+            host_name: host.name.clone(),
+            host,
+            dir,
+            password,
+        };
+        self.switch_remote_workspace(remote, window, cx);
+        self.open_dir_open = false;
+        self.open_dir_error = None;
+        self.dev_tab = DevTab::Workbench;
+        self.activity = Activity::Chat;
+        self.dev_notice = Some(crate::trf!(
+            "已打开远程工作目录：{}",
+            "Opened remote working directory: {}",
+            self.ws.target().display_root()
+        ));
+        self.focus_chat_input(window, cx);
     }
 
     pub fn open_dir_and_close(
@@ -3053,6 +5238,17 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A remote project key (ssh://host/dir) reopens the remote target.
+        if raw.starts_with("ssh://") {
+            if self.switch_to_project_key(raw, window, cx) {
+                self.open_dir_open = false;
+                self.open_dir_error = None;
+                self.dev_tab = DevTab::Workbench;
+                self.activity = Activity::Chat;
+                self.focus_chat_input(window, cx);
+            }
+            return;
+        }
         let result = chat::normalize_dir(raw);
         match result {
             Ok(dir) => {
@@ -3061,7 +5257,7 @@ impl App {
                 self.open_dir_error = None;
                 self.dev_tab = DevTab::Workbench;
                 self.activity = Activity::Chat;
-                self.dev_notice = Some(crate::trf!("已打开工作目录：{}", "Opened working directory: {}", self.ws.root.display()));
+                self.dev_notice = Some(crate::trf!("已打开工作目录：{}", "Opened working directory: {}", self.ws.target().display_root()));
                 self.focus_chat_input(window, cx);
             }
             Err(err) => {
@@ -3071,32 +5267,80 @@ impl App {
         }
     }
 
+    /// Switch to the project identified by a project key (local path or remote
+    /// `ssh://host/dir`). Returns false when the target can't be resolved.
+    pub fn switch_to_project_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.target_for_project_key(key) else {
+            self.dev_notice = Some(crate::trf!(
+                "找不到项目目标：{key}",
+                "Project target not found: {key}"
+            ));
+            cx.notify();
+            return false;
+        };
+        self.switch_target(target, window, cx);
+        true
+    }
+
     /// Open a working directory as its own project, reusing the project when
     /// the same directory was opened before.
     pub fn switch_workspace(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let key = chat::canonical_key(&dir);
-        let dir = PathBuf::from(&key);
-        let title = workspace::workspace_title(&dir);
+        self.switch_target(WorkspaceTarget::Local(dir), window, cx);
+    }
+
+    /// Open a remote directory as its own project (first-class like local).
+    pub fn switch_remote_workspace(
+        &mut self,
+        remote: RemoteTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_target(WorkspaceTarget::Remote(remote), window, cx);
+    }
+
+    fn switch_target(
+        &mut self,
+        target: WorkspaceTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = target.project_key();
+        let title = target.quick_title();
         let now = chat::now_ms();
-        self.chat.ensure_project(&key, &title, now);
+        match &target {
+            WorkspaceTarget::Remote(remote) => {
+                self.chat.ensure_remote_project(
+                    &key,
+                    &title,
+                    chat::RemoteProjectRef {
+                        host_name: remote.host_name.clone(),
+                        dir: remote.dir.clone(),
+                    },
+                    now,
+                );
+            }
+            WorkspaceTarget::Local(_) => {
+                self.chat.ensure_project(&key, &title, now);
+            }
+        }
         self.active_project = key;
-        self.load_workspace(dir, window, cx);
+        self.load_target(target, window, cx);
         if let Some(id) = self.ensure_active_conversation(window, cx) {
             self.chat.set_active_conversation(&id);
         }
         self.chat_other_target = None;
         self.chat_tray = None;
-        self.prefs.last_workspace = Some(self.ws.root.to_string_lossy().to_string());
+        self.prefs.last_workspace = Some(self.ws.target().project_key());
         let _ = prefs::save_prefs(&self.prefs);
-        let _ = chat::save_store(&self.chat);
+        self.mark_chat_dirty(cx);
         let title = window_title(self);
         window.set_window_title(&title);
         cx.notify();
     }
 
-    fn load_workspace(
+    fn load_target(
         &mut self,
-        root: PathBuf,
+        target: WorkspaceTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3106,20 +5350,20 @@ impl App {
         self.preview_attached_open = false;
         self.dev_notice = None;
 
+        let root = target.root_path();
         self.ws.root = root.clone();
-        self.ws.title = workspace::workspace_title(&root);
+        self.ws.remote = target.remote().cloned();
+        // Cheap title only: the real remote title reads `app.json` over SSH,
+        // which is gathered by the background load below.
+        self.ws.title = target.quick_title();
         self.ws.folder_name = root
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| "workspace".to_string());
 
-        let status = git::status(&root);
-        let statuses = status.status_map();
         let mut expanded = HashSet::new();
         expanded.insert("src".to_string());
-        self.ws.statuses = statuses.clone();
-        self.ws.tree = workspace::scan_tree(&root, &expanded, &statuses);
-        self.ws.expanded = expanded;
+        self.ws.expanded = expanded.clone();
 
         self.ws.tabs.clear();
         self.ws.active_tab = 0;
@@ -3127,19 +5371,81 @@ impl App {
             .editor
             .update(cx, |editor, cx| editor.set_value(String::new(), window, cx));
         self.ws.term_tab = TermTab::Terminal;
-        self.ws.term_lines = vec![
-            TermLine::new(format!("$ cd {}", root.display()), LineKind::Prompt),
-            TermLine::new(crate::trf!("✓ 已打开工作目录 {}", "✓ Opened working directory {}", root.display()), LineKind::Ok),
-            TermLine::new(
-                crate::i18n::tr("▸ 已自动创建/切换项目，AI 对话按项目分组保存", "▸ Project created/switched automatically; AI chats are grouped by project"),
-                LineKind::Dim,
-            ),
-        ];
+        let opened_line = match &target {
+            WorkspaceTarget::Local(p) => {
+                vec![
+                    TermLine::new(format!("$ cd {}", p.display()), LineKind::Prompt),
+                    TermLine::new(
+                        crate::trf!("✓ 已打开工作目录 {}", "✓ Opened working directory {}", p.display()),
+                        LineKind::Ok,
+                    ),
+                ]
+            }
+            WorkspaceTarget::Remote(r) => vec![
+                TermLine::new(format!("$ ssh {}", r.host.endpoint()), LineKind::Prompt),
+                TermLine::new(
+                    crate::trf!(
+                        "✓ 已连接远程工作目录 {}:{}",
+                        "✓ Connected remote working directory {}:{}",
+                        r.host.endpoint(),
+                        r.dir
+                    ),
+                    LineKind::Ok,
+                ),
+            ],
+        };
+        let mut term_lines = opened_line;
+        term_lines.push(TermLine::new(
+            crate::i18n::tr("▸ 已自动创建/切换项目，AI 对话按项目分组保存", "▸ Project created/switched automatically; AI chats are grouped by project"),
+            LineKind::Dim,
+        ));
+        self.ws.term_lines = term_lines;
         self.ws.output_lines = vec![TermLine::new(crate::i18n::tr("等待构建输出…", "Waiting for build output…"), LineKind::Dim)];
         self.ws.problems = vec![crate::i18n::tr("未发现问题", "No issues found").to_string()];
 
-        if let Some(rel) = workspace::first_openable_file(&root) {
-            if let Ok(file) = workspace::read_text_file(&root, &rel) {
+        // A remote target needs a burst of SSH round-trips (title, status,
+        // tree, first file, log, remote summary, diff). Running them on the UI
+        // thread froze the window for seconds every time a remote chat was
+        // selected. Reset the panels here and let a background snapshot fill
+        // them in.
+        if target.is_remote() {
+            self.ws.statuses.clear();
+            self.ws.tree.clear();
+            self.ws.tree_error = None;
+            self.git.status = GitStatus::default();
+            self.git.commits.clear();
+            self.git.selected = None;
+            self.git.diff_text.clear();
+            self.git.diff_stats = DiffStats::default();
+            self.git.version = git::version();
+            self.git.remote = None;
+            self.git.last_result = None;
+            self.git.message_text.clear();
+            self.git.message_ai = true;
+            self.git
+                .message
+                .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+            self.spawn_remote_load(target, window, cx);
+            cx.notify();
+            return;
+        }
+
+        let status = target.git_status();
+        let statuses = target.tree_status_map(&status);
+        self.ws.statuses = statuses.clone();
+        match target.scan_tree(&expanded, &statuses) {
+            Ok(tree) => {
+                self.ws.tree = tree;
+                self.ws.tree_error = None;
+            }
+            Err(err) => {
+                self.ws.tree.clear();
+                self.ws.tree_error = Some(err);
+            }
+        }
+
+        if let Some(rel) = target.first_openable_file() {
+            if let Ok(file) = target.read_text_file(&rel) {
                 self.ws.tabs.push(OpenTab {
                     rel,
                     content: file.content.clone(),
@@ -3155,10 +5461,10 @@ impl App {
                 .update(cx, |editor, cx| editor.set_value(content, window, cx));
         }
 
-        let commits = git::log(&root, 8);
+        let commits = target.git_log(8);
         let version = git::version();
-        let remote = git::remote_summary(&root);
-        let suggested = suggest_commit_message(&root, &status);
+        let remote = target.git_remote_summary();
+        let suggested = suggest_commit_message(&status);
         let selected = status
             .unstaged
             .first()
@@ -3166,7 +5472,7 @@ impl App {
             .or_else(|| status.staged.first().map(|f| (f.path.clone(), true)));
         let diff_text = selected
             .as_ref()
-            .and_then(|(path, staged)| git::diff(&root, path, *staged).ok())
+            .and_then(|(path, staged)| target.git_diff(path, *staged).ok())
             .unwrap_or_default();
         let diff_stats = git::diff_stats(&diff_text);
 
@@ -3186,8 +5492,122 @@ impl App {
         cx.notify();
     }
 
+    /// Load a remote workspace off the UI thread: the explorer tree, Git
+    /// panel, first openable file and the resolved title all come back in one
+    /// background snapshot and are applied in [`App::apply_remote_load`].
+    fn spawn_remote_load(
+        &mut self,
+        target: WorkspaceTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !target.is_remote() {
+            return;
+        }
+        self.ws_refresh_seq = self.ws_refresh_seq.wrapping_add(1);
+        let seq = self.ws_refresh_seq;
+        let expanded = self.ws.expanded.clone();
+        let task = cx.background_spawn(async move {
+            collect_remote_load(target, expanded)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let load = task.await;
+            let _ = this.update_in(cx, move |this, window, cx| {
+                // A newer refresh was queued or the workspace switched while the
+                // SSH calls were running: drop this stale snapshot.
+                if this.ws_refresh_seq != seq || this.ws.target() != load.refresh.target {
+                    return;
+                }
+                this.apply_remote_load(load, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Apply a title resolved off the UI thread (remote `app.json`): update the
+    /// window title and the sidebar project name when it actually changed.
+    fn apply_remote_title(&mut self, title: String, window: &mut Window, cx: &mut Context<Self>) {
+        if title.trim().is_empty() || title == self.ws.title {
+            return;
+        }
+        self.ws.title = title.clone();
+        let key = self.ws.target().project_key();
+        if let Some(index) = self.chat.project_index(&key) {
+            if self.chat.projects[index].name != title {
+                self.chat.projects[index].name = title;
+                self.mark_chat_dirty(cx);
+            }
+        }
+        let title_text = window_title(self);
+        window.set_window_title(&title_text);
+    }
+
+    fn apply_remote_load(
+        &mut self,
+        load: RemoteLoad,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = load.refresh;
+        self.apply_remote_title(snapshot.title.clone(), window, cx);
+        self.ws.statuses = snapshot.statuses;
+        match snapshot.tree {
+            Ok(tree) => {
+                self.ws.tree = tree;
+                self.ws.tree_error = None;
+            }
+            Err(err) => {
+                self.ws.tree.clear();
+                self.ws.tree_error = Some(err);
+            }
+        }
+        // First openable file, same rule as the local path: show it in the
+        // editor when the user hasn't opened anything yet.
+        if let Some((rel, content)) = load.first_file {
+            if self.ws.tabs.is_empty() {
+                self.ws.tabs.push(OpenTab {
+                    rel,
+                    content: content.clone(),
+                    saved: content.clone(),
+                });
+                self.ws.active_tab = 0;
+                self.ws.editor.update(cx, |editor, cx| {
+                    editor.set_value(content, window, cx);
+                });
+            }
+        }
+        self.git.status = snapshot.status;
+        self.git.commits = snapshot.commits;
+        self.git.version = snapshot.version;
+        self.git.remote = snapshot.remote;
+        self.git.selected = snapshot.selected;
+        self.git.diff_stats = snapshot.diff_stats;
+        self.git.diff_text = snapshot.diff_text;
+        let suggested = suggest_commit_message(&self.git.status);
+        if self.git.message_text.trim().is_empty() && !suggested.trim().is_empty() {
+            self.git.message_text = suggested.clone();
+            self.git.message_ai = true;
+            self.git
+                .message
+                .update(cx, |state, cx| state.set_value(suggested, window, cx));
+        }
+        if !snapshot.patches.is_empty() {
+            self.refresh_ai_patches(snapshot.patches);
+        }
+        cx.notify();
+    }
+
     fn update_ai_patches(&mut self) {
-        let patches = patches_from_status(&self.ws.root, &self.git.status);
+        let patches = patches_from_status(&self.ws.target(), &self.git.status);
+        if patches.is_empty() {
+            return;
+        }
+        self.refresh_ai_patches(patches);
+    }
+
+    /// Replace the change summary of the newest reply that already carries one
+    /// (used after a remote refresh computed the patches off the UI thread).
+    fn refresh_ai_patches(&mut self, patches: Vec<PatchItem>) {
         if patches.is_empty() {
             return;
         }
@@ -3199,6 +5619,32 @@ impl App {
                     break;
                 }
             }
+        }
+    }
+
+    /// Attach the change summary to the reply that just wrote files (used when
+    /// a remote turn finishes: the patches arrive with the background refresh).
+    fn attach_patches_to_reply(&mut self, conversation_id: &str, patches: Vec<PatchItem>) {
+        if patches.is_empty() {
+            return;
+        }
+        let Some(conv) = self.chat.conversation_mut(conversation_id) else {
+            return;
+        };
+        let index = conv
+            .messages
+            .iter()
+            .rposition(|msg| msg.role == Role::Ai && (msg.applied || !msg.patches.is_empty()))
+            .or_else(|| {
+                conv.messages
+                    .iter()
+                    .rposition(|msg| msg.role == Role::Ai)
+            });
+        if let Some(index) = index {
+            let msg = &mut conv.messages[index];
+            msg.patches = patches;
+            msg.applied = true;
+            msg.commit_prompt = true;
         }
     }
 
@@ -3219,8 +5665,8 @@ impl App {
     }
 
     pub fn revert_ai_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.ws.root.clone();
-        let result = git::run_git_raw(&root, &["checkout", "--", "."]);
+        let target = self.ws.target();
+        let result = target.git_checkout_all();
         match result {
             Ok(_) => {
                 if let Some(conv) = self.active_conversation_mut() {
@@ -3236,21 +5682,21 @@ impl App {
                         crate::i18n::tr("已撤销本次修改，文件恢复到上一次提交的状态。", "Changes reverted; files restored to the last commit."),
                     ));
                 }
-                let _ = chat::save_store(&self.chat);
+                self.mark_chat_dirty(cx);
                 self.refresh_workspace(window, cx);
             }
             Err(err) => {
                 if let Some(conv) = self.active_conversation_mut() {
                     conv.messages.push(AiMessage::ai(crate::trf!("撤销失败：{err}", "Revert failed: {err}")));
                 }
-                let _ = chat::save_store(&self.chat);
+                self.mark_chat_dirty(cx);
                 cx.notify();
             }
         }
     }
 
     pub fn ai_commit_and_push(&mut self, push: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.ws.root.clone();
+        let target = self.ws.target();
         let msg = default_ai_commit_message(&self.git.status);
         if let Some(conv) = self.active_conversation_mut() {
             for m in conv.messages.iter_mut() {
@@ -3259,8 +5705,9 @@ impl App {
                 }
             }
         }
-        match git::commit_and_push(&root, &msg, &self.prefs, push) {
+        match target.git_commit_and_push(&msg, &self.prefs, push, true) {
             Ok(text) => {
+                self.git.secret_blocked = None;
                 if let Some(conv) = self.active_conversation_mut() {
                     conv.messages.push(AiMessage::ai(format!("✓ {text}")));
                 }
@@ -3269,15 +5716,20 @@ impl App {
                 self.git
                     .message
                     .update(cx, |state, cx| state.set_value(String::new(), window, cx));
-                let _ = chat::save_store(&self.chat);
+                self.mark_chat_dirty(cx);
                 self.refresh_workspace(window, cx);
             }
             Err(err) => {
                 if let Some(conv) = self.active_conversation_mut() {
                     conv.messages.push(AiMessage::ai(crate::trf!("提交失败：{err}", "Commit failed: {err}")));
                 }
-                let _ = chat::save_store(&self.chat);
-                self.dev_notice = Some(err);
+                self.mark_chat_dirty(cx);
+                self.dev_notice = Some(err.clone());
+                self.git.secret_blocked = if crate::git::is_secret_block(&err) {
+                    Some(push)
+                } else {
+                    None
+                };
                 self.refresh_git(window, cx);
             }
         }
@@ -3294,7 +5746,7 @@ impl App {
             conv.messages
                 .push(AiMessage::ai(crate::i18n::tr("好的，修改已保留在工作区，稍后可以在「源代码管理」中提交。", "OK, changes are kept in the workspace. You can commit them later in Source Control.")));
         }
-        let _ = chat::save_store(&self.chat);
+        self.mark_chat_dirty(cx);
         cx.notify();
     }
 
@@ -3309,11 +5761,12 @@ impl App {
     }
 
     pub fn git_stage(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.ws.root.clone();
-        match git::stage(&root, &[path.to_string()]) {
+        let target = self.ws.target();
+        match target.git_stage(&[path.to_string()]) {
             Ok(()) => {
                 self.git.selected = Some((path.to_string(), true));
                 self.git.last_result = None;
+                self.git.secret_blocked = None;
                 self.refresh_git(window, cx);
             }
             Err(err) => {
@@ -3324,11 +5777,12 @@ impl App {
     }
 
     pub fn git_unstage(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.ws.root.clone();
-        match git::unstage(&root, &[path.to_string()]) {
+        let target = self.ws.target();
+        match target.git_unstage(&[path.to_string()]) {
             Ok(()) => {
                 self.git.selected = Some((path.to_string(), false));
                 self.git.last_result = None;
+                self.git.secret_blocked = None;
                 self.refresh_git(window, cx);
             }
             Err(err) => {
@@ -3339,10 +5793,11 @@ impl App {
     }
 
     pub fn git_stage_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.ws.root.clone();
-        match git::stage_all(&root) {
+        let target = self.ws.target();
+        match target.git_stage_all() {
             Ok(()) => {
                 self.git.last_result = None;
+                self.git.secret_blocked = None;
                 self.refresh_git(window, cx);
             }
             Err(err) => {
@@ -3353,10 +5808,11 @@ impl App {
     }
 
     pub fn git_unstage_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.ws.root.clone();
-        match git::unstage_all(&root) {
+        let target = self.ws.target();
+        match target.git_unstage_all() {
             Ok(()) => {
                 self.git.last_result = None;
+                self.git.secret_blocked = None;
                 self.refresh_git(window, cx);
             }
             Err(err) => {
@@ -3367,15 +5823,56 @@ impl App {
     }
 
     pub fn git_commit(&mut self, push: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.ws.root.clone();
+        self.git_commit_with(push, true, window, cx);
+    }
+
+    /// `check_secrets == false` is the "commit anyway" override the Git panel
+    /// offers after the pre-commit scan blocked a commit.
+    pub fn git_commit_with(
+        &mut self,
+        push: bool,
+        check_secrets: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.ws.target();
         let message = self.git.message_text.clone();
+        // Editing code and clicking commit is the common path: when nothing is
+        // staged yet, take the whole worktree instead of bouncing the user back
+        // with "stage first". A non-empty staged list keeps the old behaviour
+        // so a hand-picked selection is still committed on its own.
+        if self.git.status.staged.is_empty() && !self.git.status.unstaged.is_empty() {
+            if let Err(err) = target.git_stage_all() {
+                self.git.secret_blocked = None;
+                self.git.last_result = Some(Err(crate::trf!(
+                    "暂存更改失败：{err}",
+                    "Failed to stage the changes: {err}"
+                )));
+                cx.notify();
+                return;
+            }
+            self.git.status = target.git_status();
+            // Keep showing the file the user was looking at, now as staged.
+            if let Some((path, false)) = self.git.selected.clone() {
+                if self.git.status.staged.iter().any(|f| f.path == path) {
+                    self.git.selected = Some((path, true));
+                }
+            }
+            self.refresh_diff();
+        }
         if self.git.status.staged.is_empty() {
-            self.git.last_result = Some(Err(crate::i18n::tr("没有暂存的文件，请先暂存要提交的更改。", "No staged files. Stage the changes you want to commit first.").to_string()));
+            self.git.secret_blocked = None;
+            self.git.last_result = Some(Err(crate::i18n::tr(
+                "没有可提交的更改，工作区是干净的。",
+                "Nothing to commit — the working tree is clean.",
+            )
+            .to_string()));
             cx.notify();
             return;
         }
-        match git::commit_and_push(&root, &message, &self.prefs, push) {
+        match target.git_commit_and_push(&message, &self.prefs, push, check_secrets) {
             Ok(text) => {
+                self.git.secret_blocked = None;
                 self.git.last_result = Some(Ok(text.clone()));
                 self.git.message_text.clear();
                 self.git.message_ai = false;
@@ -3389,15 +5886,23 @@ impl App {
                 cx.notify();
             }
             Err(err) => {
+                self.git.secret_blocked = if crate::git::is_secret_block(&err) {
+                    Some(push)
+                } else {
+                    None
+                };
                 self.git.last_result = Some(Err(err));
+                // The worktree was just auto-staged: reflect that in the
+                // explorer / panel even when the commit itself was refused.
+                self.refresh_git(window, cx);
                 cx.notify();
             }
         }
     }
 
     pub fn git_pull(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.ws.root.clone();
-        match git::pull_rebase(&root) {
+        let target = self.ws.target();
+        match target.git_pull_rebase() {
             Ok(out) => {
                 self.git.last_result = Some(Ok(if out.trim().is_empty() {
                     crate::i18n::tr("已是最新", "Up to date").to_string()
@@ -3414,8 +5919,8 @@ impl App {
     }
 
     pub fn git_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.ws.root.clone();
-        match git::push(&root) {
+        let target = self.ws.target();
+        match target.git_push() {
             Ok(out) => {
                 self.git.last_result = Some(Ok(if out.trim().is_empty() {
                     crate::i18n::tr("已推送到远端", "Pushed to remote").to_string()
@@ -3433,7 +5938,7 @@ impl App {
 
     pub fn regenerate_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let suggested = if self.git.status.staged.is_empty() {
-            suggest_commit_message(&self.ws.root, &self.git.status)
+            suggest_commit_message(&self.git.status)
         } else {
             default_ai_commit_message(&self.git.status)
         };
@@ -3460,6 +5965,7 @@ impl App {
                 self.remote.auth = host.auth;
                 set_input(&self.remote.name, &host.name, window, cx);
                 set_input(&self.remote.host, &host.host, window, cx);
+                set_input(&self.remote.port, &host.port.to_string(), window, cx);
                 set_input(&self.remote.user, &host.user, window, cx);
                 set_input(&self.remote.dir, &host.remote_dir, window, cx);
                 set_input(&self.remote.key_path, &host.key_path, window, cx);
@@ -3469,6 +5975,7 @@ impl App {
             self.remote.auth = AuthMethod::Key;
             set_input(&self.remote.name, "", window, cx);
             set_input(&self.remote.host, "", window, cx);
+            set_input(&self.remote.port, "22", window, cx);
             set_input(&self.remote.user, "", window, cx);
             set_input(&self.remote.dir, "", window, cx);
             set_input(&self.remote.key_path, "~/.ssh/id_ed25519", window, cx);
@@ -3479,18 +5986,27 @@ impl App {
 
     pub fn remote_form_host(&self, cx: &gpui_kit::App) -> HostConfig {
         let name = self.remote.name.read(cx).value().to_string();
-        let host = self.remote.host.read(cx).value().to_string();
+        let host_input = self.remote.host.read(cx).value().to_string();
+        let port_input = self.remote.port.read(cx).value().to_string();
         let user = self.remote.user.read(cx).value().to_string();
         let dir = self.remote.dir.read(cx).value().to_string();
         let key_path = self.remote.key_path.read(cx).value().to_string();
+        // One way to describe a host: address field + port field. Pasted
+        // `ssh://user@host:port` text is still reduced to the bare address so
+        // it cannot reach the ssh hostname argument; the port field wins when
+        // it holds a number of its own.
+        let (host, embedded_port) = HostConfig::split_address(&host_input);
+        let port = HostConfig::parse_port(&port_input)
+            .or(embedded_port)
+            .unwrap_or(22);
         HostConfig {
             name: if name.trim().is_empty() {
-                host.trim().to_string()
+                host.clone()
             } else {
                 name.trim().to_string()
             },
-            host: host.trim().to_string(),
-            port: 22,
+            host,
+            port,
             user: user.trim().to_string(),
             remote_dir: if dir.trim().is_empty() {
                 "~".to_string()
@@ -3569,6 +6085,10 @@ impl App {
             ),
         ];
         let password = self.remote.password.read(cx).value().to_string();
+        // Persist the password so the remote project can be reopened later.
+        if host.auth == AuthMethod::Password && !password.is_empty() {
+            let _ = crate::credentials::write_ssh_password(&host.name, &password);
+        }
         match ssh::list_remote_dir(&host, Some(password.as_str()), &host.remote_dir) {
             Ok(entries) => {
                 self.remote.entries = entries;
@@ -3583,6 +6103,33 @@ impl App {
         }
         let _ = window;
         cx.notify();
+    }
+
+    /// Open the currently connected remote directory as a first-class project
+    /// in the project/workspace model (managed like a local project).
+    pub fn remote_open_as_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.remote.session_host.clone() else {
+            return;
+        };
+        let password = self.remote.password.read(cx).value().to_string();
+        let password = if password.is_empty() {
+            crate::credentials::read_ssh_password(&host.name)
+        } else {
+            if host.auth == AuthMethod::Password {
+                let _ = crate::credentials::write_ssh_password(&host.name, &password);
+            }
+            Some(password)
+        };
+        let remote = RemoteTarget {
+            host_name: host.name.clone(),
+            dir: host.remote_dir.clone(),
+            host,
+            password,
+        };
+        self.switch_remote_workspace(remote, window, cx);
+        self.dev_tab = DevTab::Workbench;
+        self.activity = Activity::Chat;
+        self.focus_chat_input(window, cx);
     }
 
     pub fn remote_disconnect(&mut self, cx: &mut Context<Self>) {
@@ -3693,6 +6240,13 @@ impl App {
     pub fn ensure_preview(&mut self) -> Option<String> {
         if let Some(url) = &self.preview_url {
             return Some(url.clone());
+        }
+        if self.ws.remote.is_some() {
+            self.dev_notice = Some(crate::i18n::tr(
+                "远程工作区暂不支持本地预览服务；可在终端用端口转发后访问。",
+                "Local preview is not available for remote workspaces; forward a port in the terminal instead.",
+            ).to_string());
+            return None;
         }
         match preview::StaticServer::start(self.ws.root.clone()) {
             Ok(server) => {
@@ -3923,6 +6477,73 @@ impl App {
                     this.settings_model_key_error = result.err();
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Load persisted API keys at startup.
+    ///
+    /// The credentials file is cheap to read and happens inline. The system
+    /// keychain can show a permission prompt, so it is read on a background
+    /// thread after the window is up instead of blocking the first frame.
+    fn load_model_credentials(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tasks = crate::credentials::model_secret_tasks(&self.prefs.models);
+        if tasks.is_empty() {
+            return;
+        }
+        if crate::credentials::is_file_backend() {
+            let results = crate::credentials::load_model_secrets(&tasks);
+            let errors =
+                crate::credentials::apply_model_secrets(&mut self.prefs.models, results);
+            if !errors.is_empty() {
+                self.settings_model_key_error = Some(errors.join("；"));
+            }
+            if let Some(model) = self
+                .prefs
+                .models
+                .iter()
+                .find(|m| m.id == self.settings_model_selected)
+                .cloned()
+            {
+                self.sync_model_editor_inputs(&model, window, cx);
+            }
+            return;
+        }
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_spawn(async move { crate::credentials::load_model_secrets(&tasks) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let errors =
+                    crate::credentials::apply_model_secrets(&mut this.prefs.models, results);
+                if !errors.is_empty() {
+                    this.settings_model_key_error = Some(errors.join("；"));
+                }
+                let selected = this
+                    .prefs
+                    .models
+                    .iter()
+                    .find(|m| m.id == this.settings_model_selected)
+                    .cloned();
+                if let Some(model) = selected {
+                    let inputs = [
+                        (this.settings_model_name.clone(), model.name.clone()),
+                        (this.settings_model_provider.clone(), model.provider.clone()),
+                        (this.settings_model_base_url.clone(), model.base_url.clone()),
+                        (this.settings_model_api_key.clone(), model.api_key.clone()),
+                        (this.settings_model_model.clone(), model.model.clone()),
+                    ];
+                    let _ = window_handle.update(cx, |_view, window, cx| {
+                        for (state, value) in inputs {
+                            state.update(cx, |state, cx| {
+                                state.set_value(value.clone(), window, cx)
+                            });
+                        }
+                    });
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -4171,6 +6792,13 @@ impl Render for App {
         } else {
             None
         };
+        // The close confirmation only lives while a chat turn is executing, so
+        // it dismisses itself as soon as the last running chat finishes.
+        let quit_confirm = if self.quit_confirm_visible(window, cx) {
+            Some(views::dev::render_quit_confirm_modal(self, cx))
+        } else {
+            None
+        };
 
         let mut root = div()
             .id("app-root")
@@ -4195,7 +6823,7 @@ impl Render for App {
         if let Some((backdrop, menu)) = mode_menu {
             root = root.child(backdrop).child(menu);
         }
-        root.children(modal).children(open_dir)
+        root.children(modal).children(open_dir).children(quit_confirm)
     }
 }
 
@@ -4247,6 +6875,55 @@ pub fn set_input(
     state.update(cx, |state, cx| state.set_value(value, window, cx));
 }
 
+/// Split a remote project key (`ssh://<host_name>/<dir>`) back into the host
+/// name and the absolute remote directory. Keys of `~/…` directories are
+/// ambiguous and return `None`; those need the chat store entry instead.
+pub fn parse_remote_project_key(key: &str) -> Option<(String, String)> {
+    let rest = key.strip_prefix("ssh://")?;
+    let (host_name, dir) = rest.split_once('/')?;
+    if host_name.is_empty() || dir.is_empty() || dir.starts_with('~') {
+        return None;
+    }
+    Some((host_name.to_string(), format!("/{dir}")))
+}
+
+/// Rows for the open-dir modal's remote browser: direct children only, dirs
+/// first then alphabetically. Dotfiles are kept — a home directory such as
+/// `/root` may contain nothing else, and dropping them made the browser claim
+/// the directory was empty while it was not.
+pub fn browse_items_from_entries(entries: Vec<ssh::RemoteEntry>) -> Vec<(String, bool)> {
+    let mut items: Vec<(String, bool)> = entries
+        .into_iter()
+        .filter(|entry| entry.depth == 0)
+        .map(|entry| (entry.name, entry.is_dir))
+        .collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    items
+}
+
+/// Join a remote directory path with a child name, keeping POSIX separators.
+fn join_remote_path(base: &str, name: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("{base}/{name}")
+    }
+}
+
+/// Parent of a remote POSIX path; `~` and `/` stay put.
+fn remote_parent_path(path: &str) -> String {
+    let current = path.trim_end_matches('/');
+    if current.is_empty() {
+        return "/".to_string();
+    }
+    match current.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(idx) => current[..idx].to_string(),
+        None => current.to_string(),
+    }
+}
+
 /// Merge the text of a continued reply into the message it continues, so the
 /// follow-up after a confirmation reads as one answer instead of a new one.
 fn merge_ai_text(existing: &str, addition: &str) -> String {
@@ -4285,6 +6962,186 @@ fn append_rounds(
     msg.rounds.extend(rounds);
 }
 
+/// Maximum characters kept in the live preview of a running tool call. A
+/// long-running command can print far more than fits on screen, and only the
+/// tail is useful while it runs.
+const LIVE_PREVIEW_CHARS: usize = 4_000;
+
+/// Keep only the tail of a live tool preview so the buffered output stays
+/// bounded while the command is still printing.
+fn clamp_live_preview(preview: &mut String) {
+    let total = preview.chars().count();
+    if total <= LIVE_PREVIEW_CHARS {
+        return;
+    }
+    let keep = LIVE_PREVIEW_CHARS.saturating_sub(1);
+    let tail: String = preview.chars().skip(total - keep).collect();
+    *preview = format!("…{tail}");
+}
+
+/// Scan a project's artifacts directory. A missing directory is not an error:
+/// the project simply has no artifacts yet.
+fn scan_artifacts_dir(dir: &Path) -> (Vec<(String, bool)>, Option<String>) {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            let mut list: Vec<(String, bool)> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') {
+                        return None;
+                    }
+                    let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+                    Some((name, is_dir))
+                })
+                .collect();
+            // Folders first, then names.
+            list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            (list, None)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Vec::new(), None),
+        Err(err) => (Vec::new(), Some(err.to_string())),
+    }
+}
+
+/// Config files worth surfacing on the project detail page:
+/// `(relative path, present, size in bytes)`. Remote projects are skipped —
+/// their root is not a local path.
+fn project_config_files(project_key: &str) -> Vec<(String, bool, u64)> {
+    const CANDIDATES: &[&str] = &[
+        "aiapp.json",
+        "AGENTS.md",
+        "README.md",
+        "package.json",
+        "Cargo.toml",
+        ".gitignore",
+    ];
+    if project_key.starts_with("ssh://") {
+        return Vec::new();
+    }
+    let root = Path::new(project_key);
+    CANDIDATES
+        .iter()
+        .map(|rel| match std::fs::metadata(root.join(rel)) {
+            Ok(meta) if meta.is_file() => (rel.to_string(), true, meta.len()),
+            _ => (rel.to_string(), false, 0),
+        })
+        .collect()
+}
+
+/// Fold one agent progress event into the live turn so the chat can paint the
+/// turn while it is still running.
+///
+/// The timeline is kept chronological, exactly like a finished message renders
+/// its rounds: thinking, then the text streamed so far, then the tool calls.
+/// A round's thinking and text are therefore closed off into their own segment
+/// as soon as the model asks for a tool, so that text stays *above* the tool
+/// card while the tool streams its output (instead of showing the assistant
+/// text and the running tool at the same time in one block).
+fn apply_live_progress(turn: &mut LiveTurn, event: &crate::agent::Progress) {
+    // Copy on write: the UI holds a snapshot of the previous output while it
+    // renders, so the clone happens here (on the agent's thread) and only when
+    // the snapshot is actually shared. The UI thread never copies the timeline.
+    let output = Arc::make_mut(&mut turn.output);
+    match event {
+        // A new model round starts a fresh timeline entry; the previous
+        // round's thinking, text and tool calls are kept so they stay
+        // rendered before the new round.
+        crate::agent::Progress::CallingModel { .. } => {
+            let finished = chat::AgentRound {
+                reasoning: std::mem::take(&mut output.current_reasoning),
+                content: std::mem::take(&mut output.current_content),
+                tools: std::mem::take(&mut output.current_traces),
+                confirmation: None,
+            };
+            if !finished.reasoning.trim().is_empty()
+                || !finished.content.trim().is_empty()
+                || !finished.tools.is_empty()
+            {
+                Arc::make_mut(&mut output.rounds).push(finished);
+            }
+        }
+        crate::agent::Progress::ReasoningDelta { text } => {
+            output.current_reasoning.push_str(text);
+        }
+        crate::agent::Progress::ContentDelta { text } => {
+            output.current_content.push_str(text);
+        }
+        crate::agent::Progress::RunningTool { name, detail } => {
+            // Whatever the model streamed before asking for this tool belongs
+            // above the tool card: close it into its own segment first.
+            close_live_text_segment(output);
+            // A placeholder trace so the tool card (with the command it is
+            // running) shows up immediately, and its output can stream into
+            // the preview below.
+            output.current_traces.push(
+                crate::chat::ToolTrace::new(name.clone(), detail.clone())
+                    .with_kind(crate::chat::ToolTrace::kind_for_tool(name)),
+            );
+        }
+        crate::agent::Progress::ToolOutput { text } => {
+            if let Some(trace) = output.current_traces.last_mut() {
+                trace.preview.push_str(text);
+                clamp_live_preview(&mut trace.preview);
+            }
+        }
+        crate::agent::Progress::ToolDone { trace } => {
+            // Replace the placeholder the `RunningTool` event created (same
+            // tool name + detail) so the card keeps its position in the
+            // timeline and only its content changes.
+            let placeholder = output
+                .current_traces
+                .iter()
+                .rposition(|t| t.name == trace.name && t.detail == trace.detail);
+            match placeholder {
+                Some(index) => output.current_traces[index] = trace.clone(),
+                None => output.current_traces.push(trace.clone()),
+            }
+        }
+        crate::agent::Progress::PlanUpdated { steps } => {
+            turn.plan = Some(steps.clone());
+        }
+        crate::agent::Progress::ModeChanged { mode } => {
+            turn.mode = Some(*mode);
+        }
+        crate::agent::Progress::ModelUsage { usage, .. } => {
+            turn.usage.add(usage);
+            turn.last_usage = usage.clone();
+            turn.model_calls = turn.model_calls.saturating_add(1);
+        }
+        crate::agent::Progress::ContextEstimate { total, breakdown } => {
+            turn.context = Some(chat::ContextEstimate {
+                total: *total,
+                breakdown: *breakdown,
+            });
+        }
+        crate::agent::Progress::ContextCompacted { summarized, dropped } => {
+            turn.summarized = turn.summarized.saturating_add(*summarized);
+            turn.dropped = turn.dropped.saturating_add(*dropped);
+        }
+    }
+    let status = progress_text(event);
+    if !status.is_empty() {
+        turn.status = status;
+    }
+    turn.revision = turn.revision.wrapping_add(1);
+}
+
+/// Move the thinking and text streamed so far into a finished round segment,
+/// leaving the current round's tool calls in place. Used when a tool call
+/// starts, so the text the model already produced keeps its place above it.
+fn close_live_text_segment(output: &mut LiveOutput) {
+    let finished = chat::AgentRound {
+        reasoning: std::mem::take(&mut output.current_reasoning),
+        content: std::mem::take(&mut output.current_content),
+        tools: Vec::new(),
+        confirmation: None,
+    };
+    if !finished.reasoning.trim().is_empty() || !finished.content.trim().is_empty() {
+        Arc::make_mut(&mut output.rounds).push(finished);
+    }
+}
+
 fn progress_text(event: &crate::agent::Progress) -> String {
     match event {
         crate::agent::Progress::CallingModel { round } => crate::trf!(
@@ -4305,10 +7162,35 @@ fn progress_text(event: &crate::agent::Progress) -> String {
                 "Finished {summary}, continuing…"
             )
         }
+        crate::agent::Progress::ContextCompacted {
+            summarized,
+            dropped,
+        } => {
+            if *summarized > 0 {
+                crate::trf!(
+                    "上下文不足：已摘要压缩早期对话（{summarized} 条消息），继续处理…",
+                    "Context is full: summarized earlier conversation ({summarized} messages), continuing…"
+                )
+            } else {
+                crate::trf!(
+                    "上下文不足：已省略早期对话（{dropped} 条消息），继续处理…",
+                    "Context is full: left out earlier conversation ({dropped} messages), continuing…"
+                )
+            }
+        }
+        crate::agent::Progress::ModeChanged { mode } => crate::trf!(
+            "已切换到{}模式，正在制定执行计划…",
+            "Switched to {} mode, preparing the plan…",
+            mode.label()
+        ),
         // Streamed fragments are collected by the agent and shown once the
         // turn finishes; keep the last visible status line unchanged.
         crate::agent::Progress::ContentDelta { .. }
-        | crate::agent::Progress::ReasoningDelta { .. } => String::new(),
+        | crate::agent::Progress::ReasoningDelta { .. }
+        | crate::agent::Progress::ToolOutput { .. }
+        | crate::agent::Progress::PlanUpdated { .. }
+        | crate::agent::Progress::ModelUsage { .. }
+        | crate::agent::Progress::ContextEstimate { .. } => String::new(),
     }
 }
 
@@ -4318,6 +7200,46 @@ fn model_ready(config: &ModelConfig) -> bool {
         || base.contains("localhost")
         || base.contains("0.0.0.0");
     !config.model.trim().is_empty() && (config.has_key() || local)
+}
+
+/// True when an assistant reply is a failed model call (the text written by
+/// `finish_agent_turn` for an `Err` result). Used to keep a retry button on
+/// error replies even when the in-memory retry state is gone, e.g. after the
+/// app restarts and reloads the conversation from disk.
+pub fn is_model_error_text(text: &str) -> bool {
+    text.lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim_start)
+        .is_some_and(|line| {
+            line.starts_with("调用模型失败：") || line.starts_with("Model request failed:")
+        })
+}
+
+/// Byte ranges of an approval card text that name a high-risk keyword, so the
+/// card can paint them red. `commands` are the raw command texts the request
+/// runs; each is located inside `question` and its
+/// [`crate::command_tools::high_risk_ranges`] are shifted into place.
+pub(crate) fn confirmation_highlights(question: &str, commands: &[String]) -> Vec<RiskSpan> {
+    let mut spans: Vec<RiskSpan> = Vec::new();
+    let mut cursor = 0usize;
+    for command in commands {
+        let Some(offset) = question
+            .get(cursor..)
+            .and_then(|rest| rest.find(command.as_str()))
+            .map(|found| cursor + found)
+        else {
+            continue;
+        };
+        cursor = offset + command.len();
+        for range in crate::command_tools::high_risk_ranges(command) {
+            spans.push(RiskSpan {
+                start: offset + range.start,
+                end: offset + range.end,
+            });
+        }
+    }
+    spans
 }
 
 /// Apply a finished turn to an existing reply message. A retried turn replaces
@@ -4341,43 +7263,228 @@ fn apply_turn_to_message(
     append_rounds(msg, rounds, reasoning);
 }
 
+/// Text of the most recent user request in the conversation.
+fn last_user_text(conv: &Conversation) -> Option<String> {
+    conv.messages
+        .iter()
+        .rev()
+        .find(|msg| msg.role == Role::User)
+        .map(|msg| msg.text.clone())
+}
+
+/// Caret position at the very end of `text`, used when a draft is put back into
+/// the composer so typing continues where the user left off. `set_value`
+/// resets a multi-line input's selection to `0..0`, hence the explicit move.
+/// `None` for an empty draft (nothing to place the caret after).
+fn draft_caret_position(text: &str) -> Option<Position> {
+    if text.is_empty() {
+        return None;
+    }
+    let line = text.matches('\n').count() as u32;
+    let character = text.rsplit('\n').next().unwrap_or_default().chars().count() as u32;
+    Some(Position::new(line, character))
+}
+
+/// Swap the composer between conversations: `typed` is what the composer holds
+/// right now for the conversation `owner` points at. It is stashed as that
+/// conversation's draft and the draft of `active` is returned for display, so
+/// unsent text never leaks into another chat. Whitespace-only text leaves no
+/// draft behind. Switching to the conversation the composer already belongs to
+/// changes nothing.
+fn swap_composer_draft(
+    drafts: &mut HashMap<String, String>,
+    owner: &mut Option<String>,
+    active: Option<String>,
+    typed: &str,
+) -> String {
+    if *owner == active {
+        return typed.to_string();
+    }
+    if let Some(previous) = std::mem::replace(owner, active.clone()) {
+        if typed.trim().is_empty() {
+            drafts.remove(&previous);
+        } else {
+            drafts.insert(previous, typed.to_string());
+        }
+    }
+    active
+        .as_deref()
+        .and_then(|id| drafts.get(id).cloned())
+        .unwrap_or_default()
+}
+
 fn build_agent_messages(
     conv: &Conversation,
-    config: &ModelConfig,
-    root: &Path,
+    root_label: &str,
+    project_context: &str,
 ) -> Vec<serde_json::Value> {
-    build_agent_messages_excluding(conv, config, root, None)
+    build_agent_messages_impl(conv, root_label, None, project_context)
 }
 
 /// Build the model message list from the conversation, optionally skipping
 /// one message index (used to leave a failed error reply out of a retry).
+///
+/// The full history is returned: the background turn compacts (summarizes)
+/// older messages to fit the model window instead of dropping them here, so a
+/// long conversation keeps its task context and the context stats show the
+/// real occupancy.
+thread_local! {
+    /// One-slot memo of [`App::estimate_conversation_context`]. See the method
+    /// for why the estimate must not be rebuilt on every frame.
+    static CONTEXT_ESTIMATE_CACHE: RefCell<Option<(u64, chat::ContextEstimate)>> =
+        RefCell::new(None);
+}
+
+/// Cache key of [`App::estimate_conversation_context`]: everything the estimate
+/// reads (conversation text, mode, permission, plan, workspace root and project
+/// memory). Only hashes, no allocation, so it stays cheap enough to compute on
+/// every frame while still catching every change that affects the estimate.
+fn context_estimate_key(
+    conv: &Conversation,
+    root_label: &str,
+    project_context: &str,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    conv.id.hash(&mut hasher);
+    conv.mode.label().hash(&mut hasher);
+    conv.permission.label().hash(&mut hasher);
+    conv.plan.len().hash(&mut hasher);
+    for step in &conv.plan {
+        step.title.hash(&mut hasher);
+        let status = match step.status {
+            chat::PlanStepStatus::Pending => 0u8,
+            chat::PlanStepStatus::InProgress => 1u8,
+            chat::PlanStepStatus::Done => 2u8,
+        };
+        status.hash(&mut hasher);
+    }
+    root_label.hash(&mut hasher);
+    project_context.hash(&mut hasher);
+    conv.messages.len().hash(&mut hasher);
+    for msg in &conv.messages {
+        // The request carries the message text only; role decides which side of
+        // the split its tokens land on.
+        (msg.role == Role::User).hash(&mut hasher);
+        msg.text.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn build_agent_messages_excluding(
     conv: &Conversation,
-    config: &ModelConfig,
-    root: &Path,
+    root_label: &str,
     skip_index: Option<usize>,
+    project_context: &str,
+) -> Vec<serde_json::Value> {
+    build_agent_messages_impl(conv, root_label, skip_index, project_context)
+}
+
+/// Whether `text` contains any CJK ideograph — enough to tell a Chinese
+/// message from an English one.
+fn text_is_chinese(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch as u32,
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2A6DF
+        )
+    })
+}
+
+/// Whether user-facing text generated by the model (plan step titles,
+/// confirmation questions/options, replies) should be Chinese. It follows the
+/// user's latest message, falling back to the UI language when there is no
+/// user text yet.
+fn reply_language_is_chinese(conv: &Conversation) -> bool {
+    let latest_user = conv
+        .messages
+        .iter()
+        .rev()
+        .find(|msg| msg.role == Role::User)
+        .map(|msg| msg.text.trim())
+        .unwrap_or("");
+    if latest_user.is_empty() {
+        !crate::i18n::is_en()
+    } else {
+        text_is_chinese(latest_user)
+    }
+}
+
+fn build_agent_messages_impl(
+    conv: &Conversation,
+    root_label: &str,
+    skip_index: Option<usize>,
+    project_context: &str,
 ) -> Vec<serde_json::Value> {
     let mode = conv.mode;
     // 问答 is always read-only, so tell the model the effective permission.
     let permission = conv.permission.effective(mode);
-    let system = format!(
+    // Keep the stable instructions first and the volatile bits (permission,
+    // mode, plan progress) at the end: providers cache the request prefix, so
+    // switching permission or mode only invalidates the tail.
+    let mut system = format!(
         "You are the coding assistant inside the aiapp desktop client.\n\
          Workspace root: {}\n\
-         Permission: {} - {}\n\
-         Chat mode: {} - {}\n\
          Use the provided tools to inspect and modify files in the workspace when needed (paths are relative to the workspace root). \
          When a run_command tool is available, use it to run builds, tests and lint checks (for example cargo build --offline / cargo test --offline) and read the output before concluding. \
          If the user's request is ambiguous or has several reasonable interpretations, you may call request_confirmation (alone, without other tool calls in the same round) with a concise question and 2-5 options before acting; after the user answers, continue the task. \
          For clear requests, proceed directly without calling request_confirmation. \
          Commands run in the workspace root with stdin closed. \
          Never access paths outside the workspace. Summarise any file changes clearly and answer in the same language as the user's latest message.",
-        root.display(),
+        root_label,
+    );
+    system.push_str(project_context);
+    if matches!(mode, ChatMode::Plan) {
+        system.push_str(
+            "\nPlan mode: first call update_plan with the complete ordered step list (every step \"pending\") so the user sees the plan above the composer. Then carry out the steps one at a time: call update_plan again with the whole list (marking the current step \"in_progress\") before starting a step and again (\"done\") once it is finished, and apply the code changes with edit_file / write_file as you go. Never leave a step in progress when the turn ends.",
+        );
+    } else if crate::agent::plan_tool_available(mode) {
+        system.push_str(
+            "\nIf the request needs several steps or touches several files, call update_plan first with the complete ordered step list (every step \"pending\"): the conversation switches to plan mode and the plan is shown above the composer. Then carry out the steps one at a time, calling update_plan again with the whole list (\"in_progress\" before starting a step, \"done\" once it is finished). For small single-file changes, skip the plan and edit directly.",
+        );
+    }
+    // Plan steps are rendered verbatim above the composer, so their titles must
+    // be in the user's language rather than the (English) tool instructions.
+    if reply_language_is_chinese(conv) {
+        system.push_str(
+            "\nLanguage: the user writes in Chinese, so every plan step title passed to update_plan, every question/option of request_confirmation and every reply must be written in Simplified Chinese (keep code identifiers, file paths and command names unchanged).",
+        );
+    } else {
+        system.push_str(
+            "\nLanguage: write every plan step title passed to update_plan, every question/option of request_confirmation and every reply in the same language as the user's latest message (keep code identifiers, file paths and command names unchanged).",
+        );
+    }
+    if !conv.plan.is_empty() {
+        system.push_str(
+            "\nCurrent plan (shared with the user above the composer — the titles are shown verbatim, so rewrite them in the user's language the next time you call update_plan):\n",
+        );
+        for (index, step) in conv.plan.iter().enumerate() {
+            let mark = match step.status {
+                chat::PlanStepStatus::Done => "done",
+                chat::PlanStepStatus::InProgress => "in_progress",
+                chat::PlanStepStatus::Pending => "pending",
+            };
+            system.push_str(&format!("{}. [{}] {}\n", index + 1, mark, step.title));
+        }
+    }
+    system.push_str(&format!(
+        "\nPermission: {} - {}\nChat mode: {} - {}\n",
         permission.label(),
         permission.desc(),
         mode.label(),
         mode.desc()
-    );
+    ));
+    // A reply the user stopped mid-way is not an answer: it is left out so the
+    // request before it stays pending. When the user then sends another
+    // message, both requests are merged into one user turn, so the model
+    // continues the interrupted one and also handles the new one.
+    let continue_note = if reply_language_is_chinese(conv) {
+        "（上一条请求的执行被停止，请继续完成它，并同时处理下面的新消息）"
+    } else {
+        "(The previous request was interrupted; continue it and also handle the new message below)"
+    };
     let mut history: Vec<serde_json::Value> = Vec::new();
+    let mut pending_request = false;
     for (index, msg) in conv.messages.iter().enumerate() {
         if Some(index) == skip_index {
             continue;
@@ -4386,6 +7493,30 @@ fn build_agent_messages_excluding(
         if text.is_empty() {
             continue;
         }
+        match msg.role {
+            // Stopped reply: not an answer, so the request before it is still
+            // waiting for one.
+            Role::Ai if msg.interrupted => {
+                pending_request = true;
+                continue;
+            }
+            // The new message of a stopped request: hand both to the model as
+            // one turn instead of letting the stop look like a real answer.
+            Role::User if pending_request => {
+                if let Some(last) = history.last_mut() {
+                    if last["role"] == "user" {
+                        let previous = last["content"].as_str().unwrap_or_default().to_string();
+                        last["content"] = serde_json::Value::String(format!(
+                            "{previous}\n\n{continue_note}\n{text}"
+                        ));
+                        pending_request = false;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        pending_request = false;
         let role = match msg.role {
             Role::User => "user",
             Role::Ai => "assistant",
@@ -4395,26 +7526,6 @@ fn build_agent_messages_excluding(
             "content": msg.text,
         }));
     }
-    let budget = (config.context_size as u64 * 65 / 100).max(4_000);
-    let mut used = chat::estimate_tokens(&system);
-    while history.len() > 1 {
-        let extra: u64 = history
-            .iter()
-            .map(|m| {
-                let content = m.get("content").and_then(serde_json::Value::as_str).unwrap_or("");
-                chat::estimate_tokens(content) + 4
-            })
-            .sum();
-        if used + extra <= budget {
-            break;
-        }
-        let removed = history.remove(0);
-        let content = removed
-            .get("content")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        used += chat::estimate_tokens(content) + 4;
-    }
     let mut messages = vec![serde_json::json!({
         "role": "system",
         "content": system,
@@ -4423,15 +7534,163 @@ fn build_agent_messages_excluding(
     messages
 }
 
-fn patches_from_status(root: &Path, status: &GitStatus) -> Vec<PatchItem> {
+/// Snapshot of the explorer / Git panel gathered off the UI thread for a remote
+/// workspace: every field costs one or more SSH round-trips, so none of it may
+/// run on the UI thread.
+struct RemoteRefresh {
+    target: WorkspaceTarget,
+    title: String,
+    status: GitStatus,
+    commits: Vec<GitCommit>,
+    remote: Option<String>,
+    version: String,
+    statuses: HashMap<String, char>,
+    tree: Result<Vec<TreeNode>, String>,
+    selected: Option<(String, bool)>,
+    diff_stats: DiffStats,
+    diff_text: String,
+    patches: Vec<PatchItem>,
+    /// `(tab index, rel, fresh content)` for tabs that were clean when the
+    /// refresh started.
+    tabs: Vec<(usize, String, String)>,
+}
+
+/// Snapshot for a fresh remote workspace load: the regular refresh plus the
+/// first openable file to show in the editor.
+struct RemoteLoad {
+    refresh: RemoteRefresh,
+    /// `(rel, content)` of the file that should be opened when the editor is
+    /// still empty.
+    first_file: Option<(String, String)>,
+}
+
+/// Gather a fresh remote workspace off the UI thread. The first-file probe
+/// runs alongside the regular snapshot instead of after it.
+fn collect_remote_load(target: WorkspaceTarget, expanded: HashSet<String>) -> RemoteLoad {
+    let probe_target = target.clone();
+    let (first_file, refresh) = std::thread::scope(|scope| {
+        let probe = scope.spawn(move || {
+            let rel = probe_target.first_openable_file()?;
+            let file = probe_target.read_text_file(&rel).ok()?;
+            Some((rel, file.content))
+        });
+        let refresh = collect_remote_refresh(target, expanded, None, Vec::new(), false);
+        let first_file = probe.join().ok().flatten();
+        (first_file, refresh)
+    });
+    RemoteLoad {
+        refresh,
+        first_file,
+    }
+}
+
+/// Gather everything the explorer / Git panel shows for a remote workspace.
+/// Runs on a background thread; the caller applies the result on the UI thread.
+fn collect_remote_refresh(
+    target: WorkspaceTarget,
+    expanded: HashSet<String>,
+    selected: Option<(String, bool)>,
+    tabs: Vec<(usize, String)>,
+    with_patches: bool,
+) -> RemoteRefresh {
+    target.refresh_remote_repos();
+    let version = git::version();
+    // Each call is an independent SSH round-trip: the panel metadata and the
+    // open-tab reloads run on sibling threads while status / tree / diff are
+    // gathered here, so a refresh costs one chain instead of three.
+    let meta_target = target.clone();
+    let tabs_target = target.clone();
+    let (title, commits, remote, fresh_tabs, status, statuses, tree, selected, diff_stats, diff_text, patches) =
+        std::thread::scope(|scope| {
+            let meta = scope.spawn(move || {
+                (
+                    meta_target.title(),
+                    meta_target.git_log(8),
+                    meta_target.git_remote_summary(),
+                )
+            });
+            let tab_task = scope.spawn(move || {
+                let mut fresh = Vec::new();
+                for (index, rel) in tabs {
+                    if let Ok(file) = tabs_target.read_text_file(&rel) {
+                        fresh.push((index, rel, file.content));
+                    }
+                }
+                fresh
+            });
+            let status = target.git_status();
+            let statuses = target.tree_status_map(&status);
+            let tree = target.scan_tree(&expanded, &statuses);
+            // Same selection fallback as the local path: keep the selection
+            // while the file is still changed, otherwise fall back to the first
+            // changed file.
+            let still_there = selected.as_ref().is_some_and(|(path, staged)| {
+                if *staged {
+                    status.staged.iter().any(|file| &file.path == path)
+                } else {
+                    status.unstaged.iter().any(|file| &file.path == path)
+                }
+            });
+            let selected = if still_there {
+                selected
+            } else {
+                status
+                    .unstaged
+                    .first()
+                    .map(|file| (file.path.clone(), false))
+                    .or_else(|| status.staged.first().map(|file| (file.path.clone(), true)))
+            };
+            let (diff_stats, diff_text) = match &selected {
+                Some((path, staged)) => match target.git_diff(path, *staged) {
+                    Ok(text) => (git::diff_stats(&text), text),
+                    Err(err) => (
+                        DiffStats::default(),
+                        crate::trf!("无法读取差异：{err}", "Unable to read diff: {err}"),
+                    ),
+                },
+                None => (DiffStats::default(), String::new()),
+            };
+            // A fresh workspace load doesn't need the per-file patch summary:
+            // it costs one SSH round-trip per changed file and nothing displays
+            // it until a turn actually writes files.
+            let patches = if with_patches {
+                patches_from_status(&target, &status)
+            } else {
+                Vec::new()
+            };
+            let (title, commits, remote) = meta.join().unwrap_or_default();
+            let fresh_tabs = tab_task.join().unwrap_or_default();
+            (
+                title, commits, remote, fresh_tabs, status, statuses, tree, selected, diff_stats,
+                diff_text, patches,
+            )
+        });
+    RemoteRefresh {
+        target,
+        title,
+        status,
+        commits,
+        remote,
+        version,
+        statuses,
+        tree,
+        selected,
+        diff_stats,
+        diff_text,
+        patches,
+        tabs: fresh_tabs,
+    }
+}
+
+fn patches_from_status(target: &WorkspaceTarget, status: &GitStatus) -> Vec<PatchItem> {
     let mut items = Vec::new();
     for file in status.unstaged.iter().chain(status.staged.iter()) {
         if items.iter().any(|p: &PatchItem| p.rel == file.path) {
             continue;
         }
-        let diff = match git::diff(root, &file.path, false) {
+        let diff = match target.git_diff(&file.path, false) {
             Ok(text) if !text.trim().is_empty() => text,
-            _ => git::diff(root, &file.path, true).unwrap_or_default(),
+            _ => target.git_diff(&file.path, true).unwrap_or_default(),
         };
         let stats = git::diff_stats(&diff);
         if stats.added > 0 || stats.removed > 0 {
@@ -4468,41 +7727,60 @@ pub fn default_ai_commit_message(status: &GitStatus) -> String {
     }
 }
 
-fn suggest_commit_message(root: &Path, status: &GitStatus) -> String {
+fn suggest_commit_message(status: &GitStatus) -> String {
     if status.changed_count() == 0 {
         return String::new();
     }
-    let _ = root;
     default_ai_commit_message(status)
 }
 
-fn run_shell_command(root: &Path, command: &str) -> String {
-    #[cfg(target_os = "windows")]
-    let output = std::process::Command::new("cmd")
-        .arg("/C")
-        .arg(command)
-        .current_dir(root)
-        .output();
-    #[cfg(not(target_os = "windows"))]
-    let output = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(root)
-        .output();
-    match output {
-        Ok(output) => {
-            let mut text = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if !stderr.trim().is_empty() {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str(stderr.trim_end());
-            }
-            text
-        }
-        Err(err) => crate::trf!("无法执行命令：{err}", "Unable to run command: {err}"),
-    }
+/// Index of the reply a confirmation continuation should merge into, if any.
+///
+/// The reply that holds the confirmation card can absorb the continuation only
+/// while it is still the last message of the conversation. A free-form "其他"
+/// answer appends a user message after it, so the continuation must become a
+/// new reply after that message; merging into the earlier one would place the
+/// user's answer below the whole continuation once the turn finishes.
+fn continuation_target_index(messages: &[AiMessage], message_index: usize) -> Option<usize> {
+    (messages.len() == message_index + 1).then_some(message_index)
+}
+
+/// A failed turn whose automatic retry is still counting down: it counts as
+/// executing (its chat-list row spins). A retry state without a countdown only
+/// offers the manual "重试" button — nothing is running, nothing spins.
+fn retry_counting_down(state: &RetryState) -> bool {
+    state.seconds_left.is_some()
+}
+
+/// Conversations that are executing right now, i.e. exactly the rows whose
+/// chat-list icon spins: a turn in flight, or a failed turn whose automatic
+/// retry is counting down.
+fn executing_chat_ids(
+    responding: &HashSet<String>,
+    retry: &HashMap<String, RetryState>,
+) -> Vec<String> {
+    let mut ids: Vec<String> = responding.iter().cloned().collect();
+    ids.extend(
+        retry
+            .iter()
+            .filter(|(_, state)| retry_counting_down(state))
+            .map(|(id, _)| id.clone()),
+    );
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Titles of `ids`, in the order the sidebar chat list shows them: project
+/// order, then conversation order inside each project.
+fn titles_in_chat_list_order(store: &chat::ChatStore, ids: &[String]) -> Vec<String> {
+    store
+        .projects
+        .iter()
+        .flat_map(|project| project.conversations.iter())
+        .filter(|conv| ids.iter().any(|id| id == &conv.id))
+        .map(|conv| conv.title.clone())
+        .collect()
 }
 
 pub fn open_folder(path: &Path) {
@@ -4515,6 +7793,17 @@ pub fn open_folder(path: &Path) {
     let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
 }
 
+/// Flush a pending conversation-store write when the app goes away, so quitting
+/// inside the debounce window never loses the last edits.
+impl Drop for App {
+    fn drop(&mut self) {
+        if self.chat_save_dirty {
+            self.chat_save_dirty = false;
+            let _ = chat::save_store(&self.chat);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::LiveOutput;
@@ -4523,14 +7812,14 @@ mod tests {
     #[test]
     fn into_rounds_keeps_earlier_text_and_hands_trailing_text_to_the_message() {
         let live = LiveOutput {
-            rounds: vec![AgentRound {
+            rounds: std::sync::Arc::new(vec![AgentRound {
                 reasoning: "先读文件".into(),
                 content: "我先看看渲染逻辑。".into(),
                 tools: vec![ToolTrace::new("read_file", "src/app.js")
                     .with_kind(ToolKind::Read)
                     .with_target("src/app.js")],
                 confirmation: None,
-            }],
+            }]),
             current_reasoning: "再确认排序".into(),
             current_traces: vec![ToolTrace::new("run_command", "cargo test")
                 .with_kind(ToolKind::Command)
@@ -4548,5 +7837,543 @@ mod tests {
         assert_eq!(rounds[1].tools.len(), 1);
         // Trailing text is the message body, so the round does not repeat it.
         assert!(rounds[1].content.is_empty());
+    }
+
+    #[test]
+    fn live_timeline_records_mid_turn_mode_switch_and_plan() {
+        use super::{apply_live_progress, LiveTurn};
+        use crate::agent::Progress;
+        use crate::chat::{ChatMode, PlanStep, PlanStepStatus};
+
+        let mut turn = LiveTurn::default();
+        assert!(turn.mode.is_none());
+        apply_live_progress(
+            &mut turn,
+            &Progress::ModeChanged {
+                mode: ChatMode::Plan,
+            },
+        );
+        assert_eq!(turn.mode, Some(ChatMode::Plan));
+        assert!(turn.status.contains("规划") || turn.status.contains("Plan"));
+
+        let steps = vec![PlanStep {
+            title: "改代码".into(),
+            status: PlanStepStatus::Pending,
+        }];
+        apply_live_progress(
+            &mut turn,
+            &Progress::PlanUpdated {
+                steps: steps.clone(),
+            },
+        );
+        assert_eq!(turn.plan.as_deref(), Some(steps.as_slice()));
+    }
+
+    #[test]
+    fn live_timeline_keeps_pre_tool_text_above_the_running_tool() {
+        use super::{apply_live_progress, LiveTurn};
+        use crate::agent::Progress;
+
+        let mut turn = LiveTurn::default();
+        apply_live_progress(&mut turn, &Progress::CallingModel { round: 1 });
+        apply_live_progress(
+            &mut turn,
+            &Progress::ReasoningDelta {
+                text: "先读一下渲染代码".into(),
+            },
+        );
+        apply_live_progress(
+            &mut turn,
+            &Progress::ContentDelta {
+                text: "我先看看渲染逻辑。".into(),
+            },
+        );
+        apply_live_progress(
+            &mut turn,
+            &Progress::RunningTool {
+                name: "read_file".into(),
+                detail: "src/app.js".into(),
+            },
+        );
+        // Text streamed before the tool call is closed into its own segment so
+        // it renders above the tool card, never under a running tool.
+        assert_eq!(turn.output.rounds.len(), 1);
+        assert_eq!(turn.output.rounds[0].content, "我先看看渲染逻辑。");
+        assert_eq!(turn.output.rounds[0].reasoning, "先读一下渲染代码");
+        assert!(turn.output.rounds[0].tools.is_empty());
+        assert!(turn.output.current_content.is_empty());
+        assert!(turn.output.current_reasoning.is_empty());
+        assert_eq!(turn.output.current_traces.len(), 1);
+
+        // Streamed command output fills the running tool only.
+        apply_live_progress(
+            &mut turn,
+            &Progress::ToolOutput {
+                text: "fn render() {}\n".into(),
+            },
+        );
+        assert!(turn.output.current_content.is_empty());
+        assert_eq!(turn.output.rounds.len(), 1);
+        assert!(turn.output.current_traces[0].preview.contains("fn render"));
+
+        // A second tool of the same round adds no empty segment.
+        apply_live_progress(
+            &mut turn,
+            &Progress::RunningTool {
+                name: "read_file".into(),
+                detail: "src/chat.rs".into(),
+            },
+        );
+        assert_eq!(turn.output.rounds.len(), 1);
+        assert_eq!(turn.output.current_traces.len(), 2);
+
+        // The next model round streams its answer below the tools.
+        apply_live_progress(&mut turn, &Progress::CallingModel { round: 2 });
+        apply_live_progress(
+            &mut turn,
+            &Progress::ContentDelta {
+                text: "已经改好。".into(),
+            },
+        );
+        assert_eq!(turn.output.rounds.len(), 2);
+        assert!(turn.output.rounds[1].content.is_empty());
+        assert_eq!(turn.output.rounds[1].tools.len(), 2);
+        let rounds = super::unwrap_live(turn.output).into_rounds();
+        assert_eq!(rounds.len(), 2);
+        assert_eq!(rounds[0].content, "我先看看渲染逻辑。");
+        assert_eq!(rounds[1].tools.len(), 2);
+    }
+
+    #[test]
+    fn model_error_text_is_recognised_for_the_retry_button() {
+        assert!(super::is_model_error_text(
+            "调用模型失败：HTTP 401：Authentication Fails, Your api key: ****750e is invalid"
+        ));
+        assert!(super::is_model_error_text(
+            "Model request failed: HTTP 401: invalid api key"
+        ));
+        // A reply that failed mid-continuation keeps the error as its last line.
+        assert!(super::is_model_error_text(
+            "已经改好文件。\n\n调用模型失败：HTTP 500：upstream error"
+        ));
+        // Normal replies and the "no model configured" notice stay untouched.
+        assert!(!super::is_model_error_text("已经完成修改。"));
+        assert!(!super::is_model_error_text(
+            "尚未配置可用的大模型 API（设置 → 大模型 API）。"
+        ));
+        assert!(!super::is_model_error_text(""));
+    }
+
+    #[test]
+    fn joins_and_walks_remote_browse_paths() {
+        assert_eq!(super::join_remote_path("/home/dev", "src"), "/home/dev/src");
+        assert_eq!(super::join_remote_path("/home/dev/", "src"), "/home/dev/src");
+        assert_eq!(super::join_remote_path("~", "proj"), "~/proj");
+        assert_eq!(super::remote_parent_path("/home/dev/src"), "/home/dev");
+        assert_eq!(super::remote_parent_path("/home"), "/");
+        assert_eq!(super::remote_parent_path("/"), "/");
+        assert_eq!(super::remote_parent_path("~"), "~");
+    }
+
+    #[test]
+    fn parses_remote_project_keys_back_into_host_and_dir() {
+        // Absolute remote directories survive the `ssh://host/dir` round trip.
+        assert_eq!(
+            super::parse_remote_project_key("ssh://dev-box/home/dev/app"),
+            Some(("dev-box".to_string(), "/home/dev/app".to_string()))
+        );
+        assert_eq!(
+            super::parse_remote_project_key("ssh://dev-box/srv"),
+            Some(("dev-box".to_string(), "/srv".to_string()))
+        );
+        // Home-relative directories are ambiguous in a key and need the store.
+        assert_eq!(super::parse_remote_project_key("ssh://dev-box/~/app"), None);
+        // Not a remote key at all.
+        assert_eq!(super::parse_remote_project_key("/home/dev/app"), None);
+        assert_eq!(super::parse_remote_project_key("ssh://"), None);
+    }
+
+    #[test]
+    fn remote_browser_rows_keep_dotfiles_and_drop_nested_entries() {
+        let entry = |name: &str, is_dir: bool, depth: usize| crate::ssh::RemoteEntry {
+            path: name.to_string(),
+            name: name.to_string(),
+            is_dir,
+            depth,
+        };
+        let rows = super::browse_items_from_entries(vec![
+            entry("README.md", false, 0),
+            entry("src", true, 0),
+            entry("main.rs", false, 1),
+            entry(".bashrc", false, 0),
+            entry(".ssh", true, 0),
+        ]);
+        let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+        // Directories come first, and dotfiles are listed instead of being
+        // silently dropped (which made a dotfile-only home dir look empty).
+        assert_eq!(names, vec![".ssh", "src", ".bashrc", "README.md"]);
+    }
+
+    #[test]
+    fn composer_draft_stays_with_its_own_conversation() {
+        use super::swap_composer_draft;
+        use std::collections::HashMap;
+
+        let mut drafts: HashMap<String, String> = HashMap::new();
+        let mut owner = Some("conv-a".to_string());
+
+        // Typing in chat A, then opening chat B: B starts empty, A keeps its text.
+        let shown = swap_composer_draft(
+            &mut drafts,
+            &mut owner,
+            Some("conv-b".to_string()),
+            "给表格加导出按钮",
+        );
+        assert_eq!(shown, "");
+        assert_eq!(owner.as_deref(), Some("conv-b"));
+        assert_eq!(
+            drafts.get("conv-a").map(String::as_str),
+            Some("给表格加导出按钮")
+        );
+
+        // Typing in B, then going back to A: A's draft comes back, B's is kept.
+        let shown = swap_composer_draft(
+            &mut drafts,
+            &mut owner,
+            Some("conv-a".to_string()),
+            "另一条需求",
+        );
+        assert_eq!(shown, "给表格加导出按钮");
+        assert_eq!(drafts.get("conv-b").map(String::as_str), Some("另一条需求"));
+
+        // A chat that was never typed in opens with an empty composer.
+        let shown = swap_composer_draft(
+            &mut drafts,
+            &mut owner,
+            Some("conv-c".to_string()),
+            "给表格加导出按钮",
+        );
+        assert_eq!(shown, "");
+        assert!(!drafts.contains_key("conv-c"));
+
+        // Whitespace-only text leaves no draft behind.
+        let shown = swap_composer_draft(
+            &mut drafts,
+            &mut owner,
+            Some("conv-a".to_string()),
+            "  \n ",
+        );
+        assert_eq!(shown, "给表格加导出按钮");
+        assert!(!drafts.contains_key("conv-c"));
+
+        // Staying in the same chat changes nothing.
+        let shown = swap_composer_draft(
+            &mut drafts,
+            &mut owner,
+            Some("conv-a".to_string()),
+            "改到一半",
+        );
+        assert_eq!(shown, "改到一半");
+        assert_eq!(drafts.get("conv-a").map(String::as_str), Some("给表格加导出按钮"));
+    }
+
+    #[test]
+    fn restored_draft_puts_the_caret_at_the_end() {
+        use super::draft_caret_position;
+        use gpui_kit::component::input::Position;
+
+        // Nothing to place a caret after in an empty draft.
+        assert_eq!(draft_caret_position(""), None);
+        // Single line: caret after the last character.
+        assert_eq!(draft_caret_position("加导出按钮"), Some(Position::new(0, 5)));
+        // Multi-line: last line, column counted in characters (not bytes), so
+        // CJK and multi-byte text land at the real end of the text.
+        assert_eq!(
+            draft_caret_position("第一行\n第二行 ok"),
+            Some(Position::new(1, 6))
+        );
+        // A trailing newline means an empty last line.
+        assert_eq!(draft_caret_position("abc\n"), Some(Position::new(1, 0)));
+    }
+
+    #[test]
+    fn confirmation_continuation_merges_only_into_the_last_message() {
+        use super::continuation_target_index;
+        use crate::chat::{AiMessage, Role};
+
+        // Picking an offered option records the answer on the card itself and
+        // keeps the turn inside the same reply.
+        let messages = vec![AiMessage::user("改一下首页"), AiMessage::ai("要改哪个页面？")];
+        assert_eq!(continuation_target_index(&messages, 1), Some(1));
+
+        // A custom "其他" answer appends a user message after the card, so the
+        // continuation must become a new reply below that answer instead of
+        // merging into the earlier reply (which would leave the answer at the
+        // very bottom of the timeline).
+        let messages = vec![
+            AiMessage::user("改一下首页"),
+            AiMessage::ai("要改哪个页面？"),
+            AiMessage::user("其他：只改顶部导航栏"),
+        ];
+        assert_eq!(continuation_target_index(&messages, 1), None);
+        assert_eq!(messages[2].role, Role::User);
+        assert_eq!(continuation_target_index(&messages, 2), Some(2));
+    }
+
+    #[test]
+    fn executing_chats_are_the_responding_ones_plus_auto_retries() {
+        use super::{executing_chat_ids, retry_counting_down, RetryState};
+        use std::collections::{HashMap, HashSet};
+
+        let retry_state = |seconds_left: Option<u32>| RetryState {
+            message_index: 0,
+            auto_attempts: 0,
+            seconds_left,
+            timer_id: 0,
+        };
+        let responding: HashSet<String> = ["conv-live".to_string()].into_iter().collect();
+        let retry: HashMap<String, RetryState> = [
+            // Automatic retry still counting down: the chat keeps spinning.
+            ("conv-retrying".to_string(), retry_state(Some(3))),
+            // Automatic retries exhausted: only the manual "重试" button is
+            // offered, nothing is running and nothing spins.
+            ("conv-failed".to_string(), retry_state(None)),
+        ]
+        .into_iter()
+        .collect();
+
+        assert_eq!(
+            executing_chat_ids(&responding, &retry),
+            vec!["conv-live".to_string(), "conv-retrying".to_string()]
+        );
+        assert!(retry_counting_down(&retry_state(Some(1))));
+        assert!(!retry_counting_down(&retry_state(None)));
+    }
+
+    #[test]
+    fn running_titles_follow_the_order_of_the_chat_list() {
+        use super::titles_in_chat_list_order;
+        use crate::chat::{ChatMode, ChatStore, PermissionMode};
+
+        let mut store = ChatStore::default();
+        let first = store.ensure_project("/tmp/one", "one", 1);
+        let second = store.ensure_project("/tmp/two", "two", 2);
+        let new_chat = |store: &mut ChatStore, project, title: &str, now: u64| {
+            store.create_conversation(
+                project,
+                title,
+                PermissionMode::Ask,
+                ChatMode::Edit,
+                Vec::new(),
+                now,
+            )
+        };
+        let a = new_chat(&mut store, first, "第一个对话", 10);
+        let b = new_chat(&mut store, second, "第二个对话", 20);
+        let c = new_chat(&mut store, first, "第三个对话", 30);
+
+        // Ids arrive scrambled (a HashSet has no order); the dialog lists them
+        // in project order, then conversation order inside each project.
+        let ids = vec![b.clone(), a.clone(), c.clone()];
+        assert_eq!(
+            titles_in_chat_list_order(&store, &ids),
+            vec!["第一个对话", "第三个对话", "第二个对话"]
+        );
+
+        // An id whose conversation was just deleted is simply skipped.
+        assert!(titles_in_chat_list_order(&store, &["conv-gone".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn long_conversations_keep_their_full_history_in_the_request() {
+        use super::build_agent_messages;
+        use crate::chat::{AiMessage, ChatMode, Conversation, PermissionMode};
+
+        // A conversation far beyond the model window must still produce every
+        // message: the request builder no longer drops history (that was the
+        // bug that wiped the context — and collapsed the context stats to ~0 —
+        // the moment a conversation first went over the budget). Compaction
+        // with a summary handles the window instead.
+        let mut conv = Conversation::new(
+            "conv-long",
+            "长对话",
+            PermissionMode::Ask,
+            ChatMode::Edit,
+            Vec::new(),
+            0,
+        );
+        for index in 0..40 {
+            conv.messages.push(AiMessage::user_request(&format!(
+                "第 {index} 条需求：{}",
+                "很长的描述".repeat(400)
+            )));
+            conv.messages.push(AiMessage::ai("收到，我来处理。".repeat(200)));
+        }
+        let messages = build_agent_messages(&conv, "/tmp/ws", "");
+        assert_eq!(messages.len(), conv.messages.len() + 1);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["role"], "user");
+    }
+
+    #[test]
+    fn context_estimate_key_tracks_every_input_of_the_estimate() {
+        use super::context_estimate_key;
+        use crate::chat::{
+            AiMessage, ChatMode, Conversation, PermissionMode, PlanStep, PlanStepStatus,
+        };
+
+        let conv = Conversation::new(
+            "conv-key",
+            "标题",
+            PermissionMode::AutoEdit,
+            ChatMode::Edit,
+            vec![AiMessage::user("你好"), AiMessage::ai("你好，需要我做什么？")],
+            1,
+        );
+        let base = context_estimate_key(&conv, "/tmp/ws", "");
+
+        // Same inputs: the memo hits.
+        assert_eq!(base, context_estimate_key(&conv, "/tmp/ws", ""));
+
+        // New message.
+        let mut more = conv.clone();
+        more.messages.push(AiMessage::ai("补充一句"));
+        assert_ne!(base, context_estimate_key(&more, "/tmp/ws", ""));
+
+        // Edited message text (same length, so only hashing the text catches it).
+        let mut edited = conv.clone();
+        edited.messages[0].text = "您好".into();
+        assert_ne!(base, context_estimate_key(&edited, "/tmp/ws", ""));
+
+        // Mode / permission change the tool definitions and the system prompt.
+        let mut plan_mode = conv.clone();
+        plan_mode.mode = ChatMode::Plan;
+        assert_ne!(base, context_estimate_key(&plan_mode, "/tmp/ws", ""));
+        let mut read_only = conv.clone();
+        read_only.permission = PermissionMode::ReadOnly;
+        assert_ne!(base, context_estimate_key(&read_only, "/tmp/ws", ""));
+
+        // Plan progress is part of the system prompt.
+        let mut planned = conv.clone();
+        planned.plan.push(PlanStep {
+            title: "第一步".into(),
+            status: PlanStepStatus::Pending,
+        });
+        assert_ne!(base, context_estimate_key(&planned, "/tmp/ws", ""));
+
+        // Workspace root and project memory.
+        assert_ne!(base, context_estimate_key(&conv, "/tmp/other", ""));
+        assert_ne!(base, context_estimate_key(&conv, "/tmp/ws", "\n记忆"));
+    }
+
+    #[test]
+    fn plan_step_titles_follow_the_user_language() {
+        use super::{build_agent_messages, text_is_chinese};
+        use crate::chat::{AiMessage, ChatMode, Conversation, PermissionMode};
+
+        assert!(text_is_chinese("把客户列表加一个导出按钮"));
+        assert!(!text_is_chinese("add an export button"));
+        assert!(!text_is_chinese("src/app.rs"));
+
+        let conversation = |text: &str| {
+            let mut conv = Conversation::new(
+                "conv-lang",
+                "语言",
+                PermissionMode::AutoEdit,
+                ChatMode::Plan,
+                Vec::new(),
+                0,
+            );
+            conv.messages.push(AiMessage::user(text));
+            conv
+        };
+        let system_of = |conv: &Conversation| -> String {
+            build_agent_messages(conv, "/tmp/ws", "")[0]["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        // A Chinese user gets an explicit Simplified Chinese instruction, so
+        // the plan rendered above the composer is not in English.
+        let zh = system_of(&conversation("给客户列表加导出按钮"));
+        assert!(zh.contains("the user writes in Chinese"));
+        assert!(zh.contains("plan step title"));
+        assert!(zh.contains("Simplified Chinese"));
+
+        // An English user keeps the neutral "same language as the user" rule.
+        let en = system_of(&conversation("add an export button to the customer list"));
+        assert!(en.contains("plan step title"));
+        assert!(en.contains("in the same language as the user's latest message"));
+        assert!(!en.contains("the user writes in Chinese"));
+    }
+
+    #[test]
+    fn a_stopped_request_is_continued_with_the_next_message() {
+        use super::build_agent_messages;
+        use crate::chat::{AiMessage, ChatMode, Conversation, PermissionMode};
+
+        let conversation = |first: &str, stopped: &str, next: &str| {
+            Conversation::new(
+                "conv-stop",
+                "标题",
+                PermissionMode::AutoEdit,
+                ChatMode::Edit,
+                vec![
+                    AiMessage::user_request(first),
+                    AiMessage::ai_interrupted(stopped),
+                    AiMessage::user_request(next),
+                ],
+                0,
+            )
+        };
+        let user_turn = |conv: &Conversation| -> String {
+            let messages = build_agent_messages(conv, "/tmp/ws", "");
+            // system + a single user turn: the stopped reply is not an answer,
+            // so both requests reach the model together.
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[1]["role"], "user");
+            messages[1]["content"].as_str().unwrap().to_string()
+        };
+
+        // Stopped before anything streamed: the placeholder does not count as
+        // a reply and the next message carries both requests.
+        let mut conv = conversation(
+            "把客户列表加上导出按钮",
+            "已停止生成。",
+            "顺便把单元测试跑一遍",
+        );
+        let content = user_turn(&conv);
+        assert!(content.contains("把客户列表加上导出按钮"));
+        assert!(content.contains("顺便把单元测试跑一遍"));
+        assert!(content.contains("上一条请求的执行被停止"));
+        assert!(!content.contains("已停止生成。"));
+        assert!(content.find("导出按钮").unwrap() < content.find("单元测试").unwrap());
+
+        // The same holds for a reply that was cut off mid-sentence.
+        let partial = conversation("重构导出逻辑", "我已经改了 a.rs，接下来", "测试也要跑");
+        let content = user_turn(&partial);
+        assert!(content.contains("重构导出逻辑"));
+        assert!(content.contains("测试也要跑"));
+        assert!(!content.contains("我已经改了 a.rs"));
+
+        // English users get the English note.
+        let english = conversation("add an export button", "Generation stopped.", "and run the tests");
+        assert!(user_turn(&english).contains("previous request was interrupted"));
+
+        // Once a real reply lands, the turns stay apart and nothing is merged.
+        conv.messages.push(AiMessage::ai("两件事都做完了。"));
+        conv.messages.push(AiMessage::user_request("再补一个空态提示"));
+        let messages = build_agent_messages(&conv, "/tmp/ws", "");
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(messages[3]["role"], "user");
+        assert_eq!(messages[3]["content"], "再补一个空态提示");
+        // The stopped request is answered now; only the fresh request that was
+        // just appended is still pending.
+        assert_eq!(
+            conv.pending_user_requests(),
+            vec![conv.messages.len() - 1]
+        );
     }
 }

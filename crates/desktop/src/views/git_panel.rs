@@ -164,12 +164,19 @@ fn changes_panel(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> A
             2,
         ));
         if staged.is_empty() {
+            // Nothing staged is not a dead end any more: committing takes the
+            // whole worktree, so say so instead of showing a bare empty list.
+            let unstaged_len = unstaged.len();
+            let hint = if unstaged_len == 0 {
+                crate::i18n::tr("还没有暂存的文件", "No staged files yet").to_string()
+            } else {
+                crate::trf!(
+                    "还没有暂存的文件，提交时会自动暂存全部 {unstaged_len} 个更改",
+                    "No staged files yet — all {unstaged_len} changes are staged automatically on commit"
+                )
+            };
             body = body.child(
-                div().px(px(14.)).pb(px(6.)).child(ui::t(
-                    crate::i18n::tr("还没有暂存的文件", "No staged files yet"),
-                    11.,
-                    theme::INK_4,
-                )),
+                div().px(px(14.)).pb(px(6.)).child(ui::t(hint, 11., theme::INK_4)),
             );
         }
         for (index, (path, status)) in staged.iter().cloned().enumerate() {
@@ -811,6 +818,7 @@ fn commit_panel(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> An
     let pull_rebase = app.prefs.pull_rebase;
     let ahead = app.git.status.ahead;
     let last_result = app.git.last_result.clone();
+    let secret_blocked = app.git.secret_blocked;
 
     let header = h_flex()
         .h(px(40.))
@@ -858,23 +866,48 @@ fn commit_panel(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> An
                         .text_color(c(theme::GREEN_INK))
                         .child(msg.clone()),
                 ),
-            Err(msg) => h_flex()
-                .w_full()
-                .gap(px(6.))
-                .items_start()
-                .p(px(9.))
-                .rounded(px(8.))
-                .bg(c(theme::RED_50))
-                .child(ui::icon(IconName::CircleAlert, 13., theme::RED_INK))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(11.5))
-                        .line_height(relative(1.4))
-                        .text_color(c(theme::RED_INK))
-                        .child(msg.clone()),
-                ),
+            Err(msg) => {
+                let mut text = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(relative(1.4))
+                            .text_color(c(theme::RED_INK))
+                            .child(msg.clone()),
+                    );
+                // A blocked commit is recoverable: let the user override the
+                // secret scan with the same action (commit / commit & push).
+                if let Some(push) = secret_blocked {
+                    text = text.child(
+                        div()
+                            .id("commit-force")
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .font_weight(ui::ui_medium())
+                            .text_color(c(theme::RED_INK))
+                            .hover(|s| s.text_color(c(theme::INK)))
+                            .child(crate::i18n::tr(
+                                "仍要提交（跳过敏感信息检查）",
+                                "Commit anyway (skip the secret check)",
+                            ))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.git_commit_with(push, false, window, cx);
+                            })),
+                    );
+                }
+                h_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .items_start()
+                    .p(px(9.))
+                    .rounded(px(8.))
+                    .bg(c(theme::RED_50))
+                    .child(ui::icon(IconName::CircleAlert, 13., theme::RED_INK))
+                    .child(text)
+            }
         };
         body = body.child(banner);
     }
@@ -940,6 +973,33 @@ fn commit_panel(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> An
             .child(ui::t(format!("→ {upstream_target}"), 11.5, theme::INK_4)),
     );
 
+    // Nothing staged but the worktree is dirty: committing stages it all, so
+    // spell that out instead of leaving the user to guess.
+    if staged_count == 0 && changed_count > 0 {
+        body = body.child(
+            h_flex()
+                .w_full()
+                .gap(px(6.))
+                .items_start()
+                .p(px(9.))
+                .rounded(px(8.))
+                .bg(c(theme::BRAND_50))
+                .child(ui::icon(IconName::CircleAlert, 13., theme::BRAND_600))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .line_height(relative(1.45))
+                        .text_color(c(theme::INK_2))
+                        .child(crate::trf!(
+                            "提交时会自动暂存全部 {changed_count} 个更改（含未跟踪文件）。",
+                            "All {changed_count} changes (including untracked files) are staged automatically when you commit."
+                        )),
+                ),
+        );
+    }
+
     // Mixed staged / unstaged warning.
     if staged_count > 0 && unstaged_count > 0 {
         body = body.child(
@@ -1003,7 +1063,7 @@ fn commit_panel(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> An
 
     // Actions.
     let push_label = crate::i18n::tr("提交并推送", "Commit & push");
-    let push_ahead = ahead + if staged_count > 0 { 1 } else { 0 };
+    let push_ahead = ahead + if changed_count > 0 { 1 } else { 0 };
     body = body.child(
         v_flex()
             .w_full()

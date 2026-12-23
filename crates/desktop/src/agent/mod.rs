@@ -7,7 +7,6 @@
 //! still running.
 
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{json, Value};
@@ -18,7 +17,7 @@ use crate::file_tools;
 pub use crate::file_tools::can_write;
 use crate::model_api::{self, StreamDelta, ToolCall};
 use crate::prefs::ModelConfig;
-use crate::workspace;
+use crate::target::WorkspaceTarget;
 
 const MAX_UNKNOWN_TOOL_CALLS: usize = 4;
 const MAX_PREVIEW_LINES: usize = 6;
@@ -34,9 +33,34 @@ pub enum Progress {
     /// Streamed fragment of the model's thinking / reasoning.
     ReasoningDelta { text: String },
     RunningTool { name: String, detail: String },
+    /// Streamed chunk of a running command's output, so the chat can show the
+    /// output while the command is still executing.
+    ToolOutput { text: String },
     /// A tool call finished; the trace carries the structured metadata used by
     /// the compact summary line (`已读取 file.rs L55-124`).
     ToolDone { trace: crate::chat::ToolTrace },
+    /// The model published or updated the execution plan (plan mode).
+    PlanUpdated { steps: Vec<crate::chat::PlanStep> },
+    /// The client switched the conversation mode mid-turn (e.g. the model
+    /// published a plan in edit mode, so the turn continues in plan mode).
+    ModeChanged { mode: ChatMode },
+    /// One model call finished: token usage reported by the provider (zero
+    /// when it sent none). Emitted once per call so the UI can accumulate the
+    /// real usage without double counting across confirmation continuations.
+    ModelUsage { round: usize, usage: model_api::Usage },
+    /// Estimated token split of the request about to be sent (system prompt,
+    /// tool definitions, history, tool results and framing overhead).
+    ContextEstimate {
+        total: u64,
+        breakdown: crate::chat::ContextBreakdown,
+    },
+    /// Earlier history was compacted to fit the model window: `summarized`
+    /// messages were replaced by a model summary, `dropped` were dropped
+    /// without a summary (the summary call failed).
+    ContextCompacted {
+        summarized: usize,
+        dropped: usize,
+    },
 }
 
 /// Build a compact preview snippet for a tool result (at most
@@ -139,6 +163,11 @@ pub struct PendingWrite {
     /// Conversation messages up to the assistant tool-call message, including
     /// tool results already produced for read-only calls.
     pub messages: Vec<Value>,
+    /// Model calls made so far for this request (kept across the continuation
+    /// so the round counter does not reset after a confirmation).
+    pub model_calls: u64,
+    /// Token usage accumulated so far for this request.
+    pub usage: model_api::Usage,
 }
 
 /// A requirement confirmation requested by the model itself through the
@@ -150,6 +179,10 @@ pub struct PendingQuestion {
     pub options: Vec<String>,
     /// Conversation messages up to the assistant tool-call message.
     pub messages: Vec<Value>,
+    /// Model calls made so far for this request.
+    pub model_calls: u64,
+    /// Token usage accumulated so far for this request.
+    pub usage: model_api::Usage,
 }
 
 pub struct AgentResult {
@@ -162,6 +195,11 @@ pub struct AgentResult {
     /// Requirement confirmation requested by the model (optional).
     pub pending_question: Option<PendingQuestion>,
     pub wrote_files: bool,
+    /// Model calls made for this request so far (cumulative across
+    /// confirmation continuations).
+    pub model_calls: u64,
+    /// Token usage of this request so far.
+    pub usage: model_api::Usage,
 }
 
 fn tool_message(call: &ToolCall, content: String) -> Value {
@@ -173,6 +211,108 @@ fn tool_message(call: &ToolCall, content: String) -> Value {
 }
 
 pub const CONFIRMATION_TOOL: &str = "request_confirmation";
+pub const PLAN_TOOL: &str = "update_plan";
+
+/// Tool the model uses in plan mode to publish the step list and keep its
+/// progress up to date; the UI renders it above the composer.
+fn plan_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": PLAN_TOOL,
+            "description": "Publish or update the execution plan shown above the composer. Call it once with the full step list (statuses \"pending\") before starting the work, then call it again as each step starts (\"in_progress\") and finishes (\"done\"). Always send the complete list of steps, in order. Write every step title in the same language as the user's latest message — Simplified Chinese when the user writes Chinese. Calling it outside plan mode switches the conversation to plan mode.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "description": "Complete ordered list of plan steps",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string", "description": "Short description of the step, in the user's language (Simplified Chinese for a Chinese user)"},
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending", "in_progress", "done"],
+                                    "description": "Step status (default \"pending\")"
+                                }
+                            },
+                            "required": ["title"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["steps"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+fn parse_plan_status(raw: &str) -> crate::chat::PlanStepStatus {
+    use crate::chat::PlanStepStatus;
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "in_progress" | "inprogress" | "running" | "doing" | "active" => PlanStepStatus::InProgress,
+        "done" | "completed" | "complete" | "finished" => PlanStepStatus::Done,
+        _ => PlanStepStatus::Pending,
+    }
+}
+
+/// Parse the `update_plan` arguments: `{"steps": [{"title", "status"}]}`.
+/// Plain strings inside `steps` are accepted as pending steps too.
+fn parse_plan_args(arguments: &str) -> Result<Vec<crate::chat::PlanStep>, String> {
+    use crate::chat::{PlanStep, PlanStepStatus};
+    let value: Value = serde_json::from_str(arguments).map_err(|err| {
+        crate::trf!(
+            "工具参数不是有效 JSON：{err}",
+            "Tool arguments are not valid JSON: {err}"
+        )
+    })?;
+    let items = value
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            crate::i18n::tr("缺少 steps 参数", "Missing steps parameter").to_string()
+        })?;
+    let mut steps: Vec<PlanStep> = Vec::new();
+    for item in items {
+        let (title, status) = match item {
+            Value::String(text) => (text.trim().to_string(), PlanStepStatus::Pending),
+            Value::Object(map) => {
+                let title = map
+                    .get("title")
+                    .or_else(|| map.get("step"))
+                    .or_else(|| map.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let status = map
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(parse_plan_status)
+                    .unwrap_or(PlanStepStatus::Pending);
+                (title, status)
+            }
+            _ => continue,
+        };
+        if title.is_empty() {
+            continue;
+        }
+        steps.push(PlanStep::new(title, status));
+    }
+    if steps.is_empty() {
+        return Err(crate::i18n::tr(
+            "计划至少需要 1 个步骤",
+            "A plan needs at least 1 step",
+        )
+        .to_string());
+    }
+    if steps.len() > 20 {
+        steps.truncate(20);
+    }
+    Ok(steps)
+}
 
 fn confirmation_tool_definition() -> Value {
     json!({
@@ -249,9 +389,19 @@ fn parse_confirmation_args(arguments: &str) -> Result<(String, Vec<String>), Str
     Ok((question, options))
 }
 
-fn agent_tool_definitions(permission: PermissionMode, mode: ChatMode) -> Vec<Value> {
+/// Whether `update_plan` is offered to the model. Plan mode always plans;
+/// edit / debug mode may also decide to lay out a plan first — publishing it
+/// switches the conversation to plan mode.
+pub fn plan_tool_available(mode: ChatMode) -> bool {
+    !matches!(mode, ChatMode::Ask)
+}
+
+pub fn agent_tool_definitions(permission: PermissionMode, mode: ChatMode) -> Vec<Value> {
     let mut tools = file_tools::tool_definitions(permission, mode);
     tools.push(confirmation_tool_definition());
+    if plan_tool_available(mode) {
+        tools.push(plan_tool_definition());
+    }
     if command_tools::can_run_commands(permission, mode) {
         tools.push(command_tools::tool_definition());
     }
@@ -267,6 +417,11 @@ struct LoopState {
     permission: LivePermission,
     mode: ChatMode,
     tool_state: file_tools::ToolState,
+    /// Model calls made so far for this request (seeded from a pending
+    /// confirmation so the round counter keeps going instead of resetting).
+    model_calls: u64,
+    /// Token usage accumulated so far for this request.
+    usage: model_api::Usage,
 }
 
 /// Ask the model for the next turn. Streaming is preferred; providers that
@@ -292,7 +447,7 @@ fn request_reply(
 
 fn run_loop(
     config: &ModelConfig,
-    root: &Path,
+    target: &WorkspaceTarget,
     state: &mut LoopState,
     cancel: &AtomicBool,
     progress: &ProgressSink,
@@ -303,9 +458,9 @@ fn run_loop(
     let mut stuck_rounds = 0usize;
     let mut unknown_tool_calls = 0usize;
     let mut reasoning = String::new();
-    let mut round = 0usize;
     loop {
-        round += 1;
+        state.model_calls += 1;
+        let round = state.model_calls as usize;
         if is_cancelled(cancel) {
             return Err(cancelled_err());
         }
@@ -313,6 +468,14 @@ fn run_loop(
         // is still running: rebuild the tool list so the change applies to the
         // very next model call.
         state.tools = agent_tool_definitions(state.permission.get(), state.mode);
+        // Keep the single-turn context inside the model window: truncate old
+        // tool results before the next request, then report the split.
+        prune_tool_results(&mut state.messages, &state.tools, config.context_size);
+        let estimate = chat_context_estimate(&state.messages, &state.tools);
+        progress(Progress::ContextEstimate {
+            total: estimate.total,
+            breakdown: estimate.breakdown,
+        });
         progress(Progress::CallingModel { round });
         let tools = if state.tools.is_empty() {
             None
@@ -320,6 +483,11 @@ fn run_loop(
             Some(state.tools.as_slice())
         };
         let reply = request_reply(config, &state.messages, tools, cancel, progress)?;
+        state.usage.add(&reply.usage);
+        progress(Progress::ModelUsage {
+            round,
+            usage: reply.usage.clone(),
+        });
         if is_cancelled(cancel) {
             return Err(cancelled_err());
         }
@@ -366,6 +534,8 @@ fn run_loop(
                 pending_write: None,
                 pending_question: None,
                 wrote_files: state.wrote_files,
+                model_calls: state.model_calls,
+                usage: state.usage.clone(),
             });
         }
 
@@ -391,6 +561,8 @@ fn run_loop(
                 pending_write: None,
                 pending_question: None,
                 wrote_files: state.wrote_files,
+                model_calls: state.model_calls,
+                usage: state.usage.clone(),
             });
         }
         last_signature = Some(signature);
@@ -439,20 +611,31 @@ fn run_loop(
             let mut trace = crate::chat::ToolTrace::new(call.name.clone(), detail.clone());
             match call.name.as_str() {
                 "list_files" => {
-                    let files = workspace::list_files(root, 400);
-                    let body = if files.is_empty() {
-                        crate::i18n::tr("（工作区没有文件）", "(no files in workspace)").to_string()
-                    } else {
-                        files.join("\n")
-                    };
-                    preview = make_preview(&body);
                     trace.kind = crate::chat::ToolKind::List;
-                    trace.target = crate::trf!("{} 个文件", "{} files", files.len());
-                    state.messages.push(tool_message(call, body));
+                    match target.list_files(400) {
+                        Ok(files) => {
+                            let body = if files.is_empty() {
+                                crate::i18n::tr("（工作区没有文件）", "(no files in workspace)").to_string()
+                            } else {
+                                files.join("\n")
+                            };
+                            preview = make_preview(&body);
+                            trace.target = crate::trf!("{} 个文件", "{} files", files.len());
+                            state.messages.push(tool_message(call, body));
+                        }
+                        Err(err) => {
+                            // Never tell the model the workspace is empty when
+                            // the listing itself failed (e.g. SSH error).
+                            let result = format!("Error: {err}");
+                            preview = make_preview(&result);
+                            trace.failed = true;
+                            state.messages.push(tool_message(call, result));
+                        }
+                    }
                 }
                 "read_file" => {
                     trace.kind = crate::chat::ToolKind::Read;
-                    match file_tools::read_file_detailed(root, &call.arguments, &mut state.tool_state)
+                    match file_tools::read_file_detailed(target, &call.arguments, &mut state.tool_state)
                     {
                         Ok(outcome) => {
                             preview = make_preview(&outcome.text);
@@ -483,7 +666,7 @@ fn run_loop(
                         match file_tools::parse_write_args(&call.arguments) {
                             Ok((path, content)) => {
                                 if let Some(reason) = file_tools::write_block_reason(
-                                    root,
+                                    target,
                                     &path,
                                     &content,
                                     &state.tool_state,
@@ -498,7 +681,7 @@ fn run_loop(
                                         content.chars().count()
                                     );
                                     trace.target = path.clone();
-                                    let existing = workspace::read_text_file(root, &path)
+                                    let existing = target.read_text_file(&path)
                                         .map(|file| file.content)
                                         .unwrap_or_default();
                                     let (added, removed) =
@@ -519,7 +702,7 @@ fn run_loop(
                         let result = match file_tools::parse_write_args(&call.arguments) {
                             Ok((path, content)) => {
                                 if let Some(reason) = file_tools::write_block_reason(
-                                    root,
+                                    target,
                                     &path,
                                     &content,
                                     &state.tool_state,
@@ -528,12 +711,12 @@ fn run_loop(
                                     trace.failed = true;
                                     reason
                                 } else {
-                                    let existing = workspace::read_text_file(root, &path)
+                                    let existing = target.read_text_file(&path)
                                         .map(|file| file.content)
                                         .unwrap_or_default();
                                     let (added, removed) =
                                         file_tools::line_diff_stats(&existing, &content);
-                                    match workspace::write_text_file(root, &path, &content) {
+                                    match target.write_text_file(&path, &content) {
                                         Ok(()) => {
                                             state.wrote_files = true;
                                             state.tool_state.mark_written(&path);
@@ -579,7 +762,7 @@ fn run_loop(
                         trace.failed = true;
                         state.messages.push(tool_message(call, result));
                     } else if permission == PermissionMode::Ask {
-                        match file_tools::check_edit_file(root, &call.arguments) {
+                        match file_tools::check_edit_file(target, &call.arguments) {
                             Ok((path, description)) => {
                                 preview = description;
                                 trace.target = path.clone();
@@ -597,11 +780,17 @@ fn run_loop(
                             }
                         }
                     } else {
-                        match file_tools::edit_file_detailed(root, &call.arguments) {
+                        match file_tools::edit_file_detailed(target, &call.arguments) {
                             Ok(outcome) => {
                                 state.wrote_files = true;
                                 state.tool_state.invalidate(&outcome.path);
-                                preview = make_preview(&outcome.note);
+                                // Show the actual change (unified-diff style)
+                                // rather than a character-count summary.
+                                preview = if outcome.diff.is_empty() {
+                                    outcome.note.clone()
+                                } else {
+                                    outcome.diff.clone()
+                                };
                                 trace.target = outcome.path.clone();
                                 trace.added = outcome.added;
                                 trace.removed = outcome.removed;
@@ -636,7 +825,7 @@ fn run_loop(
                                 if command_tools::command_needs_confirmation_in(
                                     permission,
                                     &args.command,
-                                    Some(root),
+                                    target.local_path(),
                                 ) =>
                             {
                                 preview = crate::trf!(
@@ -653,7 +842,17 @@ fn run_loop(
                                 state.messages.push(tool_message(call, result));
                             }
                             Ok(_) => {
-                                match command_tools::run_command(root, &call.arguments, cancel) {
+                                let mut stream = |chunk: &str| {
+                                    progress(Progress::ToolOutput {
+                                        text: chunk.to_string(),
+                                    });
+                                };
+                                match command_tools::run_command_streaming(
+                                    target,
+                                    &call.arguments,
+                                    cancel,
+                                    Some(&mut stream),
+                                ) {
                                     Ok(result) => {
                                         state.wrote_files = true;
                                         preview = make_preview(&result);
@@ -670,6 +869,67 @@ fn run_loop(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                PLAN_TOOL => {
+                    trace.kind = crate::chat::ToolKind::Plan;
+                    // Publishing a plan is what defines plan mode: when the
+                    // model decides to plan in edit / debug mode, the turn
+                    // continues in plan mode (and the UI shows it).
+                    let switched = !matches!(state.mode, ChatMode::Plan);
+                    if switched {
+                        state.mode = ChatMode::Plan;
+                        progress(Progress::ModeChanged {
+                            mode: ChatMode::Plan,
+                        });
+                    }
+                    match parse_plan_args(&call.arguments) {
+                        Ok(steps) => {
+                            let done = steps
+                                .iter()
+                                .filter(|step| {
+                                    step.status == crate::chat::PlanStepStatus::Done
+                                })
+                                .count();
+                            let total = steps.len();
+                            let body: String = steps
+                                .iter()
+                                .enumerate()
+                                .map(|(index, step)| {
+                                    let mark = match step.status {
+                                        crate::chat::PlanStepStatus::Done => "x",
+                                        crate::chat::PlanStepStatus::InProgress => "~",
+                                        crate::chat::PlanStepStatus::Pending => " ",
+                                    };
+                                    format!("{}. [{mark}] {}", index + 1, step.title)
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            preview = make_preview(&body);
+                            trace.target = crate::trf!(
+                                "{done}/{total} 步",
+                                "{done}/{total} steps"
+                            );
+                            let result = if switched {
+                                crate::trf!(
+                                    "已切换到规划模式。计划已更新（{done}/{total} 已完成），已显示在输入框上方。请按计划继续执行，并在每步开始/结束时再次调用 update_plan 更新状态。\n{body}",
+                                    "Switched to Plan mode. Plan updated ({done}/{total} done) and shown above the composer. Continue with the plan and call update_plan again as each step starts and finishes.\n{body}"
+                                )
+                            } else {
+                                crate::trf!(
+                                    "计划已更新（{done}/{total} 已完成），已显示在输入框上方。请按计划继续执行，并在每步开始/结束时再次调用 update_plan 更新状态。\n{body}",
+                                    "Plan updated ({done}/{total} done) and shown above the composer. Continue with the plan and call update_plan again as each step starts and finishes.\n{body}"
+                                )
+                            };
+                            progress(Progress::PlanUpdated { steps });
+                            state.messages.push(tool_message(call, result));
+                        }
+                        Err(err) => {
+                            let result = format!("Error: {err}");
+                            preview = make_preview(&result);
+                            trace.failed = true;
+                            state.messages.push(tool_message(call, result));
                         }
                     }
                 }
@@ -700,8 +960,12 @@ fn run_loop(
                                         question,
                                         options,
                                         messages: state.messages.clone(),
+                                        model_calls: state.model_calls,
+                                        usage: state.usage.clone(),
                                     }),
                                     wrote_files: state.wrote_files,
+                                    model_calls: state.model_calls,
+                                    usage: state.usage.clone(),
                                 });
                             }
                             Err(err) => {
@@ -720,6 +984,9 @@ fn run_loop(
                     let mut available = String::from("list_files, read_file, request_confirmation");
                     if can_write(permission, state.mode) {
                         available.push_str(", edit_file, write_file");
+                    }
+                    if plan_tool_available(state.mode) {
+                        available.push_str(", update_plan");
                     }
                     if command_tools::can_run_commands(permission, state.mode) {
                         available.push_str(", run_command");
@@ -756,6 +1023,8 @@ fn run_loop(
                 pending_write: None,
                 pending_question: None,
                 wrote_files: state.wrote_files,
+                model_calls: state.model_calls,
+                usage: state.usage.clone(),
             });
         }
         if !pending_calls.is_empty() {
@@ -766,9 +1035,13 @@ fn run_loop(
                 pending_write: Some(PendingWrite {
                     calls: pending_calls,
                     messages: state.messages.clone(),
+                    model_calls: state.model_calls,
+                    usage: state.usage.clone(),
                 }),
                 pending_question: None,
                 wrote_files: state.wrote_files,
+                model_calls: state.model_calls,
+                usage: state.usage.clone(),
             });
         }
         if round_work == 0 && round_repeats > 0 {
@@ -786,12 +1059,198 @@ fn run_loop(
                     pending_write: None,
                     pending_question: None,
                     wrote_files: state.wrote_files,
+                    model_calls: state.model_calls,
+                    usage: state.usage.clone(),
                 });
             }
         } else {
             stuck_rounds = 0;
         }
     }
+}
+
+/// Estimate the token split of the current request (messages + tools).
+fn chat_context_estimate(messages: &[Value], tools: &[Value]) -> crate::chat::ContextEstimate {
+    let breakdown = crate::chat::estimate_messages_tokens(messages, tools);
+    crate::chat::ContextEstimate {
+        total: breakdown.total(),
+        breakdown,
+    }
+}
+
+/// Keep the head and tail of `text`, dropping the middle so a huge tool result
+/// still shows its beginning and end while using far fewer tokens.
+fn truncate_middle(text: &str, limit: usize) -> String {
+    let total = text.chars().count();
+    if total <= limit {
+        return text.to_string();
+    }
+    let head_len = (limit * 3 / 4).max(1);
+    let tail_len = limit.saturating_sub(head_len);
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = if tail_len > 0 {
+        text.chars().skip(total - tail_len).collect()
+    } else {
+        String::new()
+    };
+    let omitted = total - head_len - tail_len;
+    let marker = crate::trf!(
+        "\n…（已省略 {omitted} 字符以节省上下文，如需更多内容请缩小读取范围）\n",
+        "\n… ({omitted} chars omitted to save context; narrow the read range if you need more)\n"
+    );
+    format!("{head}{marker}{tail}")
+}
+
+/// Truncate older `role=tool` results when a tool-call turn grows past the
+/// model window. The newest tool round is kept intact; older results shrink in
+/// steps until the request fits. Returns true when anything was shortened.
+pub fn prune_tool_results(messages: &mut [Value], tools: &[Value], context_size: u64) -> bool {
+    let budget = (context_size.saturating_mul(70) / 100).max(4_000);
+    let mut estimate = crate::chat::estimate_messages_tokens(messages, tools).total();
+    if estimate <= budget {
+        return false;
+    }
+    const LIMITS: [usize; 3] = [6_000, 2_000, 600];
+    let mut changed = false;
+    for limit in LIMITS {
+        if estimate <= budget {
+            break;
+        }
+        // Keep the newest tool round (the last two messages) intact.
+        let keep_from = messages.len().saturating_sub(2);
+        for index in 0..keep_from {
+            if estimate <= budget {
+                break;
+            }
+            if messages[index].get("role").and_then(Value::as_str) != Some("tool") {
+                continue;
+            }
+            let content = messages[index]
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if content.chars().count() <= limit {
+                continue;
+            }
+            let trimmed = truncate_middle(&content, limit);
+            let before = crate::chat::estimate_tokens(&content);
+            let after = crate::chat::estimate_tokens(&trimmed);
+            messages[index]["content"] = Value::String(trimmed);
+            estimate = estimate.saturating_sub(before).saturating_add(after);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn message_token_estimate(message: &Value) -> u64 {
+    crate::chat::estimate_messages_tokens(std::slice::from_ref(message), &[]).total()
+}
+
+/// Summarize earlier history when a request would use too much of the model
+/// window. The summary replaces the older messages (keeping the task context
+/// instead of silently dropping it); when the summary call fails the older
+/// messages are simply dropped so the request still fits. The system prompt
+/// and the most recent messages are always kept.
+pub fn compact_messages_if_needed(
+    config: &ModelConfig,
+    messages: Vec<Value>,
+    tools: &[Value],
+    cancel: &AtomicBool,
+    progress: &ProgressSink,
+) -> Vec<Value> {
+    let budget = (config.context_size.saturating_mul(80) / 100).max(4_000);
+    let total = crate::chat::estimate_messages_tokens(&messages, tools).total();
+    if total <= budget {
+        return messages;
+    }
+    let mut system_messages: Vec<Value> = Vec::new();
+    let mut rest: Vec<Value> = Vec::new();
+    for message in messages {
+        if message.get("role").and_then(Value::as_str) == Some("system") {
+            system_messages.push(message);
+        } else {
+            rest.push(message);
+        }
+    }
+    // Keep the newest messages that fit in ~45% of the budget; everything
+    // older is summarized (or dropped when summarization is unavailable).
+    let keep_budget = (budget * 45 / 100).max(2_000);
+    let mut kept: Vec<Value> = Vec::new();
+    let mut kept_tokens = 0u64;
+    let mut split = rest.len();
+    for (index, message) in rest.iter().enumerate().rev() {
+        let tokens = message_token_estimate(message);
+        if !kept.is_empty() && kept_tokens + tokens > keep_budget {
+            break;
+        }
+        kept_tokens += tokens;
+        split = index;
+        kept.push(message.clone());
+    }
+    kept.reverse();
+    if split == 0 {
+        let mut out = system_messages;
+        out.extend(kept);
+        return out;
+    }
+    let older = &rest[..split];
+    let transcript = older
+        .iter()
+        .map(|message| {
+            let role = message.get("role").and_then(Value::as_str).unwrap_or("user");
+            let content = message.get("content").and_then(Value::as_str).unwrap_or("");
+            let content = truncate_middle(content, 2_000);
+            format!("{role}: {content}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let summary_messages = vec![
+        json!({
+            "role": "system",
+            "content": "Summarize the earlier conversation so the assistant can continue the task. Keep the user's goal, decisions, files changed, important findings and open questions. Be concise (bullet points, same language as the conversation). Output the summary only.",
+        }),
+        json!({ "role": "user", "content": transcript }),
+    ];
+    let mut summary = String::new();
+    if let Ok(reply) = model_api::chat_completion_cancellable(
+        config,
+        &summary_messages,
+        None,
+        Some(cancel),
+    ) {
+        if !reply.usage.is_zero() {
+            progress(Progress::ModelUsage {
+                round: 0,
+                usage: reply.usage.clone(),
+            });
+        }
+        summary = reply.content.trim().to_string();
+    }
+    let mut out = system_messages;
+    if !summary.is_empty() {
+        out.push(json!({
+            "role": "system",
+            "content": format!(
+                "Earlier conversation summary (compacted to save context):\n{summary}"
+            ),
+        }));
+        progress(Progress::ContextCompacted {
+            summarized: older.len(),
+            dropped: 0,
+        });
+    } else {
+        // The summary call failed: the older messages are dropped so the
+        // request still fits. Report it so the UI can tell the user that
+        // earlier context was left out instead of silently forgetting it.
+        progress(Progress::ContextCompacted {
+            summarized: 0,
+            dropped: older.len(),
+        });
+    }
+    out.extend(kept);
+    out
 }
 
 /// Ask the model for a short conversation title derived from the first user
@@ -829,7 +1288,7 @@ pub fn generate_title(config: &ModelConfig, user_text: &str) -> Result<String, S
 
 pub fn run(
     config: &ModelConfig,
-    root: &Path,
+    target: &WorkspaceTarget,
     permission: PermissionMode,
     mode: ChatMode,
     messages: Vec<Value>,
@@ -838,7 +1297,7 @@ pub fn run(
     let progress = |_: Progress| {};
     run_with_progress(
         config,
-        root,
+        target,
         permission,
         mode,
         messages,
@@ -849,7 +1308,7 @@ pub fn run(
 
 pub fn run_with_progress(
     config: &ModelConfig,
-    root: &Path,
+    target: &WorkspaceTarget,
     permission: PermissionMode,
     mode: ChatMode,
     messages: Vec<Value>,
@@ -858,7 +1317,7 @@ pub fn run_with_progress(
 ) -> Result<AgentResult, String> {
     run_with_live_permission(
         config,
-        root,
+        target,
         LivePermission::new(permission),
         mode,
         messages,
@@ -872,7 +1331,7 @@ pub fn run_with_progress(
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_live_permission(
     config: &ModelConfig,
-    root: &Path,
+    target: &WorkspaceTarget,
     permission: LivePermission,
     mode: ChatMode,
     messages: Vec<Value>,
@@ -887,8 +1346,10 @@ pub fn run_with_live_permission(
         permission,
         mode,
         tool_state: file_tools::ToolState::default(),
+        model_calls: 0,
+        usage: model_api::Usage::default(),
     };
-    run_loop(config, root, &mut state, cancel, progress)
+    run_loop(config, target, &mut state, cancel, progress)
 }
 
 /// What to do with a batch of tool calls that were waiting for confirmation.
@@ -913,7 +1374,7 @@ enum PendingAction {
     Forbid(String),
 }
 
-fn pending_action(call: &ToolCall, permission: PermissionMode, root: &Path) -> PendingAction {
+fn pending_action(call: &ToolCall, permission: PermissionMode, target: &WorkspaceTarget) -> PendingAction {
     let is_command = call.name == "run_command";
     match permission {
         PermissionMode::FullAccess => PendingAction::Execute,
@@ -922,7 +1383,7 @@ fn pending_action(call: &ToolCall, permission: PermissionMode, root: &Path) -> P
                 && command_tools::command_arguments_need_confirmation_in(
                     PermissionMode::AutoEdit,
                     &call.arguments,
-                    Some(root),
+                    target.local_path(),
                 )
             {
                 PendingAction::KeepPending
@@ -949,44 +1410,93 @@ fn pending_action(call: &ToolCall, permission: PermissionMode, root: &Path) -> P
 
 /// Execute one tool call that was previously queued for confirmation.
 fn run_pending_call(
-    root: &Path,
+    target: &WorkspaceTarget,
     call: &ToolCall,
     cancel: &AtomicBool,
     wrote_files: &mut bool,
+    progress: &ProgressSink,
 ) -> Result<String, String> {
-    if call.name == "edit_file" {
-        return Ok(match file_tools::edit_file(root, &call.arguments) {
-            Ok((_path, edit_note)) => {
+    // A queued call runs the same way as a direct one, so it also shows up in
+    // the live timeline (with streamed output for `run_command`).
+    let detail = tool_detail(call);
+    progress(Progress::RunningTool {
+        name: call.name.clone(),
+        detail: detail.clone(),
+    });
+    let mut trace = crate::chat::ToolTrace::new(call.name.clone(), detail)
+        .with_kind(crate::chat::ToolTrace::kind_for_tool(&call.name));
+    let mut preview_override: Option<String> = None;
+    let outcome = if call.name == "edit_file" {
+        match file_tools::edit_file_detailed(target, &call.arguments) {
+            Ok(edit) => {
                 *wrote_files = true;
-                edit_note
+                trace.target = edit.path.clone();
+                trace.added = edit.added;
+                trace.removed = edit.removed;
+                // Show the actual change (unified-diff style) in the panel.
+                if !edit.diff.is_empty() {
+                    preview_override = Some(edit.diff);
+                }
+                Ok(edit.note)
             }
-            Err(err) => format!("Error: {err}"),
-        });
-    }
-    if call.name == "run_command" {
-        return match command_tools::run_command(root, &call.arguments, cancel) {
+            Err(err) => {
+                trace.failed = true;
+                Ok(format!("Error: {err}"))
+            }
+        }
+    } else if call.name == "run_command" {
+        if let Ok(args) = command_tools::parse_command_args(&call.arguments) {
+            trace.target = args.command;
+        }
+        let mut stream = |chunk: &str| {
+            progress(Progress::ToolOutput {
+                text: chunk.to_string(),
+            });
+        };
+        match command_tools::run_command_streaming(
+            target,
+            &call.arguments,
+            cancel,
+            Some(&mut stream),
+        ) {
             Ok(command_result) => {
                 *wrote_files = true;
                 Ok(command_result)
             }
-            Err(err) if err == model_api::REQUEST_CANCELLED => Err(cancelled_err()),
-            Err(err) => Ok(format!("Error: {err}")),
-        };
-    }
-    Ok(match file_tools::parse_write_args(&call.arguments) {
-        Ok((path, content)) => match workspace::write_text_file(root, &path, &content) {
-            Ok(()) => {
-                *wrote_files = true;
-                crate::trf!(
-                    "已写入 {path}（{} 字符）",
-                    "Wrote {path} ({} chars)",
-                    content.chars().count()
-                )
+            Err(err) if err == model_api::REQUEST_CANCELLED => return Err(cancelled_err()),
+            Err(err) => {
+                trace.failed = true;
+                Ok(format!("Error: {err}"))
             }
-            Err(err) => format!("Error: {err}"),
-        },
-        Err(err) => format!("Error: {err}"),
-    })
+        }
+    } else {
+        Ok(match file_tools::parse_write_args(&call.arguments) {
+            Ok((path, content)) => match target.write_text_file(&path, &content) {
+                Ok(()) => {
+                    *wrote_files = true;
+                    trace.target = path.clone();
+                    crate::trf!(
+                        "已写入 {path}（{} 字符）",
+                        "Wrote {path} ({} chars)",
+                        content.chars().count()
+                    )
+                }
+                Err(err) => {
+                    trace.failed = true;
+                    format!("Error: {err}")
+                }
+            },
+            Err(err) => {
+                trace.failed = true;
+                format!("Error: {err}")
+            }
+        })
+    };
+    if let Ok(result) = &outcome {
+        trace.preview = preview_override.unwrap_or_else(|| make_preview(result));
+    }
+    progress(Progress::ToolDone { trace });
+    outcome
 }
 
 fn denial_message(name: &str, note: Option<&str>) -> String {
@@ -1022,7 +1532,7 @@ fn denial_message(name: &str, note: Option<&str>) -> String {
 /// the write was denied (optionally with the user's custom feedback).
 pub fn continue_after_write(
     config: &ModelConfig,
-    root: &Path,
+    target: &WorkspaceTarget,
     permission: PermissionMode,
     mode: ChatMode,
     pending: PendingWrite,
@@ -1038,7 +1548,7 @@ pub fn continue_after_write(
     };
     continue_after_write_with_live_permission(
         config,
-        root,
+        target,
         LivePermission::new(permission),
         mode,
         pending,
@@ -1051,7 +1561,7 @@ pub fn continue_after_write(
 #[allow(clippy::too_many_arguments)]
 pub fn continue_after_write_with_progress(
     config: &ModelConfig,
-    root: &Path,
+    target: &WorkspaceTarget,
     permission: PermissionMode,
     mode: ChatMode,
     pending: PendingWrite,
@@ -1067,7 +1577,7 @@ pub fn continue_after_write_with_progress(
     };
     continue_after_write_with_live_permission(
         config,
-        root,
+        target,
         LivePermission::new(permission),
         mode,
         pending,
@@ -1085,7 +1595,7 @@ pub fn continue_after_write_with_progress(
 #[allow(clippy::too_many_arguments)]
 pub fn continue_after_write_with_live_permission(
     config: &ModelConfig,
-    root: &Path,
+    target: &WorkspaceTarget,
     permission: LivePermission,
     mode: ChatMode,
     pending: PendingWrite,
@@ -1096,15 +1606,25 @@ pub fn continue_after_write_with_live_permission(
     if is_cancelled(cancel) {
         return Err(cancelled_err());
     }
-    let mut messages = pending.messages;
+    let PendingWrite {
+        calls,
+        messages: pending_messages,
+        model_calls,
+        usage,
+    } = pending;
+    let mut messages = pending_messages;
     let mut wrote_files = false;
     let mut still_pending: Vec<ToolCall> = Vec::new();
-    for call in &pending.calls {
+    for call in &calls {
         let result = match &decision {
-            PendingDecision::Allow => run_pending_call(root, call, cancel, &mut wrote_files)?,
+            PendingDecision::Allow => {
+                run_pending_call(target, call, cancel, &mut wrote_files, progress)?
+            }
             PendingDecision::Deny(note) => denial_message(&call.name, note.as_deref()),
-            PendingDecision::Recheck => match pending_action(call, permission.get(), root) {
-                PendingAction::Execute => run_pending_call(root, call, cancel, &mut wrote_files)?,
+            PendingDecision::Recheck => match pending_action(call, permission.get(), target) {
+                PendingAction::Execute => {
+                    run_pending_call(target, call, cancel, &mut wrote_files, progress)?
+                }
                 PendingAction::Forbid(reason) => reason,
                 PendingAction::KeepPending => {
                     still_pending.push(call.clone());
@@ -1122,9 +1642,13 @@ pub fn continue_after_write_with_live_permission(
             pending_write: Some(PendingWrite {
                 calls: still_pending,
                 messages,
+                model_calls,
+                usage: usage.clone(),
             }),
             pending_question: None,
             wrote_files,
+            model_calls,
+            usage,
         });
     }
     let tools = agent_tool_definitions(permission.get(), mode);
@@ -1135,8 +1659,10 @@ pub fn continue_after_write_with_live_permission(
         permission,
         mode,
         tool_state: file_tools::ToolState::default(),
+        model_calls,
+        usage,
     };
-    run_loop(config, root, &mut state, cancel, progress)
+    run_loop(config, target, &mut state, cancel, progress)
 }
 
 /// Continue a turn after the user answered a model-requested requirement
@@ -1145,7 +1671,7 @@ pub fn continue_after_write_with_live_permission(
 #[allow(clippy::too_many_arguments)]
 pub fn continue_after_question_with_live_permission(
     config: &ModelConfig,
-    root: &Path,
+    target: &WorkspaceTarget,
     permission: LivePermission,
     mode: ChatMode,
     pending: PendingQuestion,
@@ -1156,13 +1682,20 @@ pub fn continue_after_question_with_live_permission(
     if is_cancelled(cancel) {
         return Err(cancelled_err());
     }
-    let mut messages = pending.messages;
+    let PendingQuestion {
+        call,
+        messages: pending_messages,
+        model_calls,
+        usage,
+        ..
+    } = pending;
+    let mut messages = pending_messages;
     let content = crate::trf!(
         "用户对需求确认的回答：{answer}",
         "User's answer to the requirement confirmation: {answer}",
         answer = answer.trim()
     );
-    messages.push(tool_message(&pending.call, content));
+    messages.push(tool_message(&call, content));
     let tools = agent_tool_definitions(permission.get(), mode);
     let mut state = LoopState {
         messages,
@@ -1171,8 +1704,10 @@ pub fn continue_after_question_with_live_permission(
         permission,
         mode,
         tool_state: file_tools::ToolState::default(),
+        model_calls,
+        usage,
     };
-    run_loop(config, root, &mut state, cancel, progress)
+    run_loop(config, target, &mut state, cancel, progress)
 }
 
 #[cfg(test)]
@@ -1256,14 +1791,14 @@ mod tests {
             json!({"role": "system", "content": "test"}),
             json!({"role": "user", "content": "modify a.txt"}),
         ];
-        let first = run(&config, &dir, PermissionMode::Ask, ChatMode::Edit, messages).unwrap();
+        let first = run(&config, &WorkspaceTarget::local(dir.clone()), PermissionMode::Ask, ChatMode::Edit, messages).unwrap();
         let pending = first.pending_write.expect("write should wait for confirmation");
         assert_eq!(pending.calls.len(), 1);
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "old");
 
         let done = continue_after_write(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             PermissionMode::Ask,
             ChatMode::Edit,
             pending,
@@ -1325,7 +1860,7 @@ mod tests {
             json!({"role": "system", "content": "test"}),
             json!({"role": "user", "content": "改一下页面"}),
         ];
-        let first = run(&config, &dir, PermissionMode::AutoEdit, ChatMode::Edit, messages).unwrap();
+        let first = run(&config, &WorkspaceTarget::local(dir.clone()), PermissionMode::AutoEdit, ChatMode::Edit, messages).unwrap();
         assert!(first.pending_write.is_none());
         let pending = first
             .pending_question
@@ -1337,7 +1872,7 @@ mod tests {
         let progress = |_: Progress| {};
         let done = continue_after_question_with_live_permission(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             LivePermission::new(PermissionMode::AutoEdit),
             ChatMode::Edit,
             pending,
@@ -1407,7 +1942,7 @@ mod tests {
         };
         let first = run_with_progress(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             PermissionMode::ReadOnly,
             ChatMode::Ask,
             messages,
@@ -1485,7 +2020,7 @@ mod tests {
         };
         let result = run_with_progress(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             PermissionMode::ReadOnly,
             ChatMode::Ask,
             messages,
@@ -1557,7 +2092,7 @@ mod tests {
         };
         let result = run_with_progress(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             PermissionMode::ReadOnly,
             ChatMode::Ask,
             messages,
@@ -1613,9 +2148,10 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let messages = vec![json!({"role": "user", "content": "hi"})];
             let progress = |_: Progress| {};
+            let target = WorkspaceTarget::local(dir_for_thread);
             run_with_progress(
                 &config,
-                &dir_for_thread,
+                &target,
                 PermissionMode::ReadOnly,
                 ChatMode::Ask,
                 messages,
@@ -1679,7 +2215,7 @@ mod tests {
             json!({"role": "system", "content": "test"}),
             json!({"role": "user", "content": "edit a.txt"}),
         ];
-        let first = run(&config, &dir, PermissionMode::Ask, ChatMode::Edit, messages).unwrap();
+        let first = run(&config, &WorkspaceTarget::local(dir.clone()), PermissionMode::Ask, ChatMode::Edit, messages).unwrap();
         let pending = first.pending_write.expect("edit should wait for confirmation");
         assert_eq!(pending.calls.len(), 1);
         assert_eq!(pending.calls[0].name, "edit_file");
@@ -1687,7 +2223,7 @@ mod tests {
 
         let done = continue_after_write(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             PermissionMode::Ask,
             ChatMode::Edit,
             pending,
@@ -1755,7 +2291,7 @@ mod tests {
         ];
         let result = run(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             PermissionMode::AutoEdit,
             ChatMode::Edit,
             messages,
@@ -1813,7 +2349,7 @@ mod tests {
         ];
         let result = run(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             PermissionMode::FullAccess,
             ChatMode::Edit,
             messages,
@@ -1873,7 +2409,7 @@ mod tests {
         ];
         let result = run(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             PermissionMode::AutoEdit,
             ChatMode::Edit,
             messages,
@@ -1935,7 +2471,7 @@ mod tests {
         ];
         let first = run(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             PermissionMode::AutoEdit,
             ChatMode::Edit,
             messages,
@@ -1948,7 +2484,7 @@ mod tests {
 
         let done = continue_after_write(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             PermissionMode::AutoEdit,
             ChatMode::Edit,
             pending,
@@ -2043,7 +2579,7 @@ mod tests {
         let progress = |_: Progress| {};
         let result = run_with_live_permission(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             live,
             ChatMode::Edit,
             messages,
@@ -2085,7 +2621,7 @@ mod tests {
         let progress = |_: Progress| {};
         let first = run_with_live_permission(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             live.clone(),
             ChatMode::Edit,
             messages,
@@ -2101,7 +2637,7 @@ mod tests {
         live.set(PermissionMode::AutoEdit);
         let done = continue_after_write_with_live_permission(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             live,
             ChatMode::Edit,
             pending,
@@ -2141,7 +2677,7 @@ mod tests {
         ];
         let result = run(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             PermissionMode::AutoEdit,
             ChatMode::Edit,
             messages,
@@ -2184,7 +2720,7 @@ mod tests {
         let progress = |_: Progress| {};
         let first = run_with_live_permission(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             live.clone(),
             ChatMode::Edit,
             messages,
@@ -2197,7 +2733,7 @@ mod tests {
         live.set(PermissionMode::AutoEdit);
         let again = continue_after_write_with_live_permission(
             &config,
-            &dir,
+            &WorkspaceTarget::local(dir.clone()),
             live,
             ChatMode::Edit,
             pending,
@@ -2217,4 +2753,320 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn plan_tool_is_offered_in_plan_mode_and_parses_steps() {
+        use crate::chat::PlanStepStatus;
+
+        let names = |tools: Vec<Value>| -> Vec<String> {
+            tools
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+                .collect()
+        };
+        let plan_tools = names(agent_tool_definitions(
+            PermissionMode::AutoEdit,
+            ChatMode::Plan,
+        ));
+        assert!(plan_tools.contains(&"update_plan".to_string()));
+        // The tool description tells the model to write step titles in the
+        // user's language, so a Chinese chat shows a Chinese plan.
+        let plan_tool = agent_tool_definitions(PermissionMode::AutoEdit, ChatMode::Plan)
+            .into_iter()
+            .find(|tool| tool["function"]["name"] == "update_plan")
+            .expect("update_plan tool definition");
+        let description = plan_tool["function"]["description"].as_str().unwrap();
+        assert!(description.contains("same language as the user's latest message"));
+        assert!(description.contains("Simplified Chinese"));
+        // Plan mode can edit files and run commands now.
+        assert!(plan_tools.contains(&"edit_file".to_string()));
+        assert!(plan_tools.contains(&"write_file".to_string()));
+        assert!(plan_tools.contains(&"run_command".to_string()));
+
+        let edit_tools = names(agent_tool_definitions(
+            PermissionMode::AutoEdit,
+            ChatMode::Edit,
+        ));
+        // Edit mode also offers update_plan: calling it switches to plan mode.
+        assert!(edit_tools.contains(&"update_plan".to_string()));
+        assert!(names(agent_tool_definitions(
+            PermissionMode::AutoEdit,
+            ChatMode::Debug,
+        ))
+        .contains(&"update_plan".to_string()));
+        // Ask mode only explains, so no plan tool.
+        assert!(!names(agent_tool_definitions(
+            PermissionMode::FullAccess,
+            ChatMode::Ask,
+        ))
+        .contains(&"update_plan".to_string()));
+
+        let steps = parse_plan_args(
+            r#"{"steps":[{"title":"查看结构","status":"done"},{"title":"改代码","status":"in_progress"},{"title":"跑测试"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].status, PlanStepStatus::Done);
+        assert_eq!(steps[1].status, PlanStepStatus::InProgress);
+        assert_eq!(steps[2].status, PlanStepStatus::Pending);
+        assert_eq!(steps[2].title, "跑测试");
+
+        // Plain strings are accepted as pending steps.
+        let plain = parse_plan_args(r#"{"steps":["one","two"]}"#).unwrap();
+        assert_eq!(plain.len(), 2);
+        assert!(plain.iter().all(|s| s.status == PlanStepStatus::Pending));
+
+        assert!(parse_plan_args(r#"{"steps":[]}"#).is_err());
+        assert!(parse_plan_args("not json").is_err());
+    }
+
+    #[test]
+    fn edit_mode_switches_to_plan_mode_when_the_model_publishes_a_plan() {
+        let dir = test_dir("auto-plan");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let plan_reply = r#"{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"p1","type":"function","function":{"name":"update_plan","arguments":"{\"steps\":[{\"title\":\"改代码\"},{\"title\":\"跑测试\"}]}"}}]}}]}"#;
+        let server = serve_replies(
+            listener,
+            vec![plan_reply.to_string(), DONE_REPLY.to_string()],
+            |_| {},
+        );
+
+        let config = test_config(addr);
+        let messages = vec![
+            json!({"role": "system", "content": "test"}),
+            json!({"role": "user", "content": "refactor the renderer"}),
+        ];
+        let cancel = AtomicBool::new(false);
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let progress = move |event: Progress| {
+            sink.lock().unwrap().push(event);
+        };
+        let result = run_with_progress(
+            &config,
+            &WorkspaceTarget::local(dir.clone()),
+            PermissionMode::AutoEdit,
+            ChatMode::Edit,
+            messages,
+            &cancel,
+            &progress,
+        )
+        .unwrap();
+        assert_eq!(result.text, "done");
+
+        let events = std::mem::take(&mut *events.lock().unwrap());
+        // Edit mode offers update_plan and switches the turn to plan mode.
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, Progress::ModeChanged { mode } if *mode == ChatMode::Plan)));
+        let plan = events
+            .iter()
+            .find_map(|event| match event {
+                Progress::PlanUpdated { steps } => Some(steps.clone()),
+                _ => None,
+            })
+            .expect("plan published");
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].title, "改代码");
+
+        // The second model call already sees plan mode in the tool result.
+        let bodies = server.join().unwrap();
+        assert!(bodies[0].contains("update_plan"));
+        assert!(
+            bodies[1].contains("plan mode"),
+            "tool result must tell the model it switched to plan mode: {}",
+            bodies[1]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn round_counter_and_usage_survive_confirmation_continuation() {
+        let dir = test_dir("round-continuity");
+        std::fs::write(dir.join("a.txt"), "old").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let read_reply = r#"{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]}}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"prompt_tokens_details":{"cached_tokens":60}}}"#;
+        let write_reply = r#"{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c2","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"a.txt\",\"content\":\"new\"}"}}]}}],"usage":{"prompt_tokens":120,"completion_tokens":12,"total_tokens":132,"prompt_cache_hit_tokens":80}}"#;
+        let done_reply = r#"{"choices":[{"message":{"role":"assistant","content":"done"}}],"usage":{"prompt_tokens":150,"completion_tokens":5,"total_tokens":155,"prompt_tokens_details":{"cached_tokens":120}}}"#;
+        let server = serve_replies(
+            listener,
+            vec![
+                read_reply.to_string(),
+                write_reply.to_string(),
+                done_reply.to_string(),
+            ],
+            |_| {},
+        );
+        let config = test_config(addr);
+        let target = WorkspaceTarget::local(dir.clone());
+        let cancel = AtomicBool::new(false);
+
+        let first_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Progress>::new()));
+        let first_events_sink = first_events.clone();
+        let first_sink = move |event: Progress| {
+            first_events_sink.lock().unwrap().push(event);
+        };
+        let messages = vec![
+            json!({"role": "system", "content": "test"}),
+            json!({"role": "user", "content": "modify a.txt"}),
+        ];
+        let first = run_with_progress(
+            &config,
+            &target,
+            PermissionMode::Ask,
+            ChatMode::Edit,
+            messages,
+            &cancel,
+            &first_sink,
+        )
+        .unwrap();
+        // Two model calls happened before the confirmation paused the turn.
+        assert_eq!(first.model_calls, 2);
+        assert_eq!(first.usage.prompt_tokens, 220);
+        assert_eq!(first.usage.cached_tokens, 140);
+        let rounds: Vec<usize> = first_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Progress::CallingModel { round } => Some(*round),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rounds, vec![1, 2]);
+        // A context estimate is reported before every model call.
+        let estimates = first_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, Progress::ContextEstimate { .. }))
+            .count();
+        assert_eq!(estimates, 2);
+
+        let pending = first.pending_write.expect("write should wait for confirmation");
+        assert_eq!(pending.model_calls, 2);
+        assert_eq!(pending.usage.prompt_tokens, 220);
+
+        let second_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Progress>::new()));
+        let second_events_sink = second_events.clone();
+        let second_sink = move |event: Progress| {
+            second_events_sink.lock().unwrap().push(event);
+        };
+        let done = continue_after_write_with_progress(
+            &config,
+            &target,
+            PermissionMode::Ask,
+            ChatMode::Edit,
+            pending,
+            true,
+            None,
+            &cancel,
+            &second_sink,
+        )
+        .unwrap();
+        assert_eq!(done.text, "done");
+        // The round counter continues from the paused turn instead of resetting.
+        let rounds: Vec<usize> = second_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Progress::CallingModel { round } => Some(*round),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rounds, vec![3]);
+        assert_eq!(done.model_calls, 3);
+        assert_eq!(done.usage.prompt_tokens, 370);
+        assert_eq!(done.usage.cached_tokens, 260);
+        let _ = server.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prune_tool_results_truncates_old_outputs_and_keeps_newest() {
+        let big = "x".repeat(20_000);
+        let mut messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "read"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": big.clone()}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "small newest"}),
+        ];
+        // 20k ASCII chars ≈ 5000 tokens, over the 4000-token budget floor.
+        assert!(prune_tool_results(&mut messages, &[], 4_000));
+        let trimmed = messages[3]["content"].as_str().unwrap();
+        assert!(trimmed.chars().count() < big.chars().count());
+        assert!(trimmed.contains("omitted") || trimmed.contains("已省略"));
+        // The newest tool result is kept in full.
+        assert_eq!(messages[5]["content"].as_str().unwrap(), "small newest");
+        // Once it fits, pruning is a no-op.
+        assert!(!prune_tool_results(&mut messages, &[], 4_000));
+    }
+
+    #[test]
+    fn compaction_reports_older_messages_when_the_summary_call_fails() {
+        // Nothing listens on port 1, so the summary request fails and the older
+        // messages are dropped to keep the request inside the window. The loop
+        // must report that: the UI warns the user instead of silently
+        // forgetting the earlier conversation.
+        let config = ModelConfig {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "test-model".into(),
+            context_size: 4_000,
+            ..ModelConfig::default()
+        };
+        let big = "x".repeat(40_000);
+        let messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": big.clone()}),
+            json!({"role": "assistant", "content": big}),
+            json!({"role": "user", "content": "latest request"}),
+        ];
+        let cancel = AtomicBool::new(false);
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Progress>::new()));
+        let sink_events = events.clone();
+        let sink = move |event: Progress| {
+            sink_events.lock().unwrap().push(event);
+        };
+        let out = compact_messages_if_needed(&config, messages, &[], &cancel, &sink);
+        // System prompt and the newest request survive.
+        assert_eq!(out[0]["role"], "system");
+        assert_eq!(out.last().unwrap()["content"], "latest request");
+        assert!(out.len() < 4);
+        let dropped = events
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|event| match event {
+                Progress::ContextCompacted {
+                    summarized,
+                    dropped,
+                } => {
+                    assert_eq!(*summarized, 0);
+                    Some(*dropped)
+                }
+                _ => None,
+            })
+            .expect("compaction event");
+        assert_eq!(dropped, 2);
+    }
+
+    #[test]
+    fn compact_messages_keeps_short_conversations_untouched() {
+        let config = ModelConfig {
+            context_size: 128_000,
+            ..ModelConfig::default()
+        };
+        let messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        let cancel = AtomicBool::new(false);
+        let sink = |_: Progress| {};
+        let out = compact_messages_if_needed(&config, messages.clone(), &[], &cancel, &sink);
+        assert_eq!(out, messages);
+    }
 }

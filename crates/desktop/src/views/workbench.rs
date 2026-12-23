@@ -47,6 +47,8 @@ fn file_icon(name: &str) -> IconName {
 
 fn explorer_panel(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
     let folder_name = app.ws.folder_name.clone();
+    let is_remote = app.ws.remote.is_some();
+    let tree_error = app.ws.tree_error.clone();
     let active_rel = app
         .ws
         .tabs
@@ -106,7 +108,15 @@ fn explorer_panel(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> 
                         .overflow_hidden()
                         .child(ui::tb(folder_name, 12.5, theme::INK, ui::ui_medium())),
                 )
-                .child(ui::pill(crate::i18n::tr("本地", "Local"), theme::SURFACE_SOFT, theme::INK_3)),
+                .child(ui::pill(
+                    if is_remote {
+                        crate::i18n::tr("远程", "Remote")
+                    } else {
+                        crate::i18n::tr("本地", "Local")
+                    },
+                    theme::SURFACE_SOFT,
+                    theme::INK_3,
+                )),
         );
 
     let mut tree = v_flex()
@@ -116,6 +126,34 @@ fn explorer_panel(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> 
         .w_full()
         .overflow_y_scroll()
         .py(px(2.));
+
+    if let Some(err) = &tree_error {
+        // A failed listing (e.g. SSH error) must not look like an empty folder.
+        tree = tree.child(
+            div().px(px(12.)).py(px(6.)).child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(relative(1.45))
+                    .text_color(c(theme::RED_INK))
+                    .child(err.clone()),
+            ),
+        );
+    } else if rows.is_empty() {
+        tree = tree.child(
+            div().px(px(12.)).py(px(6.)).child(ui::t(
+                if is_remote {
+                    crate::i18n::tr(
+                        "远程目录为空（.git / node_modules / target 等已隐藏）",
+                        "The remote directory is empty (.git / node_modules / target are hidden)",
+                    )
+                } else {
+                    crate::i18n::tr("目录为空", "This directory is empty")
+                },
+                11.,
+                theme::INK_4,
+            )),
+        );
+    }
 
     for (index, (rel, name, is_dir, depth, status, expanded)) in rows.into_iter().enumerate() {
         let active = !is_dir && active_rel.as_deref() == Some(rel.as_str());
@@ -487,7 +525,7 @@ fn terminal_panel(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> 
     let current = app.ws.term_tab;
     let lh = app.prefs.terminal_line_height;
     let shell = app.prefs.shell.clone();
-    let workspace_dir = app.ws.root.display().to_string();
+    let workspace_dir = app.ws.target().display_root();
 
     let bar = h_flex()
         .h(px(30.))
@@ -686,6 +724,7 @@ fn ai_panel(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
         .bg(c(theme::SURFACE))
         .child(header)
         .child(crate::views::chat::render_messages(app, true, cx))
+        .child(crate::views::chat::render_pinned_confirmation(app, true, cx))
         .child(crate::views::chat::render_bottom(
             app, window, cx, true, true,
         ))

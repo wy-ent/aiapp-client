@@ -11,18 +11,17 @@
 //!   content unless that file has been read completely in this run.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 use serde_json::{json, Value};
 
 use crate::chat::{ChatMode, PermissionMode};
+use crate::target::WorkspaceTarget;
 use crate::workspace;
 
 pub const MAX_READ_CHARS: usize = 32_000;
 
 pub fn can_write(permission: PermissionMode, mode: ChatMode) -> bool {
-    !matches!(permission, PermissionMode::ReadOnly)
-        && !matches!(mode, ChatMode::Ask | ChatMode::Plan)
+    !matches!(permission, PermissionMode::ReadOnly) && !matches!(mode, ChatMode::Ask)
 }
 
 pub fn tool_definitions(permission: PermissionMode, mode: ChatMode) -> Vec<Value> {
@@ -253,8 +252,8 @@ pub struct ReadOutcome {
 /// Read a file (or a line range of it). Returns at most ~`MAX_READ_CHARS`
 /// characters of content; chunked reads carry a header with range/totals and a
 /// footer telling the caller how to fetch the next chunk.
-pub fn read_file(root: &Path, arguments: &str, state: &mut ToolState) -> String {
-    match read_file_detailed(root, arguments, state) {
+pub fn read_file(target: &WorkspaceTarget, arguments: &str, state: &mut ToolState) -> String {
+    match read_file_detailed(target, arguments, state) {
         Ok(outcome) => outcome.text,
         Err(err) => format!("Error: {err}"),
     }
@@ -263,12 +262,12 @@ pub fn read_file(root: &Path, arguments: &str, state: &mut ToolState) -> String 
 /// Like [`read_file`] but reports the covered line range and keeps errors
 /// separate from the text.
 pub fn read_file_detailed(
-    root: &Path,
+    target: &WorkspaceTarget,
     arguments: &str,
     state: &mut ToolState,
 ) -> Result<ReadOutcome, String> {
     let args = parse_read_args(arguments)?;
-    let file = workspace::read_text_file(root, &args.path)?;
+    let file = target.read_text_file(&args.path)?;
     let content = file.content;
     let path = args.path.as_str();
     let total_chars = content.chars().count();
@@ -413,14 +412,24 @@ pub fn line_diff_stats(old: &str, new: &str) -> (usize, usize) {
     if new_lines.is_empty() {
         return (0, old_lines.len());
     }
+    match lcs_table(&old_lines, &new_lines) {
+        Some(table) => {
+            let common = table[0] as usize;
+            (new_lines.len() - common, old_lines.len() - common)
+        }
+        None => (new_lines.len(), old_lines.len()),
+    }
+}
+
+/// LCS length table of two line sequences, or `None` when the table would be
+/// too large to build (callers then fall back to a coarse comparison).
+fn lcs_table(old_lines: &[&str], new_lines: &[&str]) -> Option<Vec<u32>> {
     const MAX_CELLS: usize = 400_000;
     if old_lines.len().saturating_mul(new_lines.len()) > MAX_CELLS {
-        return (new_lines.len(), old_lines.len());
+        return None;
     }
-    // LCS length table.
-    let rows = old_lines.len() + 1;
     let cols = new_lines.len() + 1;
-    let mut table = vec![0u32; rows * cols];
+    let mut table = vec![0u32; (old_lines.len() + 1) * cols];
     for i in (0..old_lines.len()).rev() {
         for j in (0..new_lines.len()).rev() {
             table[i * cols + j] = if old_lines[i] == new_lines[j] {
@@ -430,11 +439,150 @@ pub fn line_diff_stats(old: &str, new: &str) -> (usize, usize) {
             };
         }
     }
-    let common = table[0] as usize;
-    (
-        new_lines.len() - common,
-        old_lines.len() - common,
-    )
+    Some(table)
+}
+
+/// Unchanged lines kept before / after a change in a diff preview.
+const DIFF_CONTEXT_LINES: usize = 2;
+/// Maximum lines shown in the diff preview of one edit.
+pub const DIFF_PREVIEW_MAX_LINES: usize = 80;
+/// Maximum characters kept per line of a diff preview (minified files would
+/// otherwise blow up the panel).
+const DIFF_PREVIEW_MAX_COLS: usize = 200;
+
+/// Unified-diff style preview of replacing `old` with `new`, so the chat shows
+/// what actually changed instead of a character-count summary: unchanged lines
+/// are prefixed with a space, removed lines with `-`, added lines with `+`.
+/// Long unchanged runs collapse into an omission marker and the whole preview
+/// is capped at `max_lines`.
+pub fn diff_preview(old: &str, new: &str, max_lines: usize) -> String {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut ops: Vec<(char, &str)> = Vec::new();
+    match lcs_table(&old_lines, &new_lines) {
+        Some(table) => {
+            let cols = new_lines.len() + 1;
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < old_lines.len() && j < new_lines.len() {
+                if old_lines[i] == new_lines[j] {
+                    ops.push((' ', old_lines[i]));
+                    i += 1;
+                    j += 1;
+                } else if table[(i + 1) * cols + j] >= table[i * cols + j + 1] {
+                    ops.push(('-', old_lines[i]));
+                    i += 1;
+                } else {
+                    ops.push(('+', new_lines[j]));
+                    j += 1;
+                }
+            }
+            for line in &old_lines[i..] {
+                ops.push(('-', line));
+            }
+            for line in &new_lines[j..] {
+                ops.push(('+', line));
+            }
+        }
+        None => {
+            // Too large for a line-level table: show the removal, then the
+            // addition, and let the line cap trim the result.
+            for line in &old_lines {
+                ops.push(('-', line));
+            }
+            for line in &new_lines {
+                ops.push(('+', line));
+            }
+        }
+    }
+
+    // Nothing changed (a no-op edit): no preview to show.
+    if !ops.iter().any(|(kind, _)| *kind != ' ') {
+        return String::new();
+    }
+
+    // Only keep unchanged lines close to a change.
+    let mut keep = vec![false; ops.len()];
+    for (index, (kind, _)) in ops.iter().enumerate() {
+        if *kind == ' ' {
+            continue;
+        }
+        let start = index.saturating_sub(DIFF_CONTEXT_LINES);
+        let end = (index + DIFF_CONTEXT_LINES + 1).min(ops.len());
+        for flag in &mut keep[start..end] {
+            *flag = true;
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut skipped = 0usize;
+    let mut truncated = 0usize;
+    for (index, (kind, text)) in ops.iter().enumerate() {
+        if !keep[index] {
+            skipped += 1;
+            continue;
+        }
+        if skipped > 0 {
+            push_diff_line(
+                &mut lines,
+                &crate::trf!(
+                    "… 省略 {skipped} 行未变内容",
+                    "… {skipped} unchanged lines",
+                    skipped = skipped
+                ),
+                max_lines,
+                &mut truncated,
+            );
+            skipped = 0;
+        }
+        push_diff_line(
+            &mut lines,
+            &format!("{kind}{}", clip_diff_line(text)),
+            max_lines,
+            &mut truncated,
+        );
+    }
+    if skipped > 0 {
+        push_diff_line(
+            &mut lines,
+            &crate::trf!(
+                "… 省略 {skipped} 行未变内容",
+                "… {skipped} unchanged lines",
+                skipped = skipped
+            ),
+            max_lines,
+            &mut truncated,
+        );
+    }
+    if truncated > 0 {
+        lines.push(crate::trf!(
+            "… 还有 {truncated} 行未显示",
+            "… {truncated} more lines",
+            truncated = truncated
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Append one diff preview line, counting the ones dropped by the cap.
+fn push_diff_line(lines: &mut Vec<String>, line: &str, max_lines: usize, truncated: &mut usize) {
+    if lines.len() < max_lines {
+        lines.push(line.to_string());
+    } else {
+        *truncated += 1;
+    }
+}
+
+/// Clip one diff line to `DIFF_PREVIEW_MAX_COLS` characters.
+fn clip_diff_line(line: &str) -> String {
+    let mut out = String::new();
+    for (index, ch) in line.chars().enumerate() {
+        if index >= DIFF_PREVIEW_MAX_COLS {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 pub fn parse_write_args(arguments: &str) -> Result<(String, String), String> {
@@ -451,12 +599,12 @@ pub fn parse_write_args(arguments: &str) -> Result<(String, String), String> {
 /// Reject a short `write_file` over a large existing file that has not been
 /// read completely; this is what used to wipe the unread tail of big files.
 pub fn write_block_reason(
-    root: &Path,
+    target: &WorkspaceTarget,
     path: &str,
     content: &str,
     state: &ToolState,
 ) -> Option<String> {
-    let existing = workspace::read_text_file(root, path).ok()?;
+    let existing = target.read_text_file(path).ok()?;
     let existing_chars = existing.content.chars().count();
     if existing_chars <= MAX_READ_CHARS {
         return None;
@@ -526,27 +674,30 @@ fn parse_edit_args(arguments: &str) -> Result<EditArgs, String> {
 
 struct ComputedEdit {
     path: String,
-    old_chars: usize,
-    new_chars: usize,
     replacements: usize,
     added: usize,
     removed: usize,
     new_content: String,
+    /// Unified-diff style preview of the replaced snippet.
+    diff: String,
 }
 
 /// Outcome of an `edit_file` call: the note sent back to the model plus the
-/// changed line counts (drives the compact `+14 −1` summary line).
+/// changed line counts (drives the compact `+14 −1` summary line) and the diff
+/// preview shown in the transcript.
 #[derive(Clone, Debug)]
 pub struct EditOutcome {
     pub path: String,
     pub note: String,
     pub added: usize,
     pub removed: usize,
+    /// Unified-diff style preview of what changed (`-` removed, `+` added).
+    pub diff: String,
 }
 
-fn compute_edit(root: &Path, arguments: &str) -> Result<ComputedEdit, String> {
+fn compute_edit(target: &WorkspaceTarget, arguments: &str) -> Result<ComputedEdit, String> {
     let args = parse_edit_args(arguments)?;
-    let file = workspace::read_text_file(root, &args.path)?;
+    let file = target.read_text_file(&args.path)?;
     let content = file.content;
     let occurrences = content.match_indices(&args.old_text).count();
     if occurrences == 0 {
@@ -569,58 +720,62 @@ fn compute_edit(root: &Path, arguments: &str) -> Result<ComputedEdit, String> {
     } else {
         content.replacen(&args.old_text, &args.new_text, 1)
     };
-    let old_chars = content.chars().count();
-    let new_chars = new_content.chars().count();
     let (added, removed) = line_diff_stats(&args.old_text, &args.new_text);
+    let diff = diff_preview(&args.old_text, &args.new_text, DIFF_PREVIEW_MAX_LINES);
     Ok(ComputedEdit {
         path: args.path,
-        old_chars,
-        new_chars,
         replacements: if args.replace_all { occurrences } else { 1 },
         added,
         removed,
         new_content,
+        diff,
     })
 }
 
 /// Validate an `edit_file` call without touching disk (used for Ask-mode
 /// confirmation); returns `(path, preview description)`.
-pub fn check_edit_file(root: &Path, arguments: &str) -> Result<(String, String), String> {
-    let computed = compute_edit(root, arguments)?;
-    let preview = crate::trf!(
-        "等待确认编辑 {path}（替换 {replacements} 处，{old_chars} 字符 → {new_chars} 字符）",
-        "Waiting for approval to edit {path} ({replacements} replacement(s), {old_chars} → {new_chars} chars)",
+pub fn check_edit_file(target: &WorkspaceTarget, arguments: &str) -> Result<(String, String), String> {
+    let computed = compute_edit(target, arguments)?;
+    let mut preview = crate::trf!(
+        "等待确认编辑 {path}（替换 {replacements} 处，+{added} −{removed}）",
+        "Waiting for approval to edit {path} ({replacements} replacement(s), +{added} −{removed})",
         path = computed.path,
         replacements = computed.replacements,
-        old_chars = computed.old_chars,
-        new_chars = computed.new_chars
+        added = computed.added,
+        removed = computed.removed
     );
+    if !computed.diff.is_empty() {
+        preview.push('\n');
+        preview.push_str(&computed.diff);
+    }
     Ok((computed.path, preview))
 }
 
 /// Apply an exact replacement edit; returns `(path, result note)`.
-pub fn edit_file(root: &Path, arguments: &str) -> Result<(String, String), String> {
-    let outcome = edit_file_detailed(root, arguments)?;
+pub fn edit_file(target: &WorkspaceTarget, arguments: &str) -> Result<(String, String), String> {
+    let outcome = edit_file_detailed(target, arguments)?;
     Ok((outcome.path, outcome.note))
 }
 
-/// Like [`edit_file`] but also reports the changed line counts.
-pub fn edit_file_detailed(root: &Path, arguments: &str) -> Result<EditOutcome, String> {
-    let computed = compute_edit(root, arguments)?;
-    workspace::write_text_file(root, &computed.path, &computed.new_content)?;
+/// Like [`edit_file`] but also reports the changed line counts and the diff
+/// preview of the replacement.
+pub fn edit_file_detailed(target: &WorkspaceTarget, arguments: &str) -> Result<EditOutcome, String> {
+    let computed = compute_edit(target, arguments)?;
+    target.write_text_file(&computed.path, &computed.new_content)?;
     let note = crate::trf!(
-        "已编辑 {path}：替换 {replacements} 处（{old_chars} 字符 → {new_chars} 字符）",
-        "Edited {path}: {replacements} replacement(s) ({old_chars} → {new_chars} chars)",
+        "已编辑 {path}：替换 {replacements} 处（+{added} −{removed}）",
+        "Edited {path}: {replacements} replacement(s) (+{added} −{removed})",
         path = computed.path,
         replacements = computed.replacements,
-        old_chars = computed.old_chars,
-        new_chars = computed.new_chars
+        added = computed.added,
+        removed = computed.removed
     );
     Ok(EditOutcome {
         path: computed.path,
         note,
         added: computed.added,
         removed: computed.removed,
+        diff: computed.diff,
     })
 }
 
@@ -676,7 +831,13 @@ mod tests {
         assert!(properties.get("end_line").is_some());
 
         let plan = tool_definitions(PermissionMode::FullAccess, ChatMode::Plan);
-        assert!(!tool_names(&plan).contains(&"edit_file".to_string()));
+        assert!(tool_names(&plan).contains(&"edit_file".to_string()));
+        assert!(tool_names(&plan).contains(&"write_file".to_string()));
+
+        // 问答 stays read-only whatever permission is stored.
+        let ask = tool_definitions(PermissionMode::FullAccess, ChatMode::Ask);
+        assert!(!tool_names(&ask).contains(&"edit_file".to_string()));
+        assert!(!tool_names(&ask).contains(&"write_file".to_string()));
     }
 
     #[test]
@@ -689,13 +850,14 @@ mod tests {
         }
         assert!(content.chars().count() > MAX_READ_CHARS * 2);
         workspace::write_text_file(&root, "big.rs", &content).unwrap();
+        let target = WorkspaceTarget::local(root.clone());
 
         let mut state = ToolState::default();
-        let first = read_file(&root, r#"{"path":"big.rs"}"#, &mut state);
+        let first = read_file(&target, r#"{"path":"big.rs"}"#, &mut state);
         assert!(first.contains("[read_file]"));
         assert!(first.contains("start_line"));
         assert!(!state.is_fully_read("big.rs"));
-        assert!(write_block_reason(&root, "big.rs", "short", &state).is_some());
+        assert!(write_block_reason(&target, "big.rs", "short", &state).is_some());
 
         let begin = "----- BEGIN CONTENT -----\n";
         let end = "----- END CONTENT -----\n";
@@ -704,7 +866,7 @@ mod tests {
         let mut pages = 0usize;
         loop {
             let args = format!(r#"{{"path":"big.rs","start_line":{start}}}"#);
-            let out = read_file(&root, &args, &mut state);
+            let out = read_file(&target, &args, &mut state);
             let content_start = out.find(begin).unwrap() + begin.len();
             let content_end = out.find(end).unwrap();
             collected.push_str(&out[content_start..content_end]);
@@ -728,8 +890,8 @@ mod tests {
         assert_eq!(collected, content);
         assert!(pages >= 2);
         assert!(state.is_fully_read("big.rs"));
-        assert!(write_block_reason(&root, "big.rs", "short", &state).is_none());
-        assert!(write_block_reason(&root, "big.rs", &content, &state).is_none());
+        assert!(write_block_reason(&target, "big.rs", "short", &state).is_none());
+        assert!(write_block_reason(&target, "big.rs", &content, &state).is_none());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -737,25 +899,26 @@ mod tests {
     fn read_file_line_range_and_small_file_passthrough() {
         let root = temp_dir("range");
         workspace::write_text_file(&root, "small.txt", "a\nb\nc\nd\n").unwrap();
+        let target = WorkspaceTarget::local(root.clone());
         let mut state = ToolState::default();
         assert_eq!(
-            read_file(&root, r#"{"path":"small.txt"}"#, &mut state),
+            read_file(&target, r#"{"path":"small.txt"}"#, &mut state),
             "a\nb\nc\nd\n"
         );
         assert!(state.is_fully_read("small.txt"));
 
         let mut partial = ToolState::default();
         let out = read_file(
-            &root,
+            &target,
             r#"{"path":"small.txt","start_line":2,"end_line":3}"#,
             &mut partial,
         );
         assert!(out.contains("第 2-3 行") || out.contains("lines 2-3 of 4"));
         assert!(out.contains("b\nc\n"));
         assert!(!partial.is_fully_read("small.txt"));
-        assert!(write_block_reason(&root, "small.txt", "x", &partial).is_none());
+        assert!(write_block_reason(&target, "small.txt", "x", &partial).is_none());
 
-        let bad = read_file(&root, r#"{"path":"small.txt","start_line":9}"#, &mut partial);
+        let bad = read_file(&target, r#"{"path":"small.txt","start_line":9}"#, &mut partial);
         assert!(bad.starts_with("Error:"));
         let _ = fs::remove_dir_all(root);
     }
@@ -764,8 +927,9 @@ mod tests {
     fn edit_file_requires_unique_match_and_preserves_exact_text() {
         let root = temp_dir("edit");
         workspace::write_text_file(&root, "src/a.rs", "alpha\nbeta\nalpha\n").unwrap();
+        let target = WorkspaceTarget::local(root.clone());
         let ambiguous = edit_file(
-            &root,
+            &target,
             r#"{"path":"src/a.rs","old_text":"alpha","new_text":"x"}"#,
         )
         .unwrap_err();
@@ -776,7 +940,7 @@ mod tests {
         );
 
         let (path, note) = edit_file(
-            &root,
+            &target,
             r#"{"path":"src/a.rs","old_text":"alpha","new_text":"x","replace_all":true}"#,
         )
         .unwrap();
@@ -788,27 +952,27 @@ mod tests {
         );
 
         let missing = edit_file(
-            &root,
+            &target,
             r#"{"path":"src/a.rs","old_text":"nope","new_text":"y"}"#,
         )
         .unwrap_err();
         assert!(missing.contains("old_text"));
 
         let empty = edit_file(
-            &root,
+            &target,
             r#"{"path":"src/a.rs","old_text":"","new_text":"y"}"#,
         )
         .unwrap_err();
         assert!(!empty.is_empty());
 
         let (_, preview) = check_edit_file(
-            &root,
+            &target,
             r#"{"path":"src/a.rs","old_text":"x\nbeta\nx\n","new_text":"merged\n"}"#,
         )
         .unwrap();
         assert!(preview.contains("src/a.rs"));
         edit_file(
-            &root,
+            &target,
             r#"{"path":"src/a.rs","old_text":"x\nbeta\nx\n","new_text":"merged\n"}"#,
         )
         .unwrap();
@@ -824,8 +988,9 @@ mod tests {
         let root = temp_dir("longline");
         let content = "x".repeat(MAX_READ_CHARS + 100);
         workspace::write_text_file(&root, "min.js", &content).unwrap();
+        let target = WorkspaceTarget::local(root.clone());
         let mut state = ToolState::default();
-        let out = read_file(&root, r#"{"path":"min.js"}"#, &mut state);
+        let out = read_file(&target, r#"{"path":"min.js"}"#, &mut state);
         assert!(out.contains("BEGIN CONTENT"));
         assert!(out.contains("edit_file"));
         assert!(!state.is_fully_read("min.js"));
@@ -844,9 +1009,10 @@ mod tests {
     fn read_file_detailed_reports_the_covered_range() {
         let root = temp_dir("range-detail");
         workspace::write_text_file(&root, "src/a.rs", "l1\nl2\nl3\nl4\nl5\n").unwrap();
+        let target = WorkspaceTarget::local(root.clone());
         let mut state = ToolState::default();
 
-        let full = read_file_detailed(&root, r#"{"path":"src/a.rs"}"#, &mut state).unwrap();
+        let full = read_file_detailed(&target, r#"{"path":"src/a.rs"}"#, &mut state).unwrap();
         assert_eq!(full.path, "src/a.rs");
         assert_eq!(
             (full.start_line, full.end_line, full.total_lines),
@@ -854,7 +1020,7 @@ mod tests {
         );
 
         let part = read_file_detailed(
-            &root,
+            &target,
             r#"{"path":"src/a.rs","start_line":2,"end_line":4}"#,
             &mut state,
         )
@@ -863,7 +1029,7 @@ mod tests {
         assert!(part.text.contains("l2"));
 
         let err =
-            read_file_detailed(&root, r#"{"path":"src/a.rs","start_line":99}"#, &mut state)
+            read_file_detailed(&target, r#"{"path":"src/a.rs","start_line":99}"#, &mut state)
                 .unwrap_err();
         assert!(err.contains("99"));
         let _ = fs::remove_dir_all(root);
@@ -873,18 +1039,68 @@ mod tests {
     fn edit_file_detailed_and_diff_stats_report_changed_lines() {
         let root = temp_dir("edit-detail");
         workspace::write_text_file(&root, "src/a.rs", "alpha\nbeta\ngamma\n").unwrap();
+        let target = WorkspaceTarget::local(root.clone());
         let arguments = r#"{"path":"src/a.rs","old_text":"beta\ngamma\n","new_text":"beta\nGAMMA\ndelta\n"}"#;
 
         assert_eq!(edit_diff_stats(arguments), (2, 1));
 
-        let outcome = edit_file_detailed(&root, arguments).unwrap();
+        let outcome = edit_file_detailed(&target, arguments).unwrap();
         assert_eq!(outcome.path, "src/a.rs");
         assert_eq!((outcome.added, outcome.removed), (2, 1));
         assert!(outcome.note.contains("src/a.rs"));
+        assert_eq!(
+            outcome.diff.lines().collect::<Vec<_>>(),
+            vec![" beta", "-gamma", "+GAMMA", "+delta"]
+        );
         assert_eq!(
             fs::read_to_string(root.join("src/a.rs")).unwrap(),
             "alpha\nbeta\nGAMMA\ndelta\n"
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn diff_preview_shows_changed_lines_with_context() {
+        let old = "alpha\nbeta\ngamma\ndelta\nepsilon\n";
+        let new = "alpha\nbeta\nGAMMA\ndelta\nepsilon\n";
+        let diff = diff_preview(old, new, DIFF_PREVIEW_MAX_LINES);
+        assert_eq!(
+            diff.lines().collect::<Vec<_>>(),
+            vec![
+                " alpha",
+                " beta",
+                "-gamma",
+                "+GAMMA",
+                " delta",
+                " epsilon"
+            ]
+        );
+        // Nothing changed: nothing to show.
+        assert!(diff_preview(old, old, DIFF_PREVIEW_MAX_LINES).is_empty());
+        // Pure insertion.
+        let inserted = diff_preview("a\nb\n", "a\nnew\nb\n", DIFF_PREVIEW_MAX_LINES);
+        assert_eq!(
+            inserted.lines().collect::<Vec<_>>(),
+            vec![" a", "+new", " b"]
+        );
+    }
+
+    #[test]
+    fn diff_preview_collapses_long_context_and_caps_lines() {
+        let old: String = (1..=40).map(|i| format!("line-{i}\n")).collect();
+        let new = old.replace("line-20\n", "line-20-changed\n");
+        let diff = diff_preview(&old, &new, DIFF_PREVIEW_MAX_LINES);
+        let lines: Vec<&str> = diff.lines().collect();
+        assert!(lines.contains(&"-line-20"));
+        assert!(lines.contains(&"+line-20-changed"));
+        assert!(!lines.contains(&" line-1"));
+        assert!(lines.iter().any(|line| line.starts_with('…')));
+
+        let huge_old: String = (1..=400).map(|i| format!("old-{i}\n")).collect();
+        let huge_new: String = (1..=400).map(|i| format!("new-{i}\n")).collect();
+        let capped = diff_preview(&huge_old, &huge_new, 10);
+        let lines: Vec<&str> = capped.lines().collect();
+        assert_eq!(lines.len(), 11);
+        assert!(lines.last().unwrap().starts_with('…'));
     }
 }

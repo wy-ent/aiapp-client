@@ -66,6 +66,25 @@ pub fn icon(name: IconName, size: f32, hex: u32) -> Icon {
         .text_color(c(hex))
 }
 
+/// How long one full turn of a spinner takes.
+pub const SPIN_PERIOD_MS: u64 = 1000;
+
+/// Where a spinner is in its turn at `now_ms`, as a fraction of one full turn.
+pub fn spin_turns(now_ms: u64) -> f32 {
+    (now_ms % SPIN_PERIOD_MS) as f32 / SPIN_PERIOD_MS as f32
+}
+
+/// An icon that turns clockwise, one full turn per [`SPIN_PERIOD_MS`].
+///
+/// The angle is read from the wall clock, so the icon advances every time the
+/// window repaints, and `App::ensure_spin_ticker` keeps repaints coming while a
+/// spinner is on screen. A `with_animation` element was tried first: it asks
+/// for an animation frame, but the icon stayed frozen in the running app.
+pub fn spinning_icon(name: IconName, size: f32, hex: u32) -> impl IntoElement {
+    let turns = spin_turns(crate::chat::now_ms());
+    icon(name, size, hex).transform(Transformation::rotate(percentage(turns)))
+}
+
 /// Rounded status pill.
 pub fn pill(text: impl Into<SharedString>, bg: u32, fg: u32) -> Div {
     div()
@@ -292,4 +311,26 @@ pub fn textarea_box(
                 .text_size(px(12.))
                 .text_color(c(fg)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    // No `use super::*` here: the parent glob-imports `gpui_kit::*`, whose
+    // `test` macro would shadow the built-in `#[test]` attribute.
+    use super::{SPIN_PERIOD_MS, spin_turns};
+
+    #[test]
+    fn spin_turns_advances_with_the_clock_within_one_turn() {
+        assert_eq!(spin_turns(0), 0.0);
+        assert!((spin_turns(SPIN_PERIOD_MS / 2) - 0.5).abs() < 1e-6);
+        assert!((spin_turns(SPIN_PERIOD_MS / 4) - 0.25).abs() < 1e-6);
+        // A full period later the turn starts over, so it never stops.
+        assert_eq!(spin_turns(SPIN_PERIOD_MS), 0.0);
+        assert!((spin_turns(SPIN_PERIOD_MS * 3 + SPIN_PERIOD_MS / 2) - 0.5).abs() < 1e-6);
+        // Every value stays below one turn: `percentage` rejects 1.0.
+        let turns: Vec<f32> = (0..SPIN_PERIOD_MS).map(spin_turns).collect();
+        assert!(turns.iter().all(|t| (0.0..1.0).contains(t)));
+        // Consecutive milliseconds give different angles: the arc really moves.
+        assert!(turns.windows(2).all(|pair| pair[1] > pair[0]));
+    }
 }

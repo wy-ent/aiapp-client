@@ -1,0 +1,988 @@
+//! Unified workspace target: a local directory or a remote Linux directory
+//! reached over SSH.
+//!
+//! Remote working directories are first-class projects in the workspace model:
+//! every file / tree / git / terminal operation goes through [`WorkspaceTarget`]
+//! so a remote directory is opened and managed like a local project.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use crate::git::{self, DiffStats, GitCommit, GitStatus};
+use crate::prefs::{HostConfig, Prefs};
+use crate::ssh;
+use crate::workspace::{self, FileText, TreeNode};
+
+const MAX_TEXT_BYTES: usize = 1024 * 1024;
+
+/// Remote repository selected in the Git panel. Keyed by host + workspace dir so
+/// switching projects never carries a stale choice over.
+static REMOTE_ACTIVE_REPO: Mutex<Option<RemoteRepoSelection>> = Mutex::new(None);
+
+/// Cached repository discovery for the remote workspace. The Git panel asks for
+/// the list on every frame, so SSH is only hit when the cache is cold.
+static REMOTE_REPO_CACHE: Mutex<Option<RemoteRepoCache>> = Mutex::new(None);
+
+struct RemoteRepoSelection {
+    host_name: String,
+    dir: String,
+    /// Repository path relative to the workspace dir (`""` = the dir itself).
+    rel: String,
+}
+
+struct RemoteRepoCache {
+    host_name: String,
+    dir: String,
+    rels: Vec<String>,
+    error: Option<String>,
+}
+
+/// A remote working directory: a host connection plus a directory on that host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTarget {
+    /// Saved host name (unique key into `prefs.hosts`).
+    pub host_name: String,
+    /// Resolved connection config (host / port / user / auth / key path).
+    pub host: HostConfig,
+    /// Working directory on the remote host.
+    pub dir: String,
+    /// Password for password auth. Kept in memory only, never persisted.
+    pub password: Option<String>,
+}
+
+impl RemoteTarget {
+    fn pw(&self) -> Option<&str> {
+        self.password.as_deref()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorkspaceTarget {
+    Local(PathBuf),
+    Remote(RemoteTarget),
+}
+
+impl WorkspaceTarget {
+    pub fn local(path: impl Into<PathBuf>) -> Self {
+        WorkspaceTarget::Local(path.into())
+    }
+
+    pub fn is_remote(&self) -> bool {
+        matches!(self, WorkspaceTarget::Remote(_))
+    }
+
+    pub fn remote(&self) -> Option<&RemoteTarget> {
+        match self {
+            WorkspaceTarget::Remote(r) => Some(r),
+            WorkspaceTarget::Local(_) => None,
+        }
+    }
+
+    /// Local path when this target is local; `None` for remote targets.
+    pub fn local_path(&self) -> Option<&Path> {
+        match self {
+            WorkspaceTarget::Local(p) => Some(p),
+            WorkspaceTarget::Remote(_) => None,
+        }
+    }
+
+    /// Local path for a local target; the remote dir as a path for display.
+    pub fn root_path(&self) -> PathBuf {
+        match self {
+            WorkspaceTarget::Local(p) => p.clone(),
+            WorkspaceTarget::Remote(r) => PathBuf::from(&r.dir),
+        }
+    }
+
+    /// Human-readable root used in system prompts / notices.
+    pub fn display_root(&self) -> String {
+        match self {
+            WorkspaceTarget::Local(p) => p.display().to_string(),
+            WorkspaceTarget::Remote(r) => format!("{}:{}", r.host.endpoint(), r.dir),
+        }
+    }
+
+    /// Stable project key. Local projects use the canonical path; remote
+    /// projects use `ssh://<host_name>/<dir>`.
+    pub fn project_key(&self) -> String {
+        match self {
+            WorkspaceTarget::Local(p) => crate::chat::canonical_key(p),
+            WorkspaceTarget::Remote(r) => {
+                format!("ssh://{}/{}", r.host_name, r.dir.trim_start_matches('/'))
+            }
+        }
+    }
+
+    // ---- filesystem -----------------------------------------------------
+
+    pub fn scan_tree(
+        &self,
+        expanded: &HashSet<String>,
+        statuses: &HashMap<String, char>,
+    ) -> Result<Vec<TreeNode>, String> {
+        match self {
+            WorkspaceTarget::Local(root) => Ok(workspace::scan_tree(root, expanded, statuses)),
+            WorkspaceTarget::Remote(r) => remote_scan_tree(r, expanded, statuses),
+        }
+    }
+
+    pub fn read_text_file(&self, rel: &str) -> Result<FileText, String> {
+        match self {
+            WorkspaceTarget::Local(root) => workspace::read_text_file(root, rel),
+            WorkspaceTarget::Remote(r) => remote_read_text_file(r, rel),
+        }
+    }
+
+    pub fn write_text_file(&self, rel: &str, content: &str) -> Result<(), String> {
+        match self {
+            WorkspaceTarget::Local(root) => workspace::write_text_file(root, rel, content),
+            WorkspaceTarget::Remote(r) => {
+                ssh::write_remote_file(&r.host, r.pw(), &r.dir, rel, content)
+            }
+        }
+    }
+
+    pub fn list_files(&self, max: usize) -> Result<Vec<String>, String> {
+        match self {
+            WorkspaceTarget::Local(root) => Ok(workspace::list_files(root, max)),
+            WorkspaceTarget::Remote(r) => {
+                let mut out = Vec::new();
+                for entry in remote_entries(r)? {
+                    if out.len() >= max {
+                        break;
+                    }
+                    if !entry.is_dir && !hidden_or_ignored(&entry.name) {
+                        out.push(entry.path);
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    pub fn title(&self) -> String {
+        match self {
+            WorkspaceTarget::Local(root) => workspace::workspace_title(root),
+            WorkspaceTarget::Remote(r) => remote_title(r),
+        }
+    }
+
+    /// Title that costs no SSH round-trip. The real remote title reads
+    /// `app.json` over SSH; that call belongs on a background thread, so the UI
+    /// thread uses the directory name until the snapshot arrives.
+    pub fn quick_title(&self) -> String {
+        match self {
+            WorkspaceTarget::Local(root) => workspace::workspace_title(root),
+            WorkspaceTarget::Remote(r) => remote_dir_title(r),
+        }
+    }
+
+    pub fn first_openable_file(&self) -> Option<String> {
+        match self {
+            WorkspaceTarget::Local(root) => workspace::first_openable_file(root),
+            WorkspaceTarget::Remote(r) => remote_first_openable_file(r),
+        }
+    }
+
+    /// Run a shell command in the workspace root (terminal panel).
+    pub fn run_shell(&self, command: &str) -> String {
+        match self {
+            WorkspaceTarget::Local(root) => run_local_shell(root, command),
+            WorkspaceTarget::Remote(r) => {
+                ssh::exec(&r.host, r.pw(), &r.dir, command).output
+            }
+        }
+    }
+
+    // ---- git ------------------------------------------------------------
+
+    pub fn git_status(&self) -> GitStatus {
+        match self {
+            WorkspaceTarget::Local(root) => git::status(root),
+            WorkspaceTarget::Remote(r) => remote_git_status(r),
+        }
+    }
+
+    pub fn git_log(&self, limit: usize) -> Vec<GitCommit> {
+        match self {
+            WorkspaceTarget::Local(root) => git::log(root, limit),
+            WorkspaceTarget::Remote(r) => remote_git_log(r, limit),
+        }
+    }
+
+    pub fn git_diff(&self, rel: &str, staged: bool) -> Result<String, String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::diff(root, rel, staged),
+            WorkspaceTarget::Remote(r) => remote_git_diff(r, rel, staged),
+        }
+    }
+
+    pub fn git_remote_summary(&self) -> Option<String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::remote_summary(root),
+            WorkspaceTarget::Remote(r) => remote_git_remote_summary(r),
+        }
+    }
+
+    pub fn git_stage(&self, paths: &[String]) -> Result<(), String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::stage(root, paths),
+            WorkspaceTarget::Remote(r) => remote_git_stage(r, paths),
+        }
+    }
+
+    pub fn git_unstage(&self, paths: &[String]) -> Result<(), String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::unstage(root, paths),
+            WorkspaceTarget::Remote(r) => remote_git_unstage(r, paths),
+        }
+    }
+
+    pub fn git_stage_all(&self) -> Result<(), String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::stage_all(root),
+            WorkspaceTarget::Remote(r) => remote_git_run(r, &["add", "-A"]).map(|_| ()),
+        }
+    }
+
+    pub fn git_unstage_all(&self) -> Result<(), String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::unstage_all(root),
+            WorkspaceTarget::Remote(r) => {
+                if remote_git_has_head(r) {
+                    remote_git_run(r, &["reset", "-q", "HEAD"]).map(|_| ())
+                } else {
+                    remote_git_run(r, &["rm", "-q", "-r", "--cached", "--ignore-unmatch", "."])
+                        .map(|_| ())
+                }
+            }
+        }
+    }
+
+    pub fn git_commit_and_push(
+        &self,
+        message: &str,
+        prefs: &Prefs,
+        also_push: bool,
+        check_secrets: bool,
+    ) -> Result<String, String> {
+        match self {
+            WorkspaceTarget::Local(root) => {
+                git::commit_and_push(root, message, prefs, also_push, check_secrets)
+            }
+            WorkspaceTarget::Remote(r) => {
+                remote_git_commit_and_push(r, message, prefs, also_push, check_secrets)
+            }
+        }
+    }
+
+    pub fn git_push(&self) -> Result<String, String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::push(root),
+            WorkspaceTarget::Remote(r) => remote_git_run(r, &["push"]),
+        }
+    }
+
+    pub fn git_pull_rebase(&self) -> Result<String, String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::pull_rebase(root),
+            WorkspaceTarget::Remote(r) => remote_git_run(r, &["pull", "--rebase"]),
+        }
+    }
+
+    pub fn git_checkout_all(&self) -> Result<String, String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::run_git_raw(root, &["checkout", "--", "."]),
+            WorkspaceTarget::Remote(r) => remote_git_run(r, &["checkout", "--", "."]),
+        }
+    }
+
+    /// Git status keyed by workspace-relative paths, so the explorer tree also
+    /// highlights files that live in a sub-folder repository (the Git panel and
+    /// its commands keep using repository-relative paths).
+    pub fn tree_status_map(&self, status: &GitStatus) -> HashMap<String, char> {
+        let base = status.status_map();
+        let prefix = match self {
+            WorkspaceTarget::Local(root) => git::resolve_repo(root)
+                .strip_prefix(root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default(),
+            WorkspaceTarget::Remote(r) => resolve_remote_repo_rel(r),
+        };
+        if prefix.is_empty() {
+            return base;
+        }
+        base.into_iter()
+            .map(|(path, letter)| (format!("{prefix}/{path}"), letter))
+            .collect()
+    }
+
+    /// Repositories under the workspace root (used by the Git panel selector).
+    pub fn discover_repos(&self) -> Vec<git::RepoEntry> {
+        match self {
+            WorkspaceTarget::Local(root) => git::discover_repos(root),
+            WorkspaceTarget::Remote(r) => remote_repo_entries(r),
+        }
+    }
+
+    /// Error from the last remote repository discovery (`None` when it worked or
+    /// the target is local).
+    pub fn discover_repos_error(&self) -> Option<String> {
+        match self {
+            WorkspaceTarget::Local(_) => None,
+            WorkspaceTarget::Remote(r) => cached_remote_repos(r).and_then(|(_, error)| error),
+        }
+    }
+
+    /// Drop the cached remote repository list and scan the host again.
+    pub fn refresh_remote_repos(&self) {
+        if let WorkspaceTarget::Remote(r) = self {
+            let _ = refresh_remote_repos(r);
+        }
+    }
+
+    /// Remember the repository the Git panel works on (`None` = auto).
+    pub fn set_active_repo(&self, repo: Option<&Path>) {
+        match self {
+            WorkspaceTarget::Local(_) => git::set_active_repo(repo),
+            WorkspaceTarget::Remote(r) => {
+                let root = r.dir.trim_end_matches('/');
+                let rel = repo.map(|repo| {
+                    let repo = repo.to_string_lossy();
+                    let repo = repo.trim_end_matches('/');
+                    if repo == root {
+                        String::new()
+                    } else {
+                        repo.strip_prefix(&format!("{root}/"))
+                            .unwrap_or("")
+                            .to_string()
+                    }
+                });
+                if let Some(rel) = &rel {
+                    // Only remember repositories that really exist, otherwise
+                    // fall back to auto selection.
+                    if let Some((rels, None)) = cached_remote_repos(r) {
+                        if !rels.iter().any(|known| known == rel) {
+                            return;
+                        }
+                    }
+                }
+                if let Ok(mut guard) = REMOTE_ACTIVE_REPO.lock() {
+                    *guard = rel.map(|rel| RemoteRepoSelection {
+                        host_name: r.host_name.clone(),
+                        dir: r.dir.clone(),
+                        rel,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Directory git commands resolve to for the Git panel label.
+    pub fn resolve_repo(&self) -> PathBuf {
+        match self {
+            WorkspaceTarget::Local(root) => git::resolve_repo(root),
+            WorkspaceTarget::Remote(r) => {
+                PathBuf::from(join_remote_dir(&r.dir, &resolve_remote_repo_rel(r)))
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------------------
+// Remote filesystem helpers
+// -------------------------------------------------------------------------
+
+fn hidden_or_ignored(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules" | "target" | "dist" | "_build" | "build" | "vendor" | "out" | "venv"
+        )
+}
+
+fn remote_entries(r: &RemoteTarget) -> Result<Vec<ssh::RemoteEntry>, String> {
+    ssh::list_remote_dir(&r.host, r.pw(), &r.dir)
+}
+
+// ---- remote repositories ------------------------------------------------
+
+fn remote_dir_name(dir: &str) -> String {
+    dir.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace")
+        .to_string()
+}
+
+/// Join a remote directory and a relative path (empty rel = the dir itself).
+fn join_remote_dir(dir: &str, rel: &str) -> String {
+    if rel.is_empty() {
+        return dir.to_string();
+    }
+    let base = dir.trim_end_matches('/');
+    if base.is_empty() {
+        rel.to_string()
+    } else {
+        format!("{base}/{rel}")
+    }
+}
+
+fn cached_remote_repos(r: &RemoteTarget) -> Option<(Vec<String>, Option<String>)> {
+    let guard = REMOTE_REPO_CACHE.lock().ok()?;
+    let cache = guard.as_ref()?;
+    if cache.host_name == r.host_name && cache.dir == r.dir {
+        Some((cache.rels.clone(), cache.error.clone()))
+    } else {
+        None
+    }
+}
+
+/// Repositories of a remote workspace as paths relative to the workspace dir
+/// (`""` = the dir itself), discovered once per target and then cached.
+fn remote_repo_rels(r: &RemoteTarget) -> Result<Vec<String>, String> {
+    if let Some((rels, error)) = cached_remote_repos(r) {
+        return match error {
+            Some(err) => Err(err),
+            None => Ok(rels),
+        };
+    }
+    refresh_remote_repos(r)
+}
+
+fn refresh_remote_repos(r: &RemoteTarget) -> Result<Vec<String>, String> {
+    let result = ssh::list_remote_repos(&r.host, r.pw(), &r.dir);
+    let (rels, error) = match &result {
+        Ok(rels) => (rels.clone(), None),
+        Err(err) => (Vec::new(), Some(err.clone())),
+    };
+    if let Ok(mut guard) = REMOTE_REPO_CACHE.lock() {
+        *guard = Some(RemoteRepoCache {
+            host_name: r.host_name.clone(),
+            dir: r.dir.clone(),
+            rels,
+            error,
+        });
+    }
+    result
+}
+
+fn remote_active_rel(r: &RemoteTarget) -> Option<String> {
+    let guard = REMOTE_ACTIVE_REPO.lock().ok()?;
+    let selection = guard.as_ref()?;
+    if selection.host_name == r.host_name && selection.dir == r.dir {
+        Some(selection.rel.clone())
+    } else {
+        None
+    }
+}
+
+/// Repository (relative to the workspace dir) remote git commands run against.
+fn resolve_remote_repo_rel(r: &RemoteTarget) -> String {
+    if let Some(rel) = remote_active_rel(r) {
+        return rel;
+    }
+    match remote_repo_rels(r) {
+        // Discovery reports a root repository as "" and lists shallow repos
+        // first, so the first entry matches what local `git::resolve_repo` picks.
+        Ok(rels) => rels.into_iter().next().unwrap_or_default(),
+        Err(_) => String::new(),
+    }
+}
+
+fn remote_repo_entries(r: &RemoteTarget) -> Vec<git::RepoEntry> {
+    let rels = remote_repo_rels(r).unwrap_or_default();
+    rels.into_iter()
+        .map(|rel| {
+            let path = join_remote_dir(&r.dir, &rel);
+            let name = if rel.is_empty() {
+                remote_dir_name(&r.dir)
+            } else {
+                rel.rsplit('/').next().unwrap_or(&rel).to_string()
+            };
+            git::RepoEntry {
+                name,
+                rel,
+                path: PathBuf::from(path),
+            }
+        })
+        .collect()
+}
+
+fn remote_scan_tree(
+    r: &RemoteTarget,
+    expanded: &HashSet<String>,
+    statuses: &HashMap<String, char>,
+) -> Result<Vec<TreeNode>, String> {
+    let entries = remote_entries(r)?;
+    let mut out = Vec::new();
+    for entry in entries {
+        if out.len() >= 600 {
+            break;
+        }
+        // Skip dotfiles / build dirs so remote trees match local scan_tree.
+        if entry.path.split('/').any(hidden_or_ignored) {
+            continue;
+        }
+        // Only show an entry when every ancestor directory is expanded.
+        let mut visible = entry.depth == 0;
+        if !visible {
+            let parts: Vec<&str> = entry.path.split('/').collect();
+            let mut prefix = String::new();
+            visible = true;
+            for part in &parts[..parts.len().saturating_sub(1)] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(part);
+                if !expanded.contains(&prefix) {
+                    visible = false;
+                    break;
+                }
+            }
+        }
+        if !visible {
+            continue;
+        }
+        let status = if entry.is_dir {
+            None
+        } else {
+            statuses.get(&entry.path).copied()
+        };
+        out.push(TreeNode {
+            rel: entry.path,
+            name: entry.name,
+            is_dir: entry.is_dir,
+            depth: entry.depth,
+            status,
+        });
+    }
+    Ok(out)
+}
+
+fn remote_read_text_file(r: &RemoteTarget, rel: &str) -> Result<FileText, String> {
+    if rel.split('/').any(|p| p == "..") {
+        return Err(crate::i18n::tr(
+            "拒绝访问工作区之外的路径",
+            "Access denied: path outside the workspace",
+        )
+        .into());
+    }
+    let content = ssh::read_remote_file(&r.host, r.pw(), &r.dir, rel)?;
+    if content.len() > MAX_TEXT_BYTES {
+        return Err(crate::trf!(
+            "{rel} 超过 1 MB，暂不支持在编辑器中打开",
+            "{rel} exceeds 1 MB and cannot be opened in the editor yet"
+        ));
+    }
+    if content.as_bytes().iter().take(4096).any(|b| *b == 0) {
+        return Err(crate::trf!(
+            "{rel} 看起来是二进制文件",
+            "{rel} looks like a binary file"
+        ));
+    }
+    Ok(FileText {
+        rel: rel.to_string(),
+        content,
+        truncated: false,
+    })
+}
+
+fn remote_title(r: &RemoteTarget) -> String {
+    if let Ok(text) = ssh::read_remote_file(&r.host, r.pw(), &r.dir, "app.json") {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(name) = value.get("name").and_then(|v| v.as_str()) {
+                if !name.trim().is_empty() {
+                    return name.trim().to_string();
+                }
+            }
+            if let Some(name) = value
+                .get("displayName")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return name.trim().to_string();
+            }
+        }
+    }
+    r.dir.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace")
+        .to_string()
+}
+
+/// Directory-name fallback for a remote target (no SSH call).
+fn remote_dir_title(r: &RemoteTarget) -> String {
+    r.dir.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace")
+        .to_string()
+}
+
+fn remote_first_openable_file(r: &RemoteTarget) -> Option<String> {
+    let probe = "for f in index.html README.md src/app.js app.json; do [ -f \"$f\" ] && echo \"$f\" && break; done";
+    if let Ok(out) = ssh::exec_stdout(&r.host, r.pw(), &r.dir, probe) {
+        let line = out.lines().next().unwrap_or("").trim();
+        if !line.is_empty() {
+            return Some(line.to_string());
+        }
+    }
+    remote_entries(r)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|e| !e.is_dir && !hidden_or_ignored(&e.name))
+        .map(|e| e.path)
+}
+
+fn run_local_shell(root: &Path, command: &str) -> String {
+    #[cfg(target_os = "windows")]
+    let output = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg(command)
+        .current_dir(root)
+        .output();
+    #[cfg(not(target_os = "windows"))]
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(root)
+        .output();
+    match output {
+        Ok(output) => {
+            let mut text = String::from_utf8_lossy(&output.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !stderr.trim().is_empty() {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(stderr.trim_end());
+            }
+            text
+        }
+        Err(err) => crate::trf!("无法执行命令：{err}", "Unable to run command: {err}"),
+    }
+}
+
+// -------------------------------------------------------------------------
+// Remote git helpers (run `git` over SSH, reusing the local parsers)
+// -------------------------------------------------------------------------
+
+fn remote_git_run(r: &RemoteTarget, args: &[&str]) -> Result<String, String> {
+    let rel = resolve_remote_repo_rel(r);
+    let mut parts: Vec<String> = vec![
+        "git".to_string(),
+        // Keep non-ASCII paths verbatim (see the local `run_git_raw`).
+        "-c".to_string(),
+        "core.quotepath=false".to_string(),
+    ];
+    if !rel.is_empty() {
+        // Run inside the selected repository of the workspace dir.
+        parts.push("-C".to_string());
+        parts.push(ssh::shell_quote(&rel));
+    }
+    parts.extend(args.iter().map(|a| ssh::shell_quote(a)));
+    ssh::exec_stdout(&r.host, r.pw(), &r.dir, &parts.join(" "))
+}
+
+fn remote_git_has_head(r: &RemoteTarget) -> bool {
+    remote_git_run(r, &["rev-parse", "--verify", "HEAD"]).is_ok()
+}
+
+fn remote_git_status(r: &RemoteTarget) -> GitStatus {
+    // Same rule as the local workspace: no repository under the folder means a
+    // clear message, not git's raw "not a git repository" error.
+    if let Ok(rels) = remote_repo_rels(r) {
+        if rels.is_empty() {
+            return GitStatus {
+                error: Some(
+                    crate::i18n::tr(
+                        "当前工作区没有找到 Git 仓库（每个子文件夹可以是一个仓库）",
+                        "No Git repository found in this workspace (each sub folder may be its own repository)",
+                    )
+                    .to_string(),
+                ),
+                ..Default::default()
+            };
+        }
+    }
+    match remote_git_run(r, &["status", "--porcelain=v1", "-b"]) {
+        Ok(text) => git::parse_status_output(&text),
+        Err(err) => GitStatus {
+            error: Some(err),
+            ..Default::default()
+        },
+    }
+}
+
+fn remote_git_log(r: &RemoteTarget, limit: usize) -> Vec<GitCommit> {
+    let limit_arg = format!("-n{limit}");
+    let args = [
+        "log",
+        &limit_arg,
+        "--pretty=format:%h%x1f%an%x1f%ar%x1f%s",
+    ];
+    let Ok(text) = remote_git_run(r, &args) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\x1f');
+            let hash = parts.next()?.to_string();
+            let author = parts.next()?.to_string();
+            let time = parts.next()?.to_string();
+            let subject = parts.next().unwrap_or("").to_string();
+            Some(GitCommit {
+                hash,
+                author,
+                time,
+                subject,
+            })
+        })
+        .collect()
+}
+
+fn remote_git_diff(r: &RemoteTarget, rel: &str, staged: bool) -> Result<String, String> {
+    let mut args: Vec<&str> = vec!["diff", "--no-color", "--no-ext-diff"];
+    if staged {
+        args.push("--cached");
+    }
+    args.push("--");
+    args.push(rel);
+    let text = remote_git_run(r, &args)?;
+    if text.trim().is_empty() && !staged {
+        // Untracked file: git diff has no output, synthesize an all-added hunk.
+        // `rel` is relative to the repository, not to the workspace dir.
+        let path = join_remote_dir(&resolve_remote_repo_rel(r), rel);
+        if let Ok(content) = ssh::read_remote_file(&r.host, r.pw(), &r.dir, &path) {
+            let lines: Vec<&str> = content.lines().collect();
+            let mut out = format!("@@ -0,0 +1,{} @@\n", lines.len().max(1));
+            for line in lines {
+                out.push('+');
+                out.push_str(line);
+                out.push('\n');
+            }
+            return Ok(out);
+        }
+    }
+    Ok(text)
+}
+
+fn remote_git_remote_summary(r: &RemoteTarget) -> Option<String> {
+    let text = remote_git_run(r, &["remote", "-v"]).ok()?;
+    let line = text.lines().next()?;
+    let mut parts = line.split_whitespace();
+    let name = parts.next()?;
+    let url = parts.next()?;
+    Some(format!("{name} · {}", git::pretty_url(url)))
+}
+
+fn remote_git_stage(r: &RemoteTarget, paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut args: Vec<&str> = vec!["add", "--"];
+    args.extend(paths.iter().map(|s| s.as_str()));
+    remote_git_run(r, &args).map(|_| ())
+}
+
+fn remote_git_unstage(r: &RemoteTarget, paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    if remote_git_has_head(r) {
+        let mut args: Vec<&str> = vec!["reset", "-q", "HEAD", "--"];
+        args.extend(paths.iter().map(|s| s.as_str()));
+        remote_git_run(r, &args).map(|_| ())
+    } else {
+        let mut args: Vec<&str> = vec!["rm", "-q", "--cached", "--ignore-unmatch", "--"];
+        args.extend(paths.iter().map(|s| s.as_str()));
+        remote_git_run(r, &args).map(|_| ())
+    }
+}
+
+fn remote_git_commit_and_push(
+    r: &RemoteTarget,
+    message: &str,
+    prefs: &Prefs,
+    also_push: bool,
+    check_secrets: bool,
+) -> Result<String, String> {
+    let message = message.trim();
+    if message.is_empty() {
+        return Err(crate::i18n::tr("请填写提交信息", "Please enter a commit message").into());
+    }
+    if check_secrets && prefs.check_secrets {
+        let staged = remote_git_run(r, &["diff", "--cached", "--no-color", "--no-ext-diff"])
+            .unwrap_or_default();
+        let findings = git::secret_findings(&staged);
+        if !findings.is_empty() {
+            return Err(git::secret_block_message(&findings));
+        }
+    }
+    let name_arg = format!("user.name={}", prefs.git_author_name);
+    let email_arg = format!("user.email={}", prefs.git_author_email);
+    remote_git_run(
+        r,
+        &[
+            "-c",
+            &name_arg,
+            "-c",
+            &email_arg,
+            "commit",
+            "-m",
+            message,
+        ],
+    )?;
+    let hash = remote_git_run(r, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
+    if !also_push {
+        return Ok(crate::trf!("已提交 {hash}", "Committed {hash}"));
+    }
+    if prefs.pull_rebase {
+        remote_git_run(r, &["pull", "--rebase"]).map_err(|e| {
+            crate::trf!(
+                "已提交 {hash}，但拉取变基失败：{e}",
+                "Committed {hash}, but pull --rebase failed: {e}"
+            )
+        })?;
+    }
+    remote_git_run(r, &["push"]).map_err(|e| {
+        crate::trf!(
+            "已提交 {hash}，但推送失败：{e}",
+            "Committed {hash}, but push failed: {e}"
+        )
+    })?;
+    Ok(crate::trf!(
+        "已提交 {hash} 并推送到远端",
+        "Committed {hash} and pushed to remote"
+    ))
+}
+
+/// Diff stats helper re-exported for callers that parse a diff text.
+pub fn diff_stats(text: &str) -> DiffStats {
+    git::diff_stats(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prefs::HostConfig;
+
+    fn host(name: &str) -> HostConfig {
+        HostConfig {
+            name: name.to_string(),
+            host: "10.0.0.2".to_string(),
+            port: 22,
+            user: "dev".to_string(),
+            remote_dir: "~/projects/app".to_string(),
+            ..HostConfig::default()
+        }
+    }
+
+    #[test]
+    fn local_and_remote_targets_have_distinct_project_keys() {
+        let local = WorkspaceTarget::local("/tmp/demo");
+        assert!(!local.is_remote());
+        assert!(local.local_path().is_some());
+        assert!(local.remote().is_none());
+        assert!(local.project_key().starts_with('/'));
+
+        let remote = WorkspaceTarget::Remote(RemoteTarget {
+            host_name: "dev-box".to_string(),
+            host: host("dev-box"),
+            dir: "/home/dev/app".to_string(),
+            password: None,
+        });
+        assert!(remote.is_remote());
+        assert!(remote.local_path().is_none());
+        assert!(remote.remote().is_some());
+        assert_eq!(remote.project_key(), "ssh://dev-box/home/dev/app");
+        assert_eq!(remote.display_root(), "dev@10.0.0.2:/home/dev/app");
+    }
+
+    #[test]
+    fn remote_project_key_trims_leading_slash_in_dir() {
+        let remote = WorkspaceTarget::Remote(RemoteTarget {
+            host_name: "box".to_string(),
+            host: host("box"),
+            dir: "~/app".to_string(),
+            password: None,
+        });
+        assert_eq!(remote.project_key(), "ssh://box/~/app");
+    }
+
+    #[test]
+    fn remote_workspace_discovers_and_selects_multiple_repositories() {
+        let remote = RemoteTarget {
+            host_name: "box".to_string(),
+            host: host("box"),
+            dir: "/srv/app".to_string(),
+            password: None,
+        };
+        // Seed the cache so the test never opens an SSH connection.
+        *REMOTE_REPO_CACHE.lock().unwrap() = Some(RemoteRepoCache {
+            host_name: "box".to_string(),
+            dir: "/srv/app".to_string(),
+            rels: vec!["alpha".to_string(), "beta/gamma".to_string()],
+            error: None,
+        });
+        *REMOTE_ACTIVE_REPO.lock().unwrap() = Some(RemoteRepoSelection {
+            host_name: "box".to_string(),
+            dir: "/srv/app".to_string(),
+            rel: "beta/gamma".to_string(),
+        });
+        let target = WorkspaceTarget::Remote(remote);
+
+        let repos = target.discover_repos();
+        assert_eq!(
+            repos.iter().map(|r| r.rel.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "beta/gamma"]
+        );
+        assert_eq!(repos[1].name, "gamma");
+        assert_eq!(repos[1].path, PathBuf::from("/srv/app/beta/gamma"));
+        assert_eq!(target.resolve_repo(), PathBuf::from("/srv/app/beta/gamma"));
+
+        // Explorer tree paths are workspace-relative, so the repo prefix shows up.
+        let mut status = GitStatus::default();
+        status.unstaged.push(crate::git::GitFile {
+            path: "src/main.rs".to_string(),
+            status: 'M',
+        });
+        let map = target.tree_status_map(&status);
+        assert_eq!(map.get("beta/gamma/src/main.rs"), Some(&'M'));
+
+        // Picking another chip retargets every remote git command.
+        target.set_active_repo(Some(Path::new("/srv/app/alpha")));
+        assert_eq!(target.resolve_repo(), PathBuf::from("/srv/app/alpha"));
+        // Unknown folders are ignored instead of breaking the panel.
+        target.set_active_repo(Some(Path::new("/srv/app/nope")));
+        assert_eq!(target.resolve_repo(), PathBuf::from("/srv/app/alpha"));
+
+        target.set_active_repo(None);
+        *REMOTE_REPO_CACHE.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn tree_status_map_prefixes_local_sub_repository_paths() {
+        let base = std::env::temp_dir().join(format!("aiapp-tree-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("alpha/.git")).unwrap();
+        std::fs::create_dir_all(base.join("beta/.git")).unwrap();
+        let target = WorkspaceTarget::local(&base);
+        let mut status = GitStatus::default();
+        status.staged.push(crate::git::GitFile {
+            path: "src/main.rs".to_string(),
+            status: 'A',
+        });
+        // Auto selection picks the first repository ("alpha").
+        let map = target.tree_status_map(&status);
+        assert_eq!(map.get("alpha/src/main.rs"), Some(&'A'));
+        assert!(!map.contains_key("src/main.rs"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

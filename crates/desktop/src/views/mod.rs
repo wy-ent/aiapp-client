@@ -4,6 +4,7 @@ pub mod git_panel;
 pub mod mode_select;
 pub mod mode_switch;
 pub mod normal;
+pub mod project;
 pub mod remote;
 pub mod settings;
 pub mod workbench;

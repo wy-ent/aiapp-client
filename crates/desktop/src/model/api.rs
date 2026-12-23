@@ -308,6 +308,90 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// Token usage reported by an OpenAI-compatible provider.
+///
+/// `cached_tokens` counts the prompt prefix served from the provider's prompt
+/// cache; its field name differs between providers, so [`parse_usage`] accepts
+/// every common spelling.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cached_tokens: u64,
+}
+
+impl Usage {
+    /// Share of the prompt served from the provider cache (`0.0..=1.0`).
+    pub fn cache_hit_rate(&self) -> Option<f32> {
+        if self.prompt_tokens == 0 {
+            None
+        } else {
+            Some((self.cached_tokens as f32 / self.prompt_tokens as f32).clamp(0.0, 1.0))
+        }
+    }
+
+    /// Add another request's usage on top of this one.
+    pub fn add(&mut self, other: &Usage) {
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+        self.total_tokens += other.total_tokens;
+        self.cached_tokens += other.cached_tokens;
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.prompt_tokens == 0
+            && self.completion_tokens == 0
+            && self.total_tokens == 0
+            && self.cached_tokens == 0
+    }
+}
+
+fn value_u64(value: &Value, key: &str) -> Option<u64> {
+    value.get(key).and_then(Value::as_u64)
+}
+
+/// Parse a provider `usage` object. Accepts both the OpenAI spelling
+/// (`prompt_tokens` / `completion_tokens` / `prompt_tokens_details.cached_tokens`)
+/// and the variants used by DeepSeek (`prompt_cache_hit_tokens`) and
+/// Anthropic-style gateways (`input_tokens` / `output_tokens` /
+/// `cache_read_input_tokens`).
+pub fn parse_usage(value: &Value) -> Option<Usage> {
+    let prompt = value_u64(value, "prompt_tokens")
+        .or_else(|| value_u64(value, "input_tokens"));
+    let completion = value_u64(value, "completion_tokens")
+        .or_else(|| value_u64(value, "output_tokens"));
+    let cached = value
+        .get("prompt_tokens_details")
+        .and_then(|details| value_u64(details, "cached_tokens"))
+        .or_else(|| {
+            value
+                .get("input_tokens_details")
+                .and_then(|details| value_u64(details, "cached_tokens"))
+        })
+        .or_else(|| value_u64(value, "prompt_cache_hit_tokens"))
+        .or_else(|| value_u64(value, "cache_read_input_tokens"))
+        .or_else(|| value_u64(value, "cached_tokens"))
+        .unwrap_or(0);
+    if prompt.is_none() && completion.is_none() && cached == 0 {
+        return None;
+    }
+    let prompt_tokens = prompt.unwrap_or(0);
+    let completion_tokens = completion.unwrap_or(0);
+    let total_tokens = value_u64(value, "total_tokens")
+        .unwrap_or(prompt_tokens.saturating_add(completion_tokens));
+    Some(Usage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        cached_tokens: if prompt_tokens > 0 {
+            cached.min(prompt_tokens)
+        } else {
+            cached
+        },
+    })
+}
+
 /// Parsed assistant message from `POST /chat/completions`.
 #[derive(Clone, Debug, Default)]
 pub struct ChatReply {
@@ -318,6 +402,8 @@ pub struct ChatReply {
     /// kept separate so the UI can render it as a collapsible panel.
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
+    /// Token usage reported by the provider (zero when it sent none).
+    pub usage: Usage,
 }
 
 /// A single incremental chunk of an SSE chat completion stream.
@@ -445,6 +531,10 @@ pub fn parse_chat_reply(body: &str) -> Result<ChatReply, String> {
         content,
         reasoning,
         tool_calls,
+        usage: value
+            .get("usage")
+            .and_then(parse_usage)
+            .unwrap_or_default(),
     })
 }
 
@@ -454,6 +544,7 @@ fn build_chat_body(
     messages: &[Value],
     tools: Option<&[Value]>,
     stream: bool,
+    include_usage: bool,
 ) -> Result<Value, String> {
     let model = config.model.trim();
     if model.is_empty() {
@@ -468,6 +559,11 @@ fn build_chat_body(
         "messages": messages,
         "stream": stream,
     });
+    if stream && include_usage {
+        // Ask the provider to report token usage on the final SSE chunk. Some
+        // strict servers reject unknown fields, so callers retry without it.
+        body["stream_options"] = json!({ "include_usage": true });
+    }
     if let Some(tools) = tools {
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools.to_vec());
@@ -515,7 +611,7 @@ pub fn chat_completion_cancellable(
         return Err(REQUEST_CANCELLED.to_string());
     }
     let base = check_base(&config.base_url)?;
-    let body = build_chat_body(config, messages, tools, false)?;
+    let body = build_chat_body(config, messages, tools, false, false)?;
     let url = format!("{base}/chat/completions");
     let response = http_request(
         "POST",
@@ -541,11 +637,19 @@ struct StreamAcc {
     content: String,
     reasoning: String,
     calls: Vec<Option<ToolCall>>,
+    usage: Usage,
+    has_usage: bool,
 }
 
 impl StreamAcc {
     /// Apply one parsed SSE `data:` payload, forwarding fragments to `sink`.
     fn apply(&mut self, value: &Value, sink: &StreamSink<'_>) {
+        // Usage arrives on a chunk of its own (usually with empty `choices`)
+        // once the stream finishes, so read it before the choices early return.
+        if let Some(usage) = value.get("usage").and_then(parse_usage) {
+            self.usage = usage;
+            self.has_usage = true;
+        }
         let Some(choices) = value.get("choices").and_then(Value::as_array) else {
             return;
         };
@@ -636,6 +740,7 @@ impl StreamAcc {
             content,
             reasoning,
             tool_calls,
+            usage: self.usage,
         }
     }
 }
@@ -656,8 +761,35 @@ pub fn chat_completion_stream(
         return Err(REQUEST_CANCELLED.to_string());
     }
     let base = check_base(&config.base_url)?;
-    let body = build_chat_body(config, messages, tools, true)?;
     let url = format!("{base}/chat/completions");
+    let body = build_chat_body(config, messages, tools, true, true)?;
+    let (mut status, mut acc, mut raw, mut stderr_text) =
+        stream_request_once(config, &url, &body.to_string(), cancel, on_delta)?;
+    // Providers that reject `stream_options` (unknown field) get one retry
+    // without it, so streaming still works and usage simply stays zero.
+    if status >= 400 && raw.contains("stream_options") {
+        let fallback = build_chat_body(config, messages, tools, true, false)?;
+        let retry = stream_request_once(config, &url, &fallback.to_string(), cancel, on_delta)?;
+        status = retry.0;
+        acc = retry.1;
+        raw = retry.2;
+        stderr_text = retry.3;
+    }
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(REQUEST_CANCELLED.to_string());
+    }
+    finish_stream_reply(status, acc, raw, stderr_text)
+}
+
+/// One streaming request attempt: spawns `curl -N`, parses the SSE stream and
+/// returns `(status, accumulator, raw_body, stderr)`.
+fn stream_request_once(
+    config: &ModelConfig,
+    url: &str,
+    body: &str,
+    cancel: Option<&AtomicBool>,
+    on_delta: &StreamSink<'_>,
+) -> Result<(u16, StreamAcc, String, String), String> {
     let timeout_secs = 180u64;
 
     let mut cmd = Command::new("curl");
@@ -679,7 +811,7 @@ pub fn chat_completion_stream(
         cmd.arg("-H")
             .arg(format!("Authorization: Bearer {}", config.api_key.trim()));
     }
-    cmd.arg("--data-binary").arg(body.to_string()).arg(&url);
+    cmd.arg("--data-binary").arg(body).arg(url);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
@@ -772,9 +904,15 @@ pub fn chat_completion_stream(
         (status, acc, raw, stderr_text)
     });
 
-    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-        return Err(REQUEST_CANCELLED.to_string());
-    }
+    Ok((status, acc, raw, stderr_text))
+}
+
+fn finish_stream_reply(
+    status: u16,
+    acc: StreamAcc,
+    raw: String,
+    stderr_text: String,
+) -> Result<ChatReply, String> {
     if status >= 400 {
         let detail = if raw.trim().is_empty() {
             if stderr_text.trim().is_empty() {
@@ -903,6 +1041,75 @@ mod tests {
         let collected = collected.lock().unwrap();
         assert_eq!(collected[0], "r:想");
         assert_eq!(collected[1], "c:你");
+    }
+
+    #[test]
+    fn parses_usage_variants_and_cache_hit_rate() {
+        // OpenAI style with prompt_tokens_details.cached_tokens.
+        let openai = serde_json::json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 200,
+            "total_tokens": 1200,
+            "prompt_tokens_details": { "cached_tokens": 640 }
+        });
+        let usage = parse_usage(&openai).unwrap();
+        assert_eq!(usage.prompt_tokens, 1000);
+        assert_eq!(usage.completion_tokens, 200);
+        assert_eq!(usage.total_tokens, 1200);
+        assert_eq!(usage.cached_tokens, 640);
+        assert!((usage.cache_hit_rate().unwrap() - 0.64).abs() < 0.001);
+
+        // DeepSeek style: prompt_cache_hit_tokens.
+        let deepseek = serde_json::json!({
+            "prompt_tokens": 500,
+            "completion_tokens": 100,
+            "prompt_cache_hit_tokens": 400
+        });
+        let usage = parse_usage(&deepseek).unwrap();
+        assert_eq!(usage.total_tokens, 600);
+        assert_eq!(usage.cached_tokens, 400);
+
+        // Anthropic-style gateway spelling.
+        let gateway = serde_json::json!({
+            "input_tokens": 300,
+            "output_tokens": 50,
+            "cache_read_input_tokens": 150
+        });
+        let usage = parse_usage(&gateway).unwrap();
+        assert_eq!(usage.prompt_tokens, 300);
+        assert_eq!(usage.completion_tokens, 50);
+        assert_eq!(usage.cached_tokens, 150);
+
+        assert!(parse_usage(&serde_json::json!({})).is_none());
+        assert!(Usage::default().cache_hit_rate().is_none());
+
+        // Non-streaming reply carries usage into ChatReply.
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":6}}}"#;
+        let reply = parse_chat_reply(body).unwrap();
+        assert_eq!(reply.usage.total_tokens, 12);
+        assert_eq!(reply.usage.cached_tokens, 6);
+    }
+
+    #[test]
+    fn stream_accumulator_captures_usage_from_final_chunk() {
+        let sink = |_delta: StreamDelta| {};
+        let mut acc = StreamAcc::default();
+        acc.apply(
+            &serde_json::json!({"choices":[{"delta":{"content":"hi"}}]}),
+            &sink,
+        );
+        // Final chunk: empty choices, usage only.
+        acc.apply(
+            &serde_json::json!({
+                "choices": [],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 8, "total_tokens": 128, "prompt_cache_hit_tokens": 96}
+            }),
+            &sink,
+        );
+        let reply = acc.finish();
+        assert_eq!(reply.content, "hi");
+        assert_eq!(reply.usage.prompt_tokens, 120);
+        assert_eq!(reply.usage.cached_tokens, 96);
     }
 
     #[test]

@@ -90,5 +90,6 @@
 
 ## 5. 另一个待实现的计划
 
-`docs/plans/desktop-context-management.md`（桌面端对话上下文管理：单次执行内工具结果裁剪、跨轮自动摘要压缩、圆环统计纳入 system prompt / 工具定义）—— 尚未开始，
-建议顺序：任务 1 → 任务 3 → 任务 2。
+`docs/plans/desktop-context-management.md`（桌面端对话上下文管理：单次执行内工具结果裁剪、跨轮自动摘要压缩、圆环统计纳入 system prompt / 工具定义）—— **已实现**（2026-12-23）：
+usage 解析（含缓存命中）、轮数跨确认累计、上下文分类统计与统计面板、工具结果裁剪、跨轮摘要压缩、
+system prompt 重排提升缓存命中，以及 AI 输出的 markdown 渲染（`src/md.rs`）。

@@ -1,8 +1,50 @@
 # 桌面端对话上下文管理计划
 
 > 范围：`aiapp-client/crates/desktop`（GPUI 桌面端 AI 对话 / Agent 工具调用）
-> 状态：待实现（2026-12-22 记录）
+> 状态：已实现（2026-12-22 记录，2026-12-23 完成，含 usage/缓存命中/markdown 渲染）
 > 验证命令（在 `aiapp-client/crates/desktop` 下）：`cargo test --offline`、`cargo build --offline`
+
+## 实现结果（2026-12-23）
+
+- `model_api.rs`：新增 `Usage`（prompt / completion / total / cached）与 `parse_usage`，兼容 OpenAI
+  `prompt_tokens_details.cached_tokens`、DeepSeek `prompt_cache_hit_tokens`、网关 `input_tokens` /
+  `cache_read_input_tokens`；非流式与 SSE 都解析 usage（流式请求带 `stream_options.include_usage`，
+  供应商拒绝时自动去掉重试）。
+- `chat.rs`：新增 `ContextBreakdown`（system / tools / history / tool_results / other）、
+  `ContextEstimate`、`ConversationStats`（累计轮数 / token / 缓存命中率 / 最近请求 prompt /
+  breakdown），`Conversation.stats` 持久化（`#[serde(default)]` 兼容旧库）；`estimate_messages_tokens`
+  按请求消息角色统计分类。
+- `agent.rs`：`LoopState` 携带 `model_calls` / `usage`，权限确认或需求确认续跑时从 `PendingWrite` /
+  `PendingQuestion` 恢复，**轮数不再清零**；新增 `Progress::{ModelUsage, ContextEstimate,
+  ContextCompacted}`；`prune_tool_results` 在单轮内裁剪旧工具结果；`compact_messages_if_needed`
+  跨轮超阈值时用模型摘要压缩早期对话（失败则降级为丢弃最早消息）。
+- `app.rs`：`LiveTurn` 累计 usage / 轮数 / 上下文估算并写入 `conv.stats`；system prompt 把稳定的
+  指令放前面、权限/模式/计划等易变内容放末尾以提高前缀缓存命中；`estimate_conversation_context`
+  供 UI 估算；新增 `chat_stats_open` 与 `toggle_chat_stats`。
+- `md.rs`：轻量 markdown 渲染（标题 / 段落 / 列表 / 引用 / 围栏代码块 / 分隔线，行内粗体 / 斜体 /
+  行内代码 / 删除线 / 链接），用于 AI 正文、轮次正文与流式正文；有查找高亮时退回纯文本。
+- `views/chat.rs`：上下文行显示 `已用 / 剩余 / 缓存命中率` 与「统计」按钮；统计面板显示调用轮数、
+  累计 token（输入/输出）、缓存命中率与上下文分类（百分比 + token）；`views/dev.rs` 侧边栏每个
+  对话行新增统计按钮，直接打开该对话统计面板。
+
+## 修复（上下文统计塌成 0 / 早期对话被覆盖）
+
+- **根因**：`app.rs::build_agent_messages_impl` 的裁剪循环里，每删一条消息又把它的 token 加回
+  `used`，同时 `extra` 是重新统计剩余历史，于是 `used + extra` 恒定不变 —— 一旦对话超过预算
+  （`context_size * 65%`），循环就一直删到只剩最后一条消息。UI 的 `estimate_conversation_context`
+  正是走裁剪版构建器，所以超预算后圆环立刻塌到 ~0，模型也只剩 system + 最新一条，等于「覆盖」
+  了之前的对话。
+- 修复：删除该裁剪路径（`build_agent_messages` / `build_agent_messages_excluding` 现在都返回
+  完整历史，窗口适配交给 `compact_messages_if_needed` 的摘要压缩），`estimate_conversation_context`
+  改用完整历史估算；`context_usage_stats` 以「会话本身大小」为基线，不再被压缩后的请求带偏，
+  且不再把 `used` 截断到窗口上限（超窗时显示真实值 + 剩余 0）。
+- `ConversationStats::record_usage` 只累加总量；新增 `record_last_request` 记录**最后一次请求**的
+  prompt / cached（一轮里多次模型调用的 prompt 之和不等于单次上下文占用，之前会把占用和缓存命中率
+  算高）。
+- 上下文不足提示：`Progress::ContextCompacted { summarized, dropped }` 分别上报「已摘要压缩」与
+  「摘要失败被省略」的条数，写入 `ConversationStats::{last_summarized, last_dropped}`；输入区上方
+  新增警示条（`render_context_warning`）：已省略（红）/ 已摘要压缩（黄）/ 占用 ≥80%（黄，提示新开
+  对话或调大上下文大小）。本地记录始终完整保留，只有发给模型的消息被压缩。
 
 ## 背景：当前上下文行为
 
