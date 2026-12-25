@@ -1,10 +1,17 @@
+pub mod agents;
+pub mod artifact_links;
+pub mod capture;
 pub mod chat;
+pub mod connectors;
 pub mod dev;
 pub mod git_panel;
+pub mod items;
 pub mod mode_select;
 pub mod mode_switch;
 pub mod normal;
 pub mod project;
 pub mod remote;
+pub mod run_panel;
 pub mod settings;
+pub mod theme_menu;
 pub mod workbench;

@@ -3,11 +3,16 @@
 //! The chat transcript used to show the model answer as raw plain text, so
 //! headings, bold, lists and fenced code blocks all came out as literal
 //! `**` / ```` ``` ```` noise. This module parses a small, safe subset of
-//! markdown (headings, paragraphs, lists, blockquotes, fenced code blocks,
-//! horizontal rules and inline bold / italic / code / strike / links) and
-//! renders it with the same native GPUI primitives the rest of the UI uses.
-//! Inline markers are stripped and their ranges styled, so the text reads
-//! cleanly while staying selectable.
+//! markdown (headings, paragraphs, lists, blockquotes, pipe tables, fenced
+//! code blocks, horizontal rules and inline bold / italic / code / strike /
+//! links) and renders it with the same native GPUI primitives the rest of the
+//! UI uses. Inline markers are stripped and their ranges styled, so the text
+//! reads cleanly while staying selectable.
+//!
+//! Block recognition is deliberately a little looser than CommonMark: models
+//! write `##标题`, `> ## 标题` and `| a | b |` tables far more often than the
+//! strict spec allows, and anything a block parser misses falls through to a
+//! paragraph and shows its markers verbatim.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -19,7 +24,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::theme;
+use crate::ui::theme;
 use crate::ui::{self, c};
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -28,13 +33,34 @@ enum Block {
     Heading { level: usize, text: String },
     CodeBlock { lang: String, code: String },
     ListItem { marker: String, text: String, indent: usize },
-    Quote(String),
+    /// A blockquote holds fully parsed blocks of its own: `> ## 标题` and
+    /// `> - 一项` stay a heading and a list item instead of collapsing into a
+    /// paragraph that shows its `##` / `-` markers.
+    Quote(Vec<Block>),
+    Table { header: Vec<String>, rows: Vec<Vec<String>> },
     Rule,
 }
+
+/// How deep `> > >` nesting is expanded into real blocks. Past that the quote
+/// body stays one paragraph: nesting that deep is machine-generated noise and
+/// recursing on it is only stack risk.
+const MAX_QUOTE_DEPTH: usize = 3;
 
 /// Split markdown source into block-level pieces. Unrecognised lines collect
 /// into a paragraph so plain text always renders.
 fn parse_blocks(text: &str) -> Vec<Block> {
+    // A lone `\r` line ending would squeeze the whole answer onto one line
+    // (`lines` only splits on `\n`), so every heading fell into that paragraph
+    // and its `##` showed verbatim. Normalise first; the parse is cached, so
+    // this runs once per document.
+    if text.contains('\r') {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        return parse_blocks_at(&normalized, 0);
+    }
+    parse_blocks_at(text, 0)
+}
+
+fn parse_blocks_at(text: &str, depth: usize) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
     let mut paragraph: Vec<&str> = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
@@ -68,16 +94,28 @@ fn parse_blocks(text: &str) -> Vec<Block> {
             i += 1;
             continue;
         }
-        // Heading.
+        // Heading. CommonMark demands a space after the `#` run, but models
+        // (Chinese ones especially) write `##标题`, `###**加粗**` or put a
+        // full-width space there, and every strict miss shows the `#` run to
+        // the reader. Any run of 1..=6 `#` at the start of a line is a heading
+        // unless the next character is ASCII letter / digit — that is `#1`、
+        // `#include`、`#tag` in running text, not a heading.
         let hashes = start.chars().take_while(|ch| *ch == '#').count();
         if (1..=6).contains(&hashes)
-            && start.chars().nth(hashes).is_some_and(|ch| ch == ' ')
+            && start[hashes..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric())
         {
             flush_paragraph(&mut blocks, &mut paragraph);
-            blocks.push(Block::Heading {
-                level: hashes,
-                text: start[hashes..].trim().to_string(),
-            });
+            // `trim` also eats the full-width space `　` and tabs.
+            let title = start[hashes..].trim();
+            if !title.is_empty() {
+                blocks.push(Block::Heading {
+                    level: hashes,
+                    text: title.to_string(),
+                });
+            }
             i += 1;
             continue;
         }
@@ -88,21 +126,51 @@ fn parse_blocks(text: &str) -> Vec<Block> {
             i += 1;
             continue;
         }
-        // Blockquote (consecutive `>` lines merge).
+        // Blockquote (consecutive `>` lines merge). The body is parsed as
+        // markdown again, so headings / lists / code inside a quote keep their
+        // shape instead of showing raw markers.
         if let Some(rest) = start.strip_prefix('>') {
             flush_paragraph(&mut blocks, &mut paragraph);
-            let mut quote = rest.trim().to_string();
+            let mut inner = rest.trim().to_string();
             i += 1;
             while i < lines.len() {
                 if let Some(next) = lines[i].trim_start().strip_prefix('>') {
-                    quote.push('\n');
-                    quote.push_str(next.trim());
+                    inner.push('\n');
+                    inner.push_str(next.trim());
                     i += 1;
                 } else {
                     break;
                 }
             }
-            blocks.push(Block::Quote(quote));
+            let quoted = if depth >= MAX_QUOTE_DEPTH {
+                vec![Block::Paragraph(inner)]
+            } else {
+                parse_blocks_at(&inner, depth + 1)
+            };
+            blocks.push(Block::Quote(quoted));
+            continue;
+        }
+        // Pipe table: a row line plus a `| --- | :--: |` delimiter line, then
+        // as many pipe rows as follow. Without this every `|` and dash line
+        // lands in a paragraph verbatim.
+        if is_table_row(start)
+            && lines
+                .get(i + 1)
+                .is_some_and(|next| is_table_delimiter(next.trim()))
+        {
+            flush_paragraph(&mut blocks, &mut paragraph);
+            let header = table_cells(start);
+            i += 2;
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            while i < lines.len() {
+                let row = lines[i].trim();
+                if row.is_empty() || !is_table_row(row) {
+                    break;
+                }
+                rows.push(table_cells(row));
+                i += 1;
+            }
+            blocks.push(Block::Table { header, rows });
             continue;
         }
         // List item.
@@ -147,6 +215,51 @@ fn split_list_marker(line: &str) -> Option<(String, &str)> {
         }
     }
     None
+}
+
+/// A table row is a line with at least one pipe in it.
+fn is_table_row(line: &str) -> bool {
+    line.contains('|')
+}
+
+/// `| --- | :--: |` / `---|---`: only dashes, colons, pipes and spaces, with
+/// at least one dash.
+fn is_table_delimiter(line: &str) -> bool {
+    let mut dashes = 0usize;
+    for ch in line.chars() {
+        match ch {
+            '-' => dashes += 1,
+            ':' | '|' | ' ' | '\t' => {}
+            _ => return false,
+        }
+    }
+    dashes > 0 && is_table_row(line)
+}
+
+/// Split one pipe row into trimmed cells. The outer pipes are optional, and
+/// `\|` inside a cell is an escaped literal pipe.
+fn table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let body = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let body = body.strip_suffix('|').unwrap_or(body);
+    let mut cells: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if chars.peek() == Some(&'|') => {
+                current.push('|');
+                chars.next();
+            }
+            '|' => {
+                cells.push(current.trim().to_string());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    cells.push(current.trim().to_string());
+    cells
 }
 
 // -------------------------------------------------------------------------
@@ -307,16 +420,27 @@ pub fn inline_markdown(text: &str) -> (String, Vec<(Range<usize>, HighlightStyle
 /// and reused until the text changes. The cache is bounded and simply drops
 /// everything when full: a streaming paragraph adds one entry per frame, so it
 /// is cleared every few hundred frames and refilled on demand.
+///
+/// Bounded by **bytes** as well as by entry count: a single entry can be tens
+/// of kilobytes (a long code block's highlight runs, a whole reply's block
+/// list), and a session that opened many conversations and long tool previews
+/// filled the entry-count bound with tens of megabytes of cached parse trees —
+/// all of it a second copy of text the conversation store already holds.
 struct ParseCache<V> {
     map: HashMap<(u64, usize), Arc<V>>,
     limit: usize,
+    /// Approximate heap footprint of the entries currently held.
+    bytes: usize,
+    max_bytes: usize,
 }
 
 impl<V> ParseCache<V> {
-    fn new(limit: usize) -> Self {
+    fn new(limit: usize, max_bytes: usize) -> Self {
         Self {
             map: HashMap::new(),
             limit,
+            bytes: 0,
+            max_bytes,
         }
     }
 
@@ -324,37 +448,100 @@ impl<V> ParseCache<V> {
         self.map.get(key).cloned()
     }
 
-    fn insert(&mut self, key: (u64, usize), value: Arc<V>) {
+    /// `bytes` is the entry's approximate heap footprint; the entry is dropped
+    /// (and the whole map cleared) once either bound would be exceeded.
+    fn insert(&mut self, key: (u64, usize), value: Arc<V>, bytes: usize) {
         if self.map.contains_key(&key) {
             return;
         }
-        if self.map.len() >= self.limit {
+        if self.map.len() >= self.limit || self.bytes.saturating_add(bytes) > self.max_bytes {
             self.map.clear();
+            self.bytes = 0;
         }
+        self.bytes = self.bytes.saturating_add(bytes);
         self.map.insert(key, value);
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
     }
 }
 
 type InlineRuns = (SharedString, Vec<(Range<usize>, HighlightStyle)>);
 
+/// Entry-count / byte budget of the two parse caches. The byte budgets are the
+/// ones that matter: 1MB of highlight runs and 2MB of block lists is far more
+/// than one screen of transcript ever needs.
+const INLINE_CACHE_ENTRIES: usize = 2048;
+const INLINE_CACHE_BYTES: usize = 1024 * 1024;
+const BLOCK_CACHE_ENTRIES: usize = 1024;
+const BLOCK_CACHE_BYTES: usize = 2 * 1024 * 1024;
+/// Per-entry bookkeeping overhead (map slot, Arc header, Vec header).
+const ENTRY_OVERHEAD: usize = 64;
+
 thread_local! {
     /// Source text hash -> `(clean text, highlight runs)` of one paragraph.
     static INLINE_CACHE: RefCell<ParseCache<InlineRuns>> =
-        RefCell::new(ParseCache::new(2048));
+        RefCell::new(ParseCache::new(INLINE_CACHE_ENTRIES, INLINE_CACHE_BYTES));
     /// Source text hash -> block list of one markdown document. Parsing the
     /// blocks of a reply on every frame (a message list re-renders on every
     /// keystroke, scroll tick and streaming frame) was pure repeated work: the
     /// text only changes when the model streams more of it.
     static BLOCK_CACHE: RefCell<ParseCache<Vec<Block>>> =
-        RefCell::new(ParseCache::new(1024));
+        RefCell::new(ParseCache::new(BLOCK_CACHE_ENTRIES, BLOCK_CACHE_BYTES));
 }
 
-/// `(hash, length)` of a source text: the length is part of the key so a hash
-/// collision cannot make two different texts share an entry.
+/// Drop every cached parse tree. Called when the visible transcript changes
+/// wholesale (switching conversations), where the old entries are pure waste
+/// and the next frame re-parses only what it shows, and when the palette in
+/// effect changes ([`cache_key`] already keys them by palette, so this only
+/// releases the entries that can no longer be hit).
+pub fn clear_caches() {
+    INLINE_CACHE.with(|cache| cache.borrow_mut().clear());
+    BLOCK_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+/// Approximate footprint of a paragraph's cached inline runs.
+fn inline_entry_bytes(clean: &str, marks: &[(Range<usize>, HighlightStyle)]) -> usize {
+    ENTRY_OVERHEAD + clean.len() + marks.len() * std::mem::size_of::<(Range<usize>, HighlightStyle)>()
+}
+
+/// Approximate footprint of one document's cached block list.
+fn blocks_entry_bytes(blocks: &[Block]) -> usize {
+    let text: usize = blocks
+        .iter()
+        .map(|block| match block {
+            Block::Paragraph(text) => text.len(),
+            Block::Heading { text, .. } => text.len(),
+            Block::ListItem { marker, text, .. } => marker.len() + text.len(),
+            Block::CodeBlock { lang, code } => lang.len() + code.len(),
+            Block::Quote(inner) => blocks_entry_bytes(inner),
+            Block::Table { header, rows } => {
+                header.iter().map(String::len).sum::<usize>()
+                    + rows
+                        .iter()
+                        .flat_map(|row| row.iter())
+                        .map(String::len)
+                        .sum::<usize>()
+            }
+            Block::Rule => 0,
+        })
+        .sum();
+    ENTRY_OVERHEAD + blocks.len() * std::mem::size_of::<Block>() + text
+}
+
+/// `(hash, length)` of a source text under the palette in effect: the length
+/// is part of the key so a hash collision cannot make two different texts
+/// share an entry, and the palette is mixed in because parsed inline runs
+/// carry colours resolved against it (inline code chip, link, strikethrough).
+/// Without it a theme switch kept serving runs painted in the previous
+/// palette until something else dropped the cache — switching conversations.
 fn cache_key(text: &str) -> (u64, usize) {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hasher);
+    theme::theme().hash(&mut hasher);
     (hasher.finish(), text.len())
 }
 
@@ -364,8 +551,9 @@ fn inline_cached(text: &str) -> Arc<InlineRuns> {
         return hit;
     }
     let (clean, marks) = inline_markdown(text);
+    let bytes = inline_entry_bytes(&clean, &marks);
     let parsed = Arc::new((SharedString::from(clean), marks));
-    INLINE_CACHE.with(|cache| cache.borrow_mut().insert(key, parsed.clone()));
+    INLINE_CACHE.with(|cache| cache.borrow_mut().insert(key, parsed.clone(), bytes));
     parsed
 }
 
@@ -376,7 +564,8 @@ fn blocks_cached(text: &str) -> Arc<Vec<Block>> {
         return hit;
     }
     let parsed = Arc::new(parse_blocks(text));
-    BLOCK_CACHE.with(|cache| cache.borrow_mut().insert(key, parsed.clone()));
+    let bytes = blocks_entry_bytes(&parsed);
+    BLOCK_CACHE.with(|cache| cache.borrow_mut().insert(key, parsed.clone(), bytes));
     parsed
 }
 
@@ -409,13 +598,26 @@ fn paragraph(id: SharedString, text: &str, size: f32, color: u32) -> AnyElement 
 /// within the element tree (per message / per streaming round).
 pub fn render_markdown(id: impl Into<SharedString>, text: &str) -> AnyElement {
     let base: SharedString = id.into();
+    let prefix = base.to_string();
     let blocks = blocks_cached(text);
-    let mut col = v_flex().w_full().min_w_0().gap(px(5.));
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(5.))
+        .children(block_children(&prefix, &blocks, false))
+        .into_any_element()
+}
+
+/// One column's worth of rendered blocks. `muted` is set inside a blockquote,
+/// where body text drops to the tertiary ink so the quote reads as an aside.
+fn block_children(prefix: &str, blocks: &[Block], muted: bool) -> Vec<AnyElement> {
+    let body_ink = if muted { theme::INK_3 } else { theme::INK_2 };
+    let mut out: Vec<AnyElement> = Vec::with_capacity(blocks.len());
     for (index, block) in blocks.iter().enumerate() {
-        let id = SharedString::from(format!("{base}-md-{index}"));
+        let id = SharedString::from(format!("{prefix}-md-{index}"));
         match block {
             Block::Paragraph(text) => {
-                col = col.child(paragraph(id, text, 12., theme::INK_2));
+                out.push(paragraph(id, text, 12., body_ink));
             }
             Block::Heading { level, text } => {
                 // Size and weight carry the hierarchy; only the two top levels
@@ -432,7 +634,7 @@ pub fn render_markdown(id: impl Into<SharedString>, text: &str) -> AnyElement {
                     .text_size(px(size))
                     .line_height(relative(1.35))
                     .font_weight(ui::ui_semibold())
-                    .text_color(c(theme::INK))
+                    .text_color(c(if muted { theme::INK_2 } else { theme::INK }))
                     .child(styled_text(id, text));
                 if rule {
                     heading = heading
@@ -440,7 +642,7 @@ pub fn render_markdown(id: impl Into<SharedString>, text: &str) -> AnyElement {
                         .border_b_1()
                         .border_color(c(theme::LINE_SOFT));
                 }
-                col = col.child(heading);
+                out.push(heading.into_any_element());
             }
             Block::CodeBlock { lang, code } => {
                 let mut card = v_flex()
@@ -475,14 +677,14 @@ pub fn render_markdown(id: impl Into<SharedString>, text: &str) -> AnyElement {
                         .text_color(c(theme::INK_2))
                         .child(SelectableText::new(id, SharedString::from(code.clone()))),
                 );
-                col = col.child(card);
+                out.push(card.into_any_element());
             }
             Block::ListItem {
                 marker,
                 text,
                 indent,
             } => {
-                col = col.child(
+                out.push(
                     h_flex()
                         .w_full()
                         .min_w_0()
@@ -502,33 +704,122 @@ pub fn render_markdown(id: impl Into<SharedString>, text: &str) -> AnyElement {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(paragraph(id, text, 12., theme::INK_2)),
-                        ),
+                                .child(paragraph(
+                                    SharedString::from(format!("{id}-li")),
+                                    text,
+                                    12.,
+                                    body_ink,
+                                )),
+                        )
+                        .into_any_element(),
                 );
             }
-            Block::Quote(text) => {
-                col = col.child(
+            Block::Quote(inner) => {
+                let inner_prefix = format!("{id}-q");
+                out.push(
                     div()
                         .w_full()
                         .min_w_0()
                         .pl(px(8.))
                         .border_l_2()
                         .border_color(c(theme::LINE))
-                        .child(paragraph(id, text, 12., theme::INK_3)),
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap(px(4.))
+                                .children(block_children(&inner_prefix, inner, true)),
+                        )
+                        .into_any_element(),
                 );
             }
+            Block::Table { header, rows } => {
+                let cols = rows
+                    .iter()
+                    .map(Vec::len)
+                    .chain(std::iter::once(header.len()))
+                    .max()
+                    .unwrap_or(0);
+                if cols == 0 {
+                    continue;
+                }
+                let mut table = v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(c(theme::LINE_SOFT))
+                    .overflow_hidden();
+                table = table.child(table_row(
+                    format!("{id}-h"),
+                    header,
+                    cols,
+                    true,
+                ));
+                for (row_index, row) in rows.iter().enumerate() {
+                    table = table.child(table_row(
+                        format!("{id}-r{row_index}"),
+                        row,
+                        cols,
+                        false,
+                    ));
+                }
+                out.push(table.into_any_element());
+            }
             Block::Rule => {
-                col = col.child(div().w_full().h(px(1.)).bg(c(theme::LINE_SOFT)));
+                out.push(
+                    div()
+                        .w_full()
+                        .h(px(1.))
+                        .bg(c(theme::LINE_SOFT))
+                        .into_any_element(),
+                );
             }
         }
     }
-    col.into_any_element()
+    out
+}
+
+/// One row of a pipe table: equal-width cells separated by hairlines. The
+/// header row is semibold with a rule underneath; body rows keep the normal
+/// body ink. Missing cells are padded so every row lines up.
+fn table_row(prefix: String, cells: &[String], cols: usize, header: bool) -> AnyElement {
+    let mut row = h_flex()
+        .w_full()
+        .min_w_0()
+        .items_start()
+        .text_size(px(if header { 11.5 } else { 12. }))
+        .line_height(relative(1.45))
+        .text_color(c(if header { theme::INK } else { theme::INK_2 }))
+        .when(header, |s| {
+            s.font_weight(ui::ui_semibold())
+                .border_b_1()
+                .border_color(c(theme::LINE_SOFT))
+        });
+    for col in 0..cols {
+        let cell = cells.get(col).map(String::as_str).unwrap_or("");
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(px(8.))
+                .py(px(5.))
+                .when(col > 0, |s| {
+                    s.border_l_1().border_color(c(theme::LINE_SOFT))
+                })
+                .child(styled_text(
+                    SharedString::from(format!("{prefix}-c{col}")),
+                    cell,
+                )),
+        );
+    }
+    row.into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{inline_markdown, parse_blocks, Block};
-    use crate::theme;
+    use crate::ui::theme;
     use crate::ui::c;
 
     #[test]
@@ -612,6 +903,102 @@ mod tests {
     }
 
     #[test]
+    fn headings_do_not_need_a_space_after_the_hashes() {
+        // 模型常见写法：`##标题`、全角空格、紧跟加粗。这些以前落回段落，
+        // `##` 就原样显示给读者了。
+        let blocks = parse_blocks("##一、背景\n###　二、方案\n#**三、结论**\n## 4. 细节");
+        assert_eq!(
+            blocks,
+            vec![
+                Block::Heading {
+                    level: 2,
+                    text: "一、背景".to_string()
+                },
+                Block::Heading {
+                    level: 3,
+                    text: "二、方案".to_string()
+                },
+                Block::Heading {
+                    level: 1,
+                    text: "**三、结论**".to_string()
+                },
+                Block::Heading {
+                    level: 2,
+                    text: "4. 细节".to_string()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn hash_followed_by_ascii_text_is_not_a_heading() {
+        // `#1 问题` / `#tag` / `#include` 是正文，不能被当成标题吃掉。
+        let blocks = parse_blocks("#1 问题\n#tag\n#include <stdio.h>");
+        assert!(
+            blocks
+                .iter()
+                .all(|block| matches!(block, Block::Paragraph(_))),
+            "got {blocks:?}"
+        );
+        // 七个 `#` 也不是标题。
+        let too_deep = parse_blocks("####### 七个");
+        assert!(matches!(&too_deep[0], Block::Paragraph(text) if text.starts_with("#######")));
+    }
+
+    #[test]
+    fn a_quote_keeps_its_inner_blocks() {
+        let blocks = parse_blocks("> ## 小标题\n> - 一\n> - 二");
+        match &blocks[0] {
+            Block::Quote(inner) => {
+                assert!(matches!(&inner[0], Block::Heading { level: 2, .. }));
+                assert!(matches!(&inner[1], Block::ListItem { .. }));
+                assert!(matches!(&inner[2], Block::ListItem { .. }));
+            }
+            other => panic!("expected a quote, got {other:?}"),
+        }
+        // 深层引用不会无限递归：超过上限后退回一段文字。
+        let deep = "> > > > > 很深的引用";
+        let nested = parse_blocks(deep);
+        assert!(matches!(&nested[0], Block::Quote(_)));
+    }
+
+    #[test]
+    fn pipe_tables_become_rows() {
+        let blocks = parse_blocks("| 名称 | 状态 |\n| --- | :--: |\n| 预览 | 完成 |\n| 导出 | 待办 |");
+        assert_eq!(
+            blocks,
+            vec![Block::Table {
+                header: vec!["名称".to_string(), "状态".to_string()],
+                rows: vec![
+                    vec!["预览".to_string(), "完成".to_string()],
+                    vec!["导出".to_string(), "待办".to_string()],
+                ],
+            }]
+        );
+        // 竖线在正文里（没有分隔行）时仍是段落。
+        let prose = parse_blocks("用 A | B 表示二选一");
+        assert!(matches!(&prose[0], Block::Paragraph(text) if text.contains("A | B")));
+    }
+
+    #[test]
+    fn carriage_return_line_endings_still_split_blocks() {
+        let blocks = parse_blocks("## 标题\r\n\r\n正文\r\n- 一");
+        assert!(matches!(&blocks[0], Block::Heading { level: 2, text } if text == "标题"));
+        assert!(matches!(&blocks[1], Block::Paragraph(text) if text == "正文"));
+        assert!(matches!(&blocks[2], Block::ListItem { .. }));
+    }
+
+    #[test]
+    fn table_cells_trim_and_unescape_pipes() {
+        use super::table_cells;
+        assert_eq!(
+            table_cells("| a | b \\| c |"),
+            vec!["a".to_string(), "b | c".to_string()]
+        );
+        assert_eq!(table_cells("a | b"), vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
     fn inline_cache_reuses_entries_for_unchanged_text() {
         use super::inline_cached;
         use std::sync::Arc;
@@ -626,5 +1013,82 @@ mod tests {
         // A streaming paragraph changes every tick and gets its own entry.
         let grown = inline_cached("**粗体** 与 `code` 以及更多");
         assert!(!Arc::ptr_eq(&runs, &grown));
+    }
+
+    #[test]
+    fn parse_caches_drop_entries_once_over_their_byte_budget() {
+        use super::{blocks_cached, inline_cached, INLINE_CACHE_BYTES};
+        use std::sync::Arc;
+
+        // A paragraph far over the inline cache's byte budget: inserting it
+        // clears the cache instead of holding every long paragraph seen in the
+        // session (the parse trees are a second copy of text the store owns).
+        let first = inline_cached("短段落 first");
+        assert!(Arc::ptr_eq(&first, &inline_cached("短段落 first")));
+        let huge = "长".repeat(INLINE_CACHE_BYTES + 1);
+        let big = inline_cached(&huge);
+        let again = inline_cached("短段落 first");
+        assert!(!Arc::ptr_eq(&first, &again), "cleared by the byte budget");
+        assert_eq!(big.0.len(), huge.len());
+
+        // Same for the block-level cache: a document larger than the budget
+        // clears what was cached before it.
+        let doc = blocks_cached("之前的小文档");
+        assert!(Arc::ptr_eq(&doc, &blocks_cached("之前的小文档")));
+        let huge_doc = format!("# 标题\n\n{}", "文".repeat(super::BLOCK_CACHE_BYTES + 1));
+        let _big_doc = blocks_cached(&huge_doc);
+        let doc_again = blocks_cached("之前的小文档");
+        assert!(
+            !Arc::ptr_eq(&doc, &doc_again),
+            "cleared by the byte budget"
+        );
+    }
+
+    #[test]
+    fn clearing_the_caches_forgets_parsed_documents() {
+        use super::{blocks_cached, clear_caches, inline_cached};
+        use std::sync::Arc;
+
+        let runs = inline_cached("**切换对话** 前的段落");
+        let blocks = blocks_cached("切换对话前的正文");
+        clear_caches();
+        // Switching conversations throws the old parse trees away instead of
+        // carrying them for the rest of the session.
+        assert!(!Arc::ptr_eq(
+            &runs,
+            &inline_cached("**切换对话** 前的段落")
+        ));
+        assert!(!Arc::ptr_eq(
+            &blocks,
+            &blocks_cached("切换对话前的正文")
+        ));
+    }
+
+    #[test]
+    fn cached_inline_runs_follow_the_palette() {
+        use super::inline_cached;
+        use crate::core::prefs::ThemeMode;
+        use std::sync::Arc;
+
+        // Inline runs bake the palette's colours (inline code chip, link,
+        // strikethrough), so a theme switch must not keep serving runs parsed
+        // under the previous palette — that used to stick until the transcript
+        // changed wholesale (switching conversations).
+        let previous = theme::choice();
+        theme::set_theme(ThemeMode::Light);
+        let light = inline_cached("看 [文档](https://example.com)");
+        theme::set_theme(ThemeMode::DeepBlue);
+        let deep_blue = inline_cached("看 [文档](https://example.com)");
+        theme::set_theme(previous);
+
+        assert_eq!(light.0, deep_blue.0);
+        assert_ne!(light.1[0].1.color, deep_blue.1[0].1.color);
+        // 切回浅色命中的还是原来那条，不必重新解析。
+        theme::set_theme(ThemeMode::Light);
+        assert!(Arc::ptr_eq(
+            &light,
+            &inline_cached("看 [文档](https://example.com)")
+        ));
+        theme::set_theme(previous);
     }
 }

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Settings
@@ -40,6 +41,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -150,15 +153,24 @@ private fun StoreScreen(store: ClientStore) {
             }
 
             store.error != null && store.market.isEmpty() -> {
+                val clipboard = LocalClipboardManager.current
+                val errorText = store.error ?: ""
                 Column(
                     Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(s.storeFailed, style = MaterialTheme.typography.titleSmall)
-                    Text(store.error ?: "", style = MaterialTheme.typography.bodySmall)
+                    SelectionContainer {
+                        Text(errorText, style = MaterialTheme.typography.bodySmall)
+                    }
                     Spacer(Modifier.height(12.dp))
-                    Button(onClick = { store.loadMarket() }) { Text(s.retry) }
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Button(onClick = { store.loadMarket() }) { Text(s.retry) }
+                        OutlinedButton(onClick = {
+                            clipboard.setText(AnnotatedString(errorText))
+                        }) { Text(s.copy) }
+                    }
                 }
             }
 

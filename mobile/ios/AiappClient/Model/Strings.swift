@@ -27,4 +27,6 @@ struct Strings {
     var retry: String { zh ? "重试" : "Retry" }
     var storeFailed: String { zh ? "商店加载失败" : "Failed to load store" }
     var invalidURL: String { zh ? "后端地址无效" : "Invalid backend URL" }
+    var copy: String { zh ? "复制" : "Copy" }
+    var copied: String { zh ? "已复制" : "Copied" }
 }

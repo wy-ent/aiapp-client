@@ -1,5 +1,5 @@
 {
-  "name": "aiapp-desktop",
+  "name": "aiapp-web",
   "private": true,
   "version": "0.1.0",
   "description": "aiapp desktop client — Tauri 2 shell, one native window per mini app",

@@ -11,6 +11,7 @@ import { useI18n } from 'vue-i18n';
 import { useAppStore } from '../stores/app';
 import { setAppDockIcon } from '../shared/desktop';
 import { useRunnerHost } from './runnerHost';
+import CopyChip from '../components/CopyChip.vue';
 
 const props = defineProps<{ appId: string; backend?: string; lang?: string }>();
 
@@ -55,7 +56,10 @@ onBeforeUnmount(() => {
   <div class="app-window">
     <div v-if="store.runnerLoading" class="app-state">{{ t('loading_app') }}</div>
     <div v-else-if="store.runnerError" class="app-state">
-      <p class="app-error">{{ errorText }}</p>
+      <div class="error-copy-row">
+        <p class="app-error">{{ errorText }}</p>
+        <CopyChip :text="errorText" />
+      </div>
       <button class="app-retry" type="button" @click="store.openById(props.appId)">
         {{ t('retry') }}
       </button>

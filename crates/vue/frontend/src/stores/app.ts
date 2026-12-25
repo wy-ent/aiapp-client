@@ -71,6 +71,70 @@ export interface ChatDraft {
   deployDatabase: string;
 }
 
+/** 会话能力：开新对话时选一次，决定这条对话绑哪些技能与连接器。 */
+export type Capability = 'design' | 'code' | 'plain';
+
+/** 新对话空态里的三张能力卡，按这个顺序出现。 */
+export const CAPABILITY_IDS: Capability[] = ['design', 'code', 'plain'];
+
+/** 技能列表（`/` 候选的「内置规则」分组）：id 用 `-` 连接，i18n 文案键 `skill_<id>`。 */
+export const SKILL_IDS: string[] = [
+  'code-rules',
+  'logic-opt',
+  'naming',
+  'decompose',
+  'perf-review',
+  'self-review',
+  'design-draft',
+  'design-preview',
+  'layout',
+  'palette',
+  'db-query',
+];
+
+/** 每条能力自动捆绑的技能 id（i18n 文案键为 `skill_<id>`，`-` 换成 `_`）。 */
+export const CAPABILITY_SKILLS: Record<Capability, string[]> = {
+  design: ['design-draft', 'design-preview', 'layout', 'palette'],
+  code: ['code-rules', 'logic-opt', 'self-review'],
+  plain: ['code-rules', 'naming'],
+};
+
+/**
+ * 连接器只放外部服务（i18n 文案键为 `connector_<id>`）：面板里的顺序就是这一份。
+ * 工作区读写 / 设计产物 / 预览 / 源码管理 / 终端这些是客户端自己的工作面，不算连接器。
+ */
+export const CONNECTOR_IDS: string[] = [
+  'wecom',
+  'feishu',
+  'dingtalk',
+  'gitlab',
+  'github',
+  'jira',
+];
+
+/** 一个已连接的外部服务：连到哪（地址 / 群 / 实例）+ 凭据（只存在本机 storage）。 */
+export interface ConnectorLink {
+  target: string;
+  secret: string;
+}
+
+/** 一个会话能力（界面用）：文案键 + 自动捆绑的技能。连接器不跟能力走。 */
+export interface CapabilityOption {
+  id: Capability;
+  labelKey: string;
+  descKey: string;
+  bulletKeys: string[];
+  skills: string[];
+}
+
+export const CAPABILITIES: CapabilityOption[] = CAPABILITY_IDS.map((id) => ({
+  id,
+  labelKey: `capability_${id}`,
+  descKey: `capability_${id}_desc`,
+  bulletKeys: [`capability_${id}_1`, `capability_${id}_2`, `capability_${id}_3`],
+  skills: CAPABILITY_SKILLS[id],
+}));
+
 export interface ChatSession {
   id: string;
   title: string;
@@ -78,6 +142,12 @@ export interface ChatSession {
   created_at: number;
   updated_at: number;
   draft?: ChatDraft | null;
+  /** 会话能力：缺字段（老数据）时按 `plain` 处理。 */
+  capability?: Capability;
+  /** 这条对话捆绑的技能 id；空 = 用能力的默认捆绑。 */
+  skills?: string[];
+  /** 这条对话挂上的外部服务 id；能力不捆绑连接器，挂上靠用户自己开。 */
+  connectors?: string[];
 }
 
 export type TabKey = 'desktop' | 'store' | 'settings' | 'chat';
@@ -594,6 +664,89 @@ export const useAppStore = defineStore('app', () => {
     return `${LEGACY_CHAT_KEY}:${chatScopeKey()}`;
   }
 
+  /** 连接器的连接信息（连到哪 + 凭据）按账号 / 工作区隔离，只存本机 storage。 */
+  const CONNECTOR_KEY = 'aiapp:connectors';
+  const connectorLinks = ref<Record<string, ConnectorLink>>({});
+  function connectorStorageKey() {
+    return `${CONNECTOR_KEY}:${chatScopeKey()}`;
+  }
+
+  async function loadConnectorLinks() {
+    const next: Record<string, ConnectorLink> = {};
+    try {
+      const saved = await bridge.storage_get(connectorStorageKey());
+      const parsed = saved ? JSON.parse(new TextDecoder().decode(saved)) : null;
+      if (parsed && typeof parsed === 'object') {
+        for (const id of CONNECTOR_IDS) {
+          const raw = (parsed as Record<string, unknown>)[id];
+          if (!raw || typeof raw !== 'object') continue;
+          const link = raw as Record<string, unknown>;
+          const target = String(link.target || '').trim();
+          if (!target) continue;
+          next[id] = { target, secret: String(link.secret || '') };
+        }
+      }
+    } catch {
+      // 读不出来就当一个都没连（连接信息是 best-effort）
+    }
+    connectorLinks.value = next;
+  }
+
+  async function saveConnectorLinks() {
+    try {
+      await bridge.storage_set(connectorStorageKey(), JSON.stringify(connectorLinks.value));
+    } catch {
+      // 同上：写不进去下次再填
+    }
+  }
+
+  /** 这个连接器连到了哪（没连上是 `null`）。 */
+  function connectorLink(id: string): ConnectorLink | null {
+    return connectorLinks.value[id] || null;
+  }
+
+  /** 这个连接器是不是已经连上了。 */
+  function connectorConnected(id: string): boolean {
+    return !!connectorLinks.value[id];
+  }
+
+  /**
+   * 连上一个外部服务：目标和凭据都要填（已经连着的再连一次 = 换目标 / 换凭据）。
+   * 成功返回空串，失败返回 i18n 文案键（`connector_unknown` / `connector_need_target` /
+   * `connector_need_secret`）。
+   */
+  async function connectConnector(id: string, target: string, secret: string): Promise<string> {
+    if (!CONNECTOR_IDS.includes(id)) return 'connector_unknown';
+    const cleanTarget = target.trim();
+    if (!cleanTarget) return 'connector_need_target';
+    const existing = connectorLinks.value[id];
+    const cleanSecret = secret.trim();
+    if (!cleanSecret && !existing?.secret) return 'connector_need_secret';
+    connectorLinks.value = {
+      ...connectorLinks.value,
+      [id]: { target: cleanTarget, secret: cleanSecret || existing?.secret || '' },
+    };
+    await saveConnectorLinks();
+    return '';
+  }
+
+  /** 断开一个外部服务：删掉连接信息，并把它从所有对话上摘掉。 */
+  async function disconnectConnector(id: string) {
+    if (!connectorLinks.value[id]) return;
+    const next = { ...connectorLinks.value };
+    delete next[id];
+    connectorLinks.value = next;
+    await saveConnectorLinks();
+    let changed = false;
+    for (const session of chatSessions.value) {
+      const list = session.connectors || [];
+      if (!list.includes(id)) continue;
+      session.connectors = list.filter((connector) => connector !== id);
+      changed = true;
+    }
+    if (changed) await saveChatHistory();
+  }
+
   function newChatSession(): ChatSession {
     const now = Date.now();
     return {
@@ -603,6 +756,9 @@ export const useAppStore = defineStore('app', () => {
       created_at: now,
       updated_at: now,
       draft: null,
+      capability: 'plain',
+      skills: [],
+      connectors: [],
     };
   }
 
@@ -643,7 +799,15 @@ export const useAppStore = defineStore('app', () => {
       created_at: Number(raw?.created_at) || now,
       updated_at: Number(raw?.updated_at) || now,
       draft: normalizeDraft(raw?.draft),
+      capability: normalizeCapability(raw?.capability),
+      skills: Array.isArray(raw?.skills) ? raw.skills.map(String).slice(0, 20) : [],
+      connectors: Array.isArray(raw?.connectors) ? raw.connectors.map(String).slice(0, 20) : [],
     };
+  }
+
+  /** 老数据缺字段 / 未知取值时按 `plain`（普通）处理。 */
+  function normalizeCapability(raw: any): Capability {
+    return CAPABILITY_IDS.includes(raw) ? (raw as Capability) : 'plain';
   }
 
   function getActiveDraft(): ChatDraft | null {
@@ -699,6 +863,8 @@ export const useAppStore = defineStore('app', () => {
     }
     ensureChatSession();
     await saveChatHistory();
+    // 连接信息跟着账号 / 工作区走，和对话一起重新读一遍。
+    await loadConnectorLinks();
   }
 
   async function saveChatHistory() {
@@ -797,7 +963,72 @@ export const useAppStore = defineStore('app', () => {
     void saveChatHistory();
   }
 
-  async function sendChat(text: string) {
+  /** 当前对话的能力（没有对话 / 缺字段时按普通）。 */
+  const activeCapability = computed<Capability>(
+    () => activeChatSession()?.capability || 'plain',
+  );
+
+  /** 当前对话生效的技能 id：勾过的按勾的来，没勾过的用能力的默认捆绑。 */
+  const activeSkills = computed<string[]>(() => {
+    const session = activeChatSession();
+    if (!session) return [];
+    const picked = session.skills || [];
+    return picked.length ? picked : CAPABILITY_SKILLS[activeCapability.value];
+  });
+
+  /** 当前对话挂上的外部服务 id：能力不捆绑连接器，只有用户自己开的才算。 */
+  const activeConnectors = computed<string[]>(() => {
+    const session = activeChatSession();
+    if (!session) return [];
+    return (session.connectors || []).filter((id) => CONNECTOR_IDS.includes(id));
+  });
+
+  /** 选择这条对话的能力（新对话空态的三张卡 / 输入框上方的能力切换）。 */
+  function setChatCapability(capability: Capability) {
+    const session = activeChatSession();
+    if (!session) return;
+    session.capability = capability;
+    // 换能力只重新捆绑技能；连接器（外部服务）不跟能力走。
+    session.skills = [...CAPABILITY_SKILLS[capability]];
+    session.updated_at = Date.now();
+    void saveChatHistory();
+  }
+
+  /** 勾选 / 取消一项技能（返回切换后是否勾上）。 */
+  function toggleChatSkill(id: string): boolean {
+    const session = activeChatSession();
+    if (!session) return false;
+    if (!session.skills || !session.skills.length) {
+      session.skills = [...activeSkills.value];
+    }
+    const index = session.skills.indexOf(id);
+    if (index >= 0) {
+      session.skills.splice(index, 1);
+    } else {
+      session.skills.push(id);
+    }
+    session.updated_at = Date.now();
+    void saveChatHistory();
+    return index < 0;
+  }
+
+  /** 挂上 / 摘掉一个外部服务（返回切换后是否挂上）；没连上的挂不上。 */
+  function toggleChatConnector(id: string): boolean {
+    const session = activeChatSession();
+    if (!session || !CONNECTOR_IDS.includes(id) || !connectorConnected(id)) return false;
+    if (!session.connectors) session.connectors = [];
+    const index = session.connectors.indexOf(id);
+    if (index >= 0) {
+      session.connectors.splice(index, 1);
+    } else {
+      session.connectors.push(id);
+    }
+    session.updated_at = Date.now();
+    void saveChatHistory();
+    return index < 0;
+  }
+
+  async function sendChat(text: string, referencedSkills: string[] = []) {
     const message = text.trim();
     if (!message || chatBusy.value) return;
     if (!user.value) {
@@ -816,12 +1047,21 @@ export const useAppStore = defineStore('app', () => {
     const history = chatMessages.value
       .slice(-10)
       .map((m) => ({ role: m.role, content: m.content }));
-    pushChatMessage({ role: 'user', content: message }, sessionId);
+    // 这条消息里用 `/技能名` 引用的技能：随消息一起记下来，气泡里按芯片显示。
+    pushChatMessage(
+      { role: 'user', content: message, skills: referencedSkills },
+      sessionId,
+    );
     chatBusy.value = true;
     markSessionRunning(sessionId, true);
     chatError.value = '';
     try {
-      const res = await api.chat(message, history, clientCapabilities());
+      const res = await api.chat(message, history, clientCapabilities(), {
+        capability: activeCapability.value,
+        // 能力默认捆绑的技能 + 这条消息用 `/` 引用的技能（去重）。
+        skills: [...new Set([...activeSkills.value, ...referencedSkills])],
+        connectors: activeConnectors.value,
+      });
       if (!res.ok) {
         chatError.value = res.error || 'chat failed';
         return;
@@ -1772,6 +2012,17 @@ export const useAppStore = defineStore('app', () => {
     newChat,
     selectChat,
     deleteChat,
+    activeCapability,
+    activeSkills,
+    activeConnectors,
+    connectorLinks,
+    connectorLink,
+    connectorConnected,
+    connectConnector,
+    disconnectConnector,
+    setChatCapability,
+    toggleChatSkill,
+    toggleChatConnector,
     getActiveDraft,
     setActiveDraft,
     open,

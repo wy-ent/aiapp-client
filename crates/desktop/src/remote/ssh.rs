@@ -8,7 +8,7 @@
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::prefs::{expand_tilde, AuthMethod, HostConfig};
+use crate::core::prefs::{expand_tilde, AuthMethod, HostConfig};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecOutput {
@@ -70,7 +70,7 @@ pub fn build_ssh_command(
     remote_command: Option<&str>,
 ) -> Result<Command, String> {
     if host.host.trim().is_empty() {
-        return Err(crate::i18n::tr("主机地址不能为空", "Host address cannot be empty").into());
+        return Err(crate::ui::i18n::tr("主机地址不能为空", "Host address cannot be empty").into());
     }
     let mut ssh_args: Vec<String> = vec![
         "-o".into(),
@@ -96,7 +96,7 @@ pub fn build_ssh_command(
         }
         AuthMethod::Password => {
             let Some(password) = password.filter(|p| !p.is_empty()) else {
-                return Err(crate::i18n::tr("密码认证需要填写密码", "Password auth requires a password").into());
+                return Err(crate::ui::i18n::tr("密码认证需要填写密码", "Password auth requires a password").into());
             };
             ssh_args.push("-o".into());
             ssh_args.push("PreferredAuthentications=password".into());
@@ -138,9 +138,9 @@ fn spawn_error(err: std::io::Error, host: &HostConfig) -> String {
     if err.kind() == std::io::ErrorKind::NotFound {
         match host.auth {
             AuthMethod::Password => {
-                crate::i18n::tr("未找到 sshpass：密码认证需要本机安装 sshpass，或改用 SSH 密钥 / ssh-agent。", "sshpass not found: password auth requires sshpass installed locally, or use an SSH key / ssh-agent.").into()
+                crate::ui::i18n::tr("未找到 sshpass：密码认证需要本机安装 sshpass，或改用 SSH 密钥 / ssh-agent。", "sshpass not found: password auth requires sshpass installed locally, or use an SSH key / ssh-agent.").into()
             }
-            _ => crate::i18n::tr("未找到 ssh 命令：请先安装 OpenSSH 客户端。", "ssh command not found: please install an OpenSSH client first.").into(),
+            _ => crate::ui::i18n::tr("未找到 ssh 命令：请先安装 OpenSSH 客户端。", "ssh command not found: please install an OpenSSH client first.").into(),
         }
     } else {
         crate::trf!("无法启动 ssh：{err}", "Unable to start ssh: {err}")
@@ -191,7 +191,7 @@ pub fn test_connection(host: &HostConfig, password: Option<&str>) -> Result<Test
     if !result.success || !result.output.contains("AIAPP_OK") {
         let detail = result.output.trim();
         let detail = if detail.is_empty() {
-            crate::i18n::tr("SSH 握手或认证失败", "SSH handshake or authentication failed").to_string()
+            crate::ui::i18n::tr("SSH 握手或认证失败", "SSH handshake or authentication failed").to_string()
         } else {
             detail.to_string()
         };
@@ -493,6 +493,9 @@ fn list_remote_dir_at(
 
 const REPO_MARKER: &str = "AIAPP_REPOS";
 
+/// 远程仓库 + 分支的输出行前缀（`AIAPP_REPO<TAB><rel><TAB><branch>`）。
+const REPO_LINE: &str = "AIAPP_REPO";
+
 /// Folders that never hold a project repository we care about.
 const SKIP_REPO_DIRS: [&str; 8] = [
     "node_modules",
@@ -504,6 +507,51 @@ const SKIP_REPO_DIRS: [&str; 8] = [
     "venv",
     "_build",
 ];
+
+/// Build the remote command that snapshots a workspace for run-target detection.
+///
+/// One SSH round trip returns everything `run::detect` needs: the manifests that
+/// decide targets (`Cargo.toml` / `package.json` / `pom.xml` / `build.gradle(.kts)`)
+/// with their text, plus the paths whose existence matters (`src/main.rs`,
+/// `src/bin/*.rs`, `mvnw`, `gradlew`, root `index.html` / `aiapp.json` / `app.json`)
+/// and `node_modules` directories. Output shape (parsed locally by
+/// `run::detect::parse_snapshot`):
+///
+/// ```text
+/// AIAPP_SNAP
+/// AIAPP_F <rel path>          (manifest with content follows until AIAPP_EOF)
+/// …content…
+/// AIAPP_EOF
+/// AIAPP_P <rel path>          (file that only needs to exist)
+/// AIAPP_D <rel path>          (directory that only needs to exist)
+/// ```
+pub fn remote_scan_script() -> String {
+    // 与本地检测同样的剪枝规则：依赖 / 构建 / 工具缓存 / 临时目录都不进。
+    let prune = "\\( -name .git -o -name node_modules -o -name target -o -name dist \
+         -o -name build -o -name vendor -o -name out -o -name coverage -o -name venv \
+         -o -name __pycache__ -o -name .gradle -o -name .idea -o -name .vscode \
+         -o -name .next -o -name .nuxt -o -name \"tmp*\" \\) -prune";
+    let manifests = "-name Cargo.toml -o -name package.json -o -name pom.xml \
+         -o -name build.gradle -o -name build.gradle.kts";
+    let markers = "-path \"*/src/main.rs\" -o -path \"*/src/bin/*.rs\" \
+         -o -path \"./index.html\" -o -path \"./aiapp.json\" -o -path \"./app.json\" \
+         -o -name mvnw -o -name gradlew";
+    let script = format!(
+        "if ! find . -maxdepth 0 >/dev/null 2>&1; then echo AIAPP_ERR_FIND; exit 0; fi; \
+         echo AIAPP_SNAP; \
+         find . -maxdepth 6 {prune} -o -type f \\( {manifests} -o {markers} \\) -print | \
+         while IFS= read -r f; do \
+           case \"$f\" in \
+             *Cargo.toml|*package.json|*pom.xml|*build.gradle|*build.gradle.kts) \
+               echo \"AIAPP_F ${{f#./}}\"; head -c 524288 \"$f\"; echo; echo AIAPP_EOF ;; \
+             *) echo \"AIAPP_P ${{f#./}}\" ;; \
+           esac; \
+         done; \
+         find . -maxdepth 6 -type d -name node_modules -prune -print | \
+         while IFS= read -r d; do echo \"AIAPP_D ${{d#./}}\"; done"
+    );
+    posix_sh(&script)
+}
 
 /// Build the remote command that finds git repositories under `dir`.
 ///
@@ -558,6 +606,12 @@ pub fn parse_repo_paths(text: &str) -> Vec<String> {
         }
         rels.push(rel.to_string());
     }
+    order_repo_rels(rels)
+}
+
+/// 仓库相对路径统一排序：去重、套在别的仓库里的不再单列、浅的在前（BFS）
+/// 再按名字排。根目录自己是仓库（`""`）时只报它一个。
+fn order_repo_rels(mut rels: Vec<String>) -> Vec<String> {
     if rels.iter().any(|rel| rel.is_empty()) {
         // The directory itself is a repository: it is the only one reported.
         return vec![String::new()];
@@ -613,6 +667,122 @@ pub fn list_remote_repos(
         ));
     }
     Ok(parse_repo_paths(text))
+}
+
+/// Build the remote command that lists the workspace repositories *and* their
+/// current branch in one round trip（「打开子项目」弹窗每行既写仓库名也写分支，
+/// 一个仓库一次 SSH 太慢）。
+///
+/// 先按 [`remote_repo_command`] 的同一套规则列出仓库相对路径，再对每条路径跑
+/// 一次 `git rev-parse`（远端本机调用，不走网络）；detached HEAD 退回短 hash，
+/// 读不到分支就是空串。
+pub fn remote_repo_branch_command(dir: &str) -> String {
+    let target = quote_remote_path(dir);
+    let skip = SKIP_REPO_DIRS.join("|");
+    let script = format!(
+        "if cd {target}; then \
+         echo {REPO_MARKER}; \
+         {{ if [ -e .git ]; then echo .; fi; \
+            for a in */; do \
+              [ -d \"$a\" ] || continue; \
+              case \"${{a%/}}\" in {skip}) continue;; esac; \
+              if [ -e \"$a/.git\" ]; then echo \"${{a%/}}\"; \
+              else for b in \"$a\"*/; do \
+                [ -d \"$b\" ] || continue; \
+                case \"${{b##*/}}\" in {skip}) continue;; esac; \
+                [ -e \"$b.git\" ] && echo \"${{b%/}}\"; \
+              done; fi; \
+            done; }} | while IFS= read -r rel; do \
+              br=$(git -C \"$rel\" rev-parse --abbrev-ref HEAD 2>/dev/null); \
+              if [ \"$br\" = HEAD ]; then \
+                br=$(git -C \"$rel\" rev-parse --short HEAD 2>/dev/null); \
+              fi; \
+              printf '{REPO_LINE}\\t%s\\t%s\\n' \"$rel\" \"$br\"; \
+            done; \
+         else echo {ERR_CD_MARKER}; fi"
+    );
+    posix_sh(&script)
+}
+
+/// Parse [`remote_repo_branch_command`] output into `(rel path, branch)` pairs,
+/// ordered like [`parse_repo_paths`]（浅的在前、套在别的仓库里的不单列）。
+pub fn parse_repo_branches(text: &str) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        let Some(rest) = line.strip_prefix(REPO_LINE) else {
+            continue;
+        };
+        let Some(rest) = rest.strip_prefix('\t') else {
+            continue;
+        };
+        // 分支名可能是空串（仓库没有提交 / git 不可用），此时只有两个字段。
+        let (rel, branch) = rest.split_once('\t').unwrap_or((rest, ""));
+        let Some(rel) = normalize_repo_rel(rel) else {
+            continue;
+        };
+        if found.iter().any(|(kept, _)| *kept == rel) {
+            continue;
+        }
+        found.push((rel, branch.trim().to_string()));
+    }
+    order_repo_rels(found.iter().map(|(rel, _)| rel.clone()).collect())
+        .into_iter()
+        .map(|rel| {
+            let branch = found
+                .iter()
+                .find(|(known, _)| *known == rel)
+                .map(|(_, branch)| branch.clone())
+                .unwrap_or_default();
+            (rel, branch)
+        })
+        .collect()
+}
+
+/// 远程脚本报上来的仓库路径归一成相对路径：`.`（工作区自己就是仓库）变成
+/// `""`，隐藏目录与跳过的构建目录返回 `None`。
+fn normalize_repo_rel(rel: &str) -> Option<String> {
+    let rel = rel.trim().trim_start_matches("./").trim_matches('/');
+    if rel.is_empty() || rel == "." {
+        return Some(String::new());
+    }
+    if rel.split('/').any(|part| {
+        part.is_empty() || part.starts_with('.') || SKIP_REPO_DIRS.contains(&part)
+    }) {
+        return None;
+    }
+    Some(rel.to_string())
+}
+
+/// List the git repositories under a remote directory together with their
+/// current branch, in one SSH round trip. `""` means `dir` is itself a repo.
+pub fn list_remote_repos_with_branches(
+    host: &HostConfig,
+    password: Option<&str>,
+    dir: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let dir = if dir.trim().is_empty() { "." } else { dir.trim() };
+    let out = run_remote(host, password, None, &remote_repo_branch_command(dir))?;
+    let text = out.output.as_str();
+    if has_line(text, ERR_CD_MARKER) {
+        return Err(remote_error(
+            text,
+            &crate::trf!(
+                "无法进入远程目录：{dir}",
+                "Unable to enter remote directory: {dir}"
+            ),
+        ));
+    }
+    if !has_line(text, REPO_MARKER) {
+        return Err(remote_error(
+            text,
+            &crate::trf!(
+                "无法读取远程目录：{dir}",
+                "Unable to read remote directory: {dir}"
+            ),
+        ));
+    }
+    Ok(parse_repo_branches(text))
 }
 
 pub fn parse_remote_entries(text: &str) -> Vec<RemoteEntry> {
@@ -777,7 +947,7 @@ pub fn write_remote_file(
     } else {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Err(if err.is_empty() {
-            crate::i18n::tr("写入远端文件失败", "Failed to write remote file").to_string()
+            crate::ui::i18n::tr("写入远端文件失败", "Failed to write remote file").to_string()
         } else {
             err
         })
@@ -802,6 +972,25 @@ impl ForwardProcess {
     pub fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
+}
+
+/// Pick a local port for a forward: `preferred` (the remote port) when it is free
+/// on 127.0.0.1, otherwise the next free one up to +50, otherwise an ephemeral one.
+/// Checked by binding, so the answer is only a hint — `ssh -L` still has the last word.
+pub fn pick_local_port(preferred: u16) -> u16 {
+    for offset in 0..50u16 {
+        let Some(candidate) = preferred.checked_add(offset) else {
+            break;
+        };
+        if std::net::TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+            return candidate;
+        }
+    }
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .ok()
+        .and_then(|listener| listener.local_addr().ok())
+        .map(|addr| addr.port())
+        .unwrap_or(preferred)
 }
 
 /// Spawn `ssh -N -L 127.0.0.1:<local>:127.0.0.1:<remote>`.
@@ -876,6 +1065,32 @@ mod tests {
         assert!(report.chips.contains(&"git 2.43".to_string()));
         assert!(report.chips.contains(&"Node 20.11".to_string()));
         assert!(report.chips.contains(&"Python 3.12".to_string()));
+    }
+
+    #[test]
+    fn remote_scan_script_snapshots_manifests_and_markers() {
+        let script = remote_scan_script();
+        // 一次往返：标记 + 剪枝（依赖 / 构建目录不进）+ 要带内容的 manifest + 存在性标记。
+        assert!(script.contains("AIAPP_SNAP"));
+        assert!(script.contains("AIAPP_F"));
+        assert!(script.contains("AIAPP_EOF"));
+        assert!(script.contains("node_modules"));
+        assert!(script.contains("Cargo.toml"));
+        assert!(script.contains("package.json"));
+        assert!(script.contains("src/main.rs"));
+        // 整个脚本包在 sh -c '…' 里（远端的登录 shell 可能是 fish / csh）。
+        assert!(script.starts_with("sh -c '"));
+        assert!(script.ends_with('\''));
+    }
+
+    #[test]
+    fn pick_local_port_prefers_a_free_port() {
+        // 先占一个端口，再要它 → 应该换到别的端口（不是同一个）。
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let taken = listener.local_addr().unwrap().port();
+        let picked = pick_local_port(taken);
+        assert_ne!(picked, taken);
+        assert!(picked > 0);
     }
 
     #[test]
@@ -1073,6 +1288,87 @@ mod tests {
         assert!(parse_repo_paths("Permission denied\n").is_empty());
     }
 
+    #[test]
+    fn parse_repo_branches_keeps_branches_and_drops_noise() {
+        let text = "AIAPP_REPOS\nAIAPP_REPO\talpha\tmain\nAIAPP_REPO\tbeta/gamma\tfeature/x\nAIAPP_REPO\tnode_modules/x\tmain\nAIAPP_REPO\talpha/sub\tdev\nAIAPP_REPO\tempty-repo\t\nssh: connection refused\n";
+        // 排序与 `parse_repo_paths` 一致：浅的在前，同深度按名字。
+        assert_eq!(
+            parse_repo_branches(text),
+            vec![
+                ("alpha".to_string(), "main".to_string()),
+                ("empty-repo".to_string(), String::new()),
+                ("beta/gamma".to_string(), "feature/x".to_string()),
+            ]
+        );
+        // 工作区根自己就是仓库时只报它一个。
+        let root = "AIAPP_REPOS\nAIAPP_REPO\t.\ttrunk\nAIAPP_REPO\talpha\tmain\n";
+        assert_eq!(
+            parse_repo_branches(root),
+            vec![(String::new(), "trunk".to_string())]
+        );
+        assert!(parse_repo_branches("Permission denied\n").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_repo_branch_command_reports_repo_and_branch_in_one_pass() {
+        use std::fs;
+        let base = std::env::temp_dir().join(format!("aiapp-ssh-branches-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("alpha")).unwrap();
+        fs::create_dir_all(base.join("beta/gamma")).unwrap();
+        fs::create_dir_all(base.join("alpha/nested")).unwrap();
+        fs::create_dir_all(base.join("plain/src")).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+        };
+        let has_git = git(&base, &["--version"]).is_ok();
+        if has_git {
+            for repo in [base.join("alpha"), base.join("beta/gamma")] {
+                if git(&repo, &["init", "-q"]).is_err() {
+                    continue;
+                }
+                git(&repo, &["config", "user.email", "t@example.com"]);
+                git(&repo, &["config", "user.name", "t"]);
+                git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+            }
+        } else {
+            // 没有 git 时也照样能扫出仓库（分支是空串）。
+            fs::create_dir_all(base.join("alpha/.git")).unwrap();
+            fs::create_dir_all(base.join("beta/gamma/.git")).unwrap();
+        }
+
+        let command = remote_repo_branch_command(base.to_string_lossy().as_ref());
+        assert!(command.starts_with("sh -c '"), "{command}");
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let found = parse_repo_branches(&text);
+        let rels: Vec<&str> = found.iter().map(|(rel, _)| rel.as_str()).collect();
+        assert_eq!(rels, vec!["alpha", "beta/gamma"], "{text}");
+        if has_git {
+            // 两个仓库都提交过：分支名读得出来（默认分支可能是 main 或 master）。
+            for (rel, branch) in &found {
+                assert!(
+                    branch == "main" || branch == "master",
+                    "{rel} 的分支没读出来：{branch:?}（{text}）"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[cfg(unix)]
     #[test]
     fn remote_repo_command_discovers_multi_repo_workspace() {
@@ -1152,3 +1448,4 @@ mod tests {
         assert!(!message.contains(ERR_CD_MARKER), "{message}");
     }
 }
+

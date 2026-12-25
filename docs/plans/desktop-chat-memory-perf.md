@@ -1,7 +1,9 @@
 # 桌面端对话页内存与卡顿优化方案
 
 > 状态：**已实施**（2026-12-23 诊断；P0-1 / P0-2 / P0-4 / P0-5 / P1-1 / P1-2 / P1-3 / P2-1 已落地，
-> P0-3 正文虚拟化按原计划留二期）
+> P0-3 正文虚拟化按原计划留二期；**第二轮实测优化见文末「## 7. 第二轮」**；
+> **第三轮「每轮任务结束卡一下」见「## 9. 第三轮」**）
+> **还没做的事全部登记在文末「## 8. 待办清单」**（T1~T8，按收益排序；200MB 目标的缺口在 T1 / T3）
 > 范围：`aiapp-client/crates/desktop`（GPUI 桌面端 AI 对话页）
 > 验证命令（在 `aiapp-client/crates/desktop` 下）：`cargo test --offline`、`cargo build --offline`
 > 相关文档：`docs/plans/desktop-context-management.md`、`docs/plans/chat-streaming-patch.md`
@@ -12,7 +14,7 @@
 | --- | --- | --- |
 | P0-1 折叠面板默认收起 | ✅ | 只有 `ToolKind::Command` + 深度思考默认展开（见下） |
 | P0-2 单条消息只渲染最近 K 轮 | ✅ | `VISIBLE_ROUNDS = 8` + `earlier_rounds_bar` 折叠条 |
-| P0-3 正文虚拟化 | ⏳ 二期 | 未做，见该节「二期」说明 |
+| P0-3 正文虚拟化 | ⏳ 二期 | 未做，见该节「二期」说明；已登记为 **T1**（第 8 节） |
 | P0-4 面板文本零拷贝 | ✅ | `render_thinking_panel` 改收 `&str`，只在 `if open` 内建 `SharedString` |
 | P0-5 markdown 块级缓存 | ✅ | `BLOCK_CACHE`（1024），`Block: Clone` |
 | P1-1 store 保存去抖 + 后台写 | ✅ | `mark_chat_dirty` 500ms 去抖 + 后台快照写 + 紧凑 JSON 流式写 |
@@ -239,6 +241,8 @@ gpui-component 自带现成的虚拟化消息滚动组件（`gpui_kit::component
 **二期说明（2026-12-23）**：本次未做。P0-1/P0-2/P0-4/P0-5 已经把「每帧要排版的文本量」
 从与对话总长度成正比降到与「可视区 + 最近 8 轮」成正比，先拿到主要收益；虚拟化会动到
 滚动贴底、quick-jump rail、对话内查找三处行为，留作独立一轮并单独回归。
+（第二轮复测后确认：GPUI 侧那 90MB 的累积容量只能靠虚拟化压下去，已登记为**第 8 节的 T1**，
+是剩余待办里的最高优先级。）
 
 ### P0-4　折叠面板不再克隆文本、不再重建 SharedString　✅ 已实施
 
@@ -391,7 +395,7 @@ key 复用现有 `cache_key(text)` = `(hash, len)`），`render_markdown` 改走
 2. ~~**P1-1 + P1-3**~~ ✅（消掉写盘毛刺）
 3. ~~**P0-2**~~ ✅（单条消息轮次折叠）
 4. ~~**P1-2**~~ ✅（流式 tick 去克隆）
-5. **P0-3**（1~2 天，虚拟化，需要回归滚动/贴底/查找/跳转栏）— **未做，留二期**
+5. **P0-3**（1~2 天，虚拟化，需要回归滚动/贴底/查找/跳转栏）— **未做，留二期，已登记为 T1（第 8 节）**
 6. ~~**P2-1 / P2-2**~~ ✅（收尾）
 
 ## 5. 验收标准与测量方法
@@ -419,3 +423,253 @@ key 复用现有 `cache_key(text)` = `(hash, len)`），`render_markdown` 改走
 - `chat_live` 的流式 `streams` 缓冲已不被写入（`clear_live` 只在测试里），不是泄漏
 - `md::INLINE_CACHE` 上限 2048 条，满了整体清空，不是泄漏
 - 编辑器 tab / pending_writes / git diff 都是单份数据，量级在 KB~MB，不是主因
+
+---
+
+## 7. 第二轮（2026-12-23 傍晚，实测 322MB → 目标 200MB）
+
+### 7.1 实测现状（用户的常驻实例，跑了几小时后）
+
+| 项目 | 值 | 备注 |
+| --- | --- | --- |
+| Physical footprint | 322~379MB（峰值 477MB） | 第二轮开始时 |
+| IOSurface | **87.9MB** | 3 × 29.1MB `CAMetalLayer Display Drawable`（窗口 3600×2066 设备像素），`gpui-fast-apple` 里 `setMaximumDrawableCount(3)` 写死 |
+| Malloc Small | 180MB resident（live 约 137MB） | 碎片 72MB，另有 16MB「empty 但仍常驻」 |
+| Malloc Large | 19MB live + 13.8MB empty | |
+| IOAccelerator + owned graphics | 约 29MB | GPU 顶点/图集缓冲 |
+| 僵尸/泄漏 | 仅 3MB | `leaks` 确认不是泄漏 |
+
+对照组（同一份 `chat_store.json`，隔离 `AIAPP_CONFIG_DIR` 起一个**全新**进程）：
+footprint 135~139MB，malloc live 42MB（其中对话库 ~25MB），即
+
+> **「用久了多出来的 90~95MB」是累积项**，而不是启动就有的。
+
+按分配大小做直方图 diff（fresh vs 用久了的进程）：多出来的主要是
+一个 19.9MB 的整块（内容几乎全是 0，只有 20% 是浮点/坐标数据 → GPUI 渲染缓冲的
+残留容量），以及 48KB×302、64KB×99、20~28KB×~450、128KB×21、1MB×5 等中等块。
+这些块里**几乎不含文本**（全进程文本类字节只有 ~30MB，且抽查 40 段对话文本
+在内存里只有 1 份，说明没有把聊天记录复制好几份）。
+
+已排除/无效的方向：
+
+- `malloc_zone_pressure_relief(NULL, 0)`（以及传 `malloc_default_zone()`）在本机
+  macOS 上**实测返回 0、无任何效果**（最小 C 程序同样返回 0），所以「请系统归还空页」
+  这条路在 macOS 走不通，相关代码没有留在仓库里。
+- 系统 scroll-layer 缓存（`fast/layers`）有 `DROP_AFTER_FRAMES` 上限，不是累积源。
+- `RecentShapes`（gpui-fast 的成形行缓存）有 2×16K glyph 上限（~1MB），不是累积源。
+
+### 7.2 这一轮落地的改动
+
+| 改动 | 文件 | 原因 / 实测 |
+| --- | --- | --- |
+| markdown 解析缓存加**字节预算**（inline 1MB / block 2MB），并在**切换对话时清空** | `ui/md.rs`、`app.rs::select_conversation` | 之前只有条数上限（2048 / 1024），一个会话里翻过的长回复和工具预览会攒下几十 MB 的解析树（都是 store 里文本的第二份拷贝） |
+| `chat_store.json` 改用 **mmap + `from_slice`** 解析 | `chat/mod.rs::load_store_mapped` | 原来 `read_to_string` 会在堆上再放一份 17MB 的文件文本，释放后那块页面仍常驻；改映射后没有这份拷贝，速度与 `from_str` 相同（实测 171ms vs 流式 `from_reader` 571ms，所以没选流式） |
+| 去抖保存**不再深拷贝整个 store** | `app.rs::flush_chat_save`、`chat::encode_store_into` / `write_encoded_store` | 原来每次保存都在 UI 线程 `self.chat.clone()`：约 7 万个字符串分配、25MB 抖动，释放后小对象区碎片长期留着。现在串行进一个可复用的 `chat_save_buf`（~17MB，按容量复用）后再交给后台线程写盘。实测 Malloc Small (empty) 16.7MB → 2.6MB |
+| 「更早的 N 轮」改为**每次多展开 8 轮**（分页），不再一键展开整条时间线 | `views/chat.rs::earlier_rounds_bar`、`chat/live.rs`（`extra_rounds` / `reveal_earlier_rounds` / `reset_earlier_rounds`） | 一键展开一条 197 轮的回复会把上百个思考/工具面板塞进一帧，GPUI 的 Scene / SortScratch / 保留录制按「最大一帧」留容量（就是那个 19.9MB 整块的来源），之后整场会话都不下落 |
+
+单测：`cargo test --offline` 260 passed（新增用例：缓存字节预算、清空缓存、
+store 编码/复用缓冲、缺文件/空文件/坏 JSON 的加载回退、更早轮次分页）。
+release 只构建验证：`cargo build --release --offline`。
+
+### 7.3 还没做的（200MB 的差距主要在这里）
+
+> 本节是第二轮结束时的现状记录；**可执行的待办清单已整理到第 8 节（T1~T7）**，
+> 后续按 T1 → T6 → T2/T3 的顺序推进。
+
+按上面的实测，窗口拉到 1800×1033 时仅 IOSurface 就 88MB，剩下的预算只有 ~112MB，
+而现在「用久了」的非 GPU 部分约 290MB，其中：
+
+1. **会话累积的 90MB 在 GPUI 侧**（Scene / SortScratch / 保留录制的「按最大一帧留容量」）。
+   应用侧唯一能压的是「别渲染那么大的帧」——即 **P0-3 正文虚拟化**（用
+   `gpui_kit::component::message_scroller` 替掉现在的 `overflow_y_scroll`，只渲染可视
+   消息），这一步会动到滚动贴底、quick-jump rail、对话内查找三处行为，需要单独一轮
+   回归。
+2. `chat_store.json` 常驻 ~25MB（文本 17MB）。要再降只能按对话懒加载/落盘换出。
+3. IOSurface 88MB 要降只能改 gpui-fast（`setMaximumDrawableCount`）或缩小窗口，
+   不在本仓库范围。
+
+### 7.4 复测方法（新版本起来后）
+
+```bash
+ps -o rss,pcpu -p $(pgrep -f target/release/aiapp-desktop | head -1)
+vmmap -summary <PID> | grep -E "Physical footprint|IOSurface|Malloc Small|Malloc Large"
+heap <PID> | grep "Sizes:"
+```
+
+想在不打扰主实例的前提下做对照，可用 `AIAPP_CONFIG_DIR=/tmp/xxx` 起隔离实例
+（复制一份 `prefs.json` + `chat_store.json` 进去）。
+
+---
+
+## 8. 待办清单（未做，后续跟进）
+
+> 这一节只记**还没做**的事（2026-12-23 第二轮结束时整理）。按收益排序，每条给出
+> 现状 / 要做的事 / 涉及文件 / 验收方式。
+> 200MB 目标（窗口 1800×1033，仅 IOSurface 就 88MB）还差约 100MB，**缺口主要在 T1 和 T3**。
+> 已排除、不用再查的方向见第 6 节与 7.1 末尾（含实测无效的 `malloc_zone_pressure_relief`）。
+
+| 编号 | 事项 | 预估收益 | 成本 | 状态 |
+| --- | --- | --- | --- | --- |
+| T1 | 正文虚拟化（原 P0-3，`message_scroller`） | **60~90MB**（GPUI 侧按「最大一帧」留的容量） | 中（1~2 天 + 三处行为回归） | 未开始（优先级最高） |
+| T2 | IOSurface 88MB（`gpui-fast` 的 `setMaximumDrawableCount(3)`） | 最多 29MB（3 → 2） | 小，但**跨仓库** | 未开始 |
+| T3 | `chat_store.json` 常驻 ~25MB → 按对话懒加载 / 换出 | 15~20MB | 大（存储层 + 60+ 调用点） | 未开始（建议等 T1 复测后再评估） |
+| T4 | `chat_save_buf` 常驻 ~17MB 是否值得回收 | 0~17MB | 小 | 待实测 |
+| T5 | 累积的「中等块」（48KB×302 等）来源定位 | 未知 | 中（需 `MallocStackLogging`） | 未开始（先做 T1 再看还在不在） |
+| T6 | 新 release 复测，把第 7 节的改动量化 | — | 小 | **待做**（改动只有单测 + 构建验证） |
+| T7 | 保存的序列化仍在 UI 线程（`encode_store_into` ~17MB） | ~~非内存，是卡顿~~ **实测只有 ~9ms，不是卡顿来源** | — | **已实测，不做**（见 §9.1） |
+| T8 | 本地 `load_target`（打开 / 切换项目）仍是同步 git status + tree 扫描 | 非内存，是切换卡顿 | 小（照抄 `collect_local_refresh`） | 未开始（见 §9.3） |
+
+### T1　正文虚拟化（原 P0-3）　优先级最高
+
+**现状**：`views/chat.rs::render_messages`（`views/chat.rs:161`）仍是
+`v_flex().overflow_y_scroll().track_scroll(&scroll)`（`views/chat.rs:251`）+ 全量遍历
+`conv.messages`。第一轮 P0-1/P0-2 已经把「每条消息渲染多少轮」降下来了（`VISIBLE_ROUNDS = 8`
++ 折叠面板），第二轮又把「更早的 N 轮」改成分页（`views/chat.rs:1143 earlier_rounds_bar`、
+`chat/live.rs` 的 `extra_rounds` / `reveal_earlier_rounds` / `reset_earlier_rounds`），
+但**消息条数**仍然与对话长度成正比（活跃对话 380 条），所以只要有一帧渲染全部消息，
+GPUI 的 Scene / SortScratch / 保留录制就按这一帧的容量永久留下（7.1 测到的 19.9MB 整块
++ 一批 20~128KB 中等块，正是这部分）。
+
+**要做的事**（细节见第 3 节 P0-3 与它的「二期说明」）：
+
+1. `App` 新增 `chat_scroller: Entity<MessageScrollerState>`，切换对话 / 消息条数变化处
+   `reset` 或 `splice`（`app.rs::select_conversation`、发送、`finish_agent_turn`、
+   删除/回滚消息等）。
+2. `render_messages` 换成 `MessageScroller::new(id, state, |index, _w, cx| ..)`，把现在
+   循环体抽成「渲染一条消息」的行函数。行闭包拿不到 `&mut Context<App>`，用
+   `cx.weak_entity()` + `entity.update(cx, ..)`（备选：只读 `read(cx)` 快照 + 点击走
+   `window.defer`）。
+3. 删掉手写贴底逻辑：`views/chat.rs:240` 的 `chat::live::sync_auto_scroll(&scroll_key, &scroll, ..)`
+   与 `chat/live.rs` 里的 `scroll_handle`（`:304`）/ `pin_scroll`（`:328`）/ `sync_auto_scroll`
+   （`:423`），改用 `MessageScrollerState::is_following_tail` / `scroll_to_end`。
+4. 行高变化后调 `remeasure_items(index..index+1, cx)`：展开/收起面板、点「再展开 8 轮」、
+   流式文本增长、正文 markdown 变化。
+5. quick-jump rail（`views/chat.rs:202` 的 `user_positions`，渲染处 `views/chat.rs:822`）
+   改用 `scroll_to_item`；对话内查找高亮定位一起回归。
+
+**涉及文件**：`views/chat.rs`、`chat/live.rs`、`app.rs`。
+
+**验收**：最热对话打开后 footprint 与「全新进程」相差 < 20MB（对照见 7.1，现在差 90MB）；
+`heap PID | grep "Sizes:"` 里最大的空块不再随会话增长；滚动贴底 / 跳转栏 / 对话内查找 /
+面板展开收起行为不变；`cargo test --offline` 全绿。
+
+### T2　IOSurface 88MB（跨仓库）
+
+**现状**：窗口 3600×2066 设备像素，`gpui-fast-apple` 里 `setMaximumDrawableCount(3)` 写死，
+三张 29.1MB 的 `CAMetalLayer Display Drawable`。应用侧无解。
+
+**可选**：给 `gpui-fast` 打补丁把 drawable 数 3 → 2（省 29MB，需确认不会因 GPU 争用掉帧）；
+或限制窗口最大尺寸 / 逻辑分辨率。不在本仓库，记在这里备查。
+
+### T3　`chat_store.json` 按对话懒加载 / 换出
+
+**现状**：`chat/mod.rs::load_store_from` / `load_store_mapped` 启动时把整份 17MB JSON 解析成
+`ChatStore`（`chat/mod.rs:1627`，3 项目 / 26 对话），全量常驻约 25MB；保存时
+`encode_store_into` 也要全量序列化。
+
+**可选方案**：
+
+- 拆成「索引 + 每对话一个文件」（`chat_store/index.json` + `chat_store/<conv_id>.json`）：
+  启动只加载索引和当前对话，切换时按需加载 + LRU 换出。改动面：`ChatStore` 读写路径、
+  `app.rs` 里大量 `chat.projects[i].conversations[j]` 访问、旧单文件迁移。
+- 或保留单文件，自定义反序列化只解析「当前 + 最近 N 个对话」（复杂，收益相同）。
+
+**风险**：碰整个存储层和 60+ 调用点，风险最大 —— 建议等 T1 复测后再决定要不要做。
+
+### T4　`chat_save_buf` 常驻 ~17MB　待实测
+
+`app.rs::flush_chat_save` 把序列化结果放进 `chat_save_buf` 并**保留容量**给下次保存，
+这份 ~17MB 是常驻 anon 内存。
+
+**先测**：`vmmap` 里 Malloc Large 的 resident 是否因这块多出十几 MB。若是，可在保存完成后
+`buf.shrink_to(0)`（代价是每次保存重新申请 17MB，要确认不会反而留下
+`Malloc Large (empty)` 常驻页）。
+
+**验收**：保存前后 `heap PID | grep "Sizes:"` 的最大块大小对比。
+
+### T5　「中等块」来源定位
+
+7.1 的大小直方图 diff 里有 48KB×302、64KB×99、20~28KB×~450、128KB×21、1MB×5，
+没定位到具体分配点（release 二进制被 strip）。
+
+**方法**：`MallocStackLogging=1` 起进程后用 `malloc_history <PID> <addr>`，或用 Instruments
+抓分配栈，确认是不是 `Scene` / `SortScratch` / `LineLayoutCache`。
+**如果是，T1 做完自然会掉；先做 T1 再回来看这些块还在不在**，还在再单独处理。
+
+### T6　复测（等重启到新版本后做）
+
+第 7 节四处改动（markdown 缓存字节预算 + 切对话清空、store mmap 解析、去抖保存不深拷、
+「更早的 N 轮」分页）**只做了单测（260 passed）和 release 构建，还没有在真实构建上复测**。
+
+按 7.4 的命令，五个时间点各记一次 footprint / Malloc / IOSurface：启动后空闲 → 打开最热对话 →
+上下滚一遍 → 跑一轮工具调用 → 切几次对话。数字填回 7.3 与本节 T1/T4。
+（注意：用户当前跑的常驻实例内存是 322~379MB，复测要确认新版本是否已明显低于它。）
+
+### T7　保存的序列化仍在 UI 线程　→ **已实测，不是卡顿主因（不做）**
+
+怀疑它是因为 `flush_chat_save` 只把写盘挪到了后台。第三轮用仓库内的
+`crates/desktop/tmp-bench/enc-bench`（同尺寸 14.3MB store）量了一次：
+`serde_json::to_writer` 整份 store **9.3ms**、逐对话拆分合计 8.6ms（最大一条 1.97MB → 1.3ms）、
+解析 18ms（`Value` 口径）。**9ms 不值得为它引入 `Arc<ChatStore>` 或切片序列化**，
+所以这条按「实测不成立」关掉，结论留在 §9.1。
+
+### T8　本地 `load_target` 仍是同步的
+
+`app/workspace.rs::load_target` 对**远程**目标已经走 `spawn_remote_load`（后台快照），
+但**本地**目标还在 UI 线程上直接跑 `git_status()` + `scan_tree()` + `first_openable_file()`。
+反复切项目 / 切对话到别的项目时同样会卡一下（量级和第三轮修掉的回合结束卡顿接近：
+一次 git status + 一次目录遍历）。照 §9.2 的 `collect_local_refresh` 那套改即可。本轮没做。
+
+---
+
+## 9. 第三轮：每轮任务结束卡一下（2026-12-23 晚）
+
+用户反馈：「每次有对话任务结束，大概率客户端会卡一下」。这一轮只查**卡顿**（不是内存）。
+
+### 9.1 实测：主因不在「保存序列化」，在每文件一次 `git diff`
+
+怀疑顺序（先想后量）→ 仓库内实测（release，本机 M 系列）：
+
+| 候选 | 实测 | 结论 |
+| --- | --- | --- |
+| `encode_store_into`（T7，14.3MB store） | **9.3ms**（逐对话合计 8.6ms，最大一条 1.97MB → 1.3ms） | **排除**（原估「几十 ms」偏大，见 T7） |
+| `patches_from_status`：每个变更文件一次 `git diff`（空则再来一次 `--cached`） | 每次 `git diff` ≈ 13ms 进程开销；本仓库 **78 个变更文件** → 最多 156 次 ≈ **2.0s** | **主因**（回合结束写文件时必然走到） |
+| `patches_from_status` 在 `refresh_git` 里还会再跑一遍（`update_ai_patches`） | 同上 ×2 | 主因（叠加） |
+| `end_turn_bookkeeping`：检查点写盘 + 影分支 `read-tree / add / write-tree / commit-tree / update-ref` 五次 git | **64ms**（本仓库，单文件实测） | 次因 |
+| `refresh_git`（本地同步）：`status` + `log` + `remote -v` + `version` + 树扫描 + 选中文件 `diff` + 补丁 | ≈100~150ms | 次因 |
+| `end_turn_bookkeeping` / `git_commit_with` 等处的其它同步 git | 同上量级 | 次因 |
+| markdown 解析缓存 / 渲染 | 已是缓存路径（第二轮） | 不是主因 |
+
+关键点：`patches_from_status` 是对**整个仓库**的变更文件逐个 `git diff`，不只是这一轮改的那几个，
+所以工作区越脏越慢（本例 78 个文件 ≈ 2s），而它就跑在 UI 线程上。
+
+### 9.2 这一轮落地的改动
+
+| 改动 | 文件 | 说明 |
+| --- | --- | --- |
+| 补丁统计改 `git diff --numstat` | `workspace/git.rs`（`numstat` / `parse_numstat` / `untracked_stats`）、`app/git.rs`（`local_patches_from_status`、`patches_from_status`） | 每个变更文件的 `+ / -` 行数从「每文件一~两次 git 进程」变成**两次** `--numstat`（工作区 + 索引）；未跟踪文件（`git diff` 里没有）改为**流式**数行，不再 `read_to_string`。远程工作区仍走逐文件 SSH diff（本来就在后台线程）。顺带修正一个老毛病：只有暂存改动的文件以前被 `diff` 的未跟踪兜底渲染成「整份文件全新增」，现在给的是真实行数 |
+| 回合簿记（检查点 + 影分支提交）下沉后台 | `app/turn.rs`（`spawn_end_turn_bookkeeping`） | 五次 git 进程 + 检查点写盘全在 `background_spawn` 里跑，跑完 `cx.notify()` 一次；分支信息 / 检查点列表本来就是渲染时现读磁盘的 |
+| 本地工作区刷新改后台快照（与远程同一套） | `app/workspace.rs`（`WorkspaceRefresh` / `collect_local_refresh` / `spawn_workspace_refresh` / `apply_workspace_refresh`）、`app/remote.rs`（`RemoteRefresh` → `WorkspaceRefresh`，删掉 `spawn_remote_refresh` / `apply_remote_refresh`） | `refresh_git` / `refresh_workspace` 现在都只**派发**后台快照（`git status` / `log` / `remote -v` / 树扫描 / 选中文件 diff / 补丁 / 干净标签页重读），回到 UI 线程再一次性 apply；`ws_refresh_seq` 防过期快照。`refresh_git` 的 20 多处调用点（暂存、提交、推送、切仓库、切侧边栏……）因此全部不再卡，而不只是回合结束那一处 |
+| 回合结束不再同步算补丁 | `app/turn.rs` | 补丁随后台刷新一起回来，`apply_workspace_refresh` 里 `attach_patches_to_reply`（并补 `mark_chat_dirty`，否则补丁进不了 store）。用户中途切了项目时走 `spawn_offline_patch_summary`：只算补丁、不碰面板（与旧行为一致） |
+| 提交后不再用旧状态猜提交信息 | `app/git.rs`（`git_commit_with`） | 原来 `refresh_git` 之后立刻 `regenerate_commit_message`，现在状态是异步回来的：交给 `apply_workspace_refresh` 在拿到新状态后生成 |
+| 快照工具改用同步刷新 | `snapshot.rs` | `refresh_git` → `refresh_git_sync`（离屏截图紧接着就渲染，等不了后台任务） |
+
+回合结束时的 UI 线程耗时：**~2000ms + 150ms → 只剩状态更新和几处 `cx.notify()`**。
+
+单测（`cargo test --offline` **314 passed**，新增 3 条）：
+`parses_numstat_output`（`-` 二进制行 / 空行 / 引号非 ASCII 路径）、
+`numstat_matches_per_file_diffs`（真 git 仓库端到端，核对与逐文件 `diff_stats` 一致）、
+`local_patch_summary_counts_untracked_and_staged_files`（工作区改动 / 暂存改动 / 未跟踪文件）。
+release：`cargo build --release --offline` 通过。**需要在真实构建上复测**（跑一轮写文件的对话，
+看任务结束那一下是否还卡）。
+
+复测办法：跑一轮会写文件的对话，同时 `sample <PID> 3 | head -40` 看主线程是否还停在
+`git` / `patches_from_status` / `flush_chat_save` 上；`ps -o rss,pcpu` 看无回归。
+
+### 9.3 这一轮没做 / 留着
+
+- **T8**：本地 `load_target`（打开 / 切换项目）仍是同步 `git_status()` + `scan_tree()`，
+  影响「切项目」而不是「回合结束」。
+- 保存序列化（T7）实测只有 ~9ms，**不做**。
+- 有意的行为变化两处：① 只有暂存改动的文件，补丁行数从「整份文件当新增」改成真实行数；
+  ② 补丁改为随后台刷新到达（晚几十到几百毫秒），且现在会写进 store。

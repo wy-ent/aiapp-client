@@ -8,22 +8,59 @@
 //! paint assistant text / reasoning as it arrives instead of waiting for the
 //! whole completion.
 
-use std::io::{BufRead, Read};
+use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::prefs::{ModelConfig, ReasoningEffort};
+use crate::core::prefs::{ModelConfig, ReasoningEffort};
 
 /// Internal error marker returned when an in-flight request is cancelled by the
 /// user. UI layers translate this into a friendly "stopped" message.
 pub const REQUEST_CANCELLED: &str = "__request_cancelled__";
 
+/// 记一次模型健康异常：按「这份配置 + 这个模型」记到它自己的计数里（见
+/// `model::health`）。`config.model` 已经是这条对话实际发出去的模型名，所以同一份
+/// 配置下开多个模型时各算各的。
+fn note_health(config: &ModelConfig, text: &str) {
+    crate::model::health::note_error(&config.id, &config.model, text);
+}
+
+/// curl `-w` 追加的尾部元信息标记：状态码和 `Retry-After` 响应头放在带标记的单独
+/// 一行里，不会和正文（尤其是 SSE 流）混淆。
+const META_PREFIX: &str = "__aiapp_meta__";
+
+/// `-w` 格式：`状态码|Retry-After`。`%header{name}` 需要 curl 7.84+，更老的 curl
+/// 会把字面量原样打出来，[`parse_meta`] 解析不出数字时按「没有该响应头」处理。
+const META_FORMAT: &str = "\n__aiapp_meta__%{http_code}|%header{retry-after}";
+
 struct HttpResponse {
     status: u16,
     body: String,
+    /// 服务端在 `Retry-After` 响应头里建议的重试等待秒数。
+    retry_after: Option<u64>,
+}
+
+/// 拆出 curl `-w` 追加的尾部元信息，返回 `(正文, 状态码, Retry-After 秒数)`。
+fn split_meta(stdout: &str) -> (&str, u16, Option<u64>) {
+    let Some((body, meta)) = stdout.rsplit_once('\n') else {
+        return (stdout, 0, None);
+    };
+    match parse_meta(meta.trim()) {
+        Some((status, retry_after)) => (body, status, retry_after),
+        // 没有标记（老版本 curl / 被中间层改写）：保持旧行为，把最后一行当状态码。
+        None => (body, meta.trim().parse::<u16>().unwrap_or(0), None),
+    }
+}
+
+/// 解析标记行 `__aiapp_meta__<状态码>|<Retry-After>`；不带标记时返回 `None`。
+fn parse_meta(line: &str) -> Option<(u16, Option<u64>)> {
+    let meta = line.strip_prefix(META_PREFIX)?;
+    let (code, retry) = meta.split_once('|').unwrap_or((meta, ""));
+    let status = code.trim().parse::<u16>().unwrap_or(0);
+    Some((status, retry.trim().parse::<u64>().ok()))
 }
 
 /// Trim whitespace and trailing endpoint paths (`/models`, `/chat/completions`)
@@ -51,7 +88,7 @@ fn snippet(text: &str) -> String {
         out.push('…');
     }
     if out.is_empty() {
-        crate::i18n::tr("空响应", "Empty response").to_string()
+        crate::ui::i18n::tr("空响应", "Empty response").to_string()
     } else {
         out
     }
@@ -78,12 +115,101 @@ fn error_from_body(body: &str) -> String {
     snippet(body)
 }
 
+/// Whether an error text describes a quota / rate-limit rejection (HTTP 429 or
+/// a provider worded message such as `TPM:10000000 / RPM:600`,
+/// `RateLimitExceeded`, `too many requests`).
+///
+/// The check is text-based because every layer above [`model`](crate::model)
+/// carries failures as strings; keeping it in one place means the retry logic
+/// and the request gate agree on what counts as a rate limit.
+pub fn is_rate_limit_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("http 429") || lower.contains("status 429") {
+        return true;
+    }
+    const NEEDLES: [&str; 10] = [
+        "rate limit",
+        "ratelimit",
+        "too many requests",
+        "throttl",
+        "quota",
+        "tpm:",
+        "rpm:",
+        "tpms",
+        "限流",
+        "请求过于频繁",
+    ];
+    if NEEDLES.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    let (tpm, rpm) = crate::model::rate_limit::parse_budget_limits(text);
+    tpm.is_some() || rpm.is_some()
+}
+
+/// Whether a failed model call is worth retrying automatically: rate limits,
+/// timeouts, connection problems and 5xx. Auth errors and malformed requests
+/// are not — retrying them only burns quota.
+pub fn is_retryable_error(text: &str) -> bool {
+    if text == REQUEST_CANCELLED {
+        return false;
+    }
+    if is_rate_limit_error(text) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    const NEEDLES: [&str; 8] = [
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "请求超时",
+        "timed out",
+        "连接失败",
+        "connection failed",
+    ];
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
+/// Seconds the provider asked us to wait (from a `Retry-After` header that
+/// [`note_retry_after`] stashed into the error text, or a `retry_after` field
+/// in the error body). `None` when the provider said nothing.
+pub fn retry_after_secs(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    for key in ["retry-after", "retry_after"] {
+        let mut from = 0usize;
+        while let Some(found) = lower[from..].find(key) {
+            let after = &lower[from + found + key.len()..];
+            let digits: String = after
+                .trim_start_matches([':', '=', ' ', '\t', '"', '\''])
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect();
+            if let Ok(secs) = digits.parse::<u64>() {
+                if secs > 0 {
+                    return Some(secs);
+                }
+            }
+            from += found + key.len();
+        }
+    }
+    None
+}
+
+/// Append the provider's `Retry-After` hint to an error text so the retry layer
+/// can honour it without threading a structured error through every caller.
+fn note_retry_after(message: String, retry_after: Option<u64>) -> String {
+    match retry_after {
+        Some(secs) if secs > 0 => format!("{message}（Retry-After: {secs}s）"),
+        _ => message,
+    }
+}
+
 /// Parse an OpenAI-compatible `/models` response into a sorted, de-duplicated
 /// list of model ids.
 pub fn parse_models_body(body: &str) -> Result<Vec<String>, String> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
-        return Err(crate::i18n::tr("接口返回为空", "API returned an empty response").to_string());
+        return Err(crate::ui::i18n::tr("接口返回为空", "API returned an empty response").to_string());
     }
     let value: Value = serde_json::from_str(trimmed)
         .map_err(|_| crate::trf!("接口返回不是有效 JSON：{}", "API response is not valid JSON: {}", snippet(trimmed)))?;
@@ -111,9 +237,30 @@ pub fn parse_models_body(body: &str) -> Result<Vec<String>, String> {
     ids.sort();
     ids.dedup();
     if ids.is_empty() {
-        return Err(crate::i18n::tr("模型列表为空", "Model list is empty").to_string());
+        return Err(crate::ui::i18n::tr("模型列表为空", "Model list is empty").to_string());
     }
     Ok(ids)
+}
+
+/// 经 stdin 管道把请求体喂给 `curl --data-binary @-`。
+///
+/// 请求体若走命令行参数，`execve` 会撞上内核的 argv 上限（Linux 单个参数
+/// 128KB，macOS argv+env 合计约 1MB），长对话、大段工具输出或图片 base64 很容易
+/// 超出，`Command::spawn` 直接返回 `Argument list too long (os error 7)`——
+/// 此时 curl 根本没启动，与限流、网络都无关。走管道就没有这个限制。
+///
+/// 写完即 drop `ChildStdin`，curl 靠 EOF 判断请求体结束；curl 提前退出（连接
+/// 失败或被 kill）时写入会得到 EPIPE，忽略即可。
+fn spawn_body_writer(
+    stdin_pipe: Option<std::process::ChildStdin>,
+    body: String,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        if let Some(mut pipe) = stdin_pipe {
+            let _ = pipe.write_all(body.as_bytes());
+            let _ = pipe.flush();
+        }
+    })
 }
 
 fn http_request(
@@ -134,7 +281,7 @@ fn http_request(
         .arg("--max-time")
         .arg(timeout_secs.to_string())
         .arg("-w")
-        .arg("\n%{http_code}")
+        .arg(META_FORMAT)
         .arg("-X")
         .arg(method)
         .arg("-H")
@@ -143,17 +290,26 @@ fn http_request(
         cmd.arg("-H")
             .arg(format!("Authorization: Bearer {}", api_key.trim()));
     }
-    if let Some(body) = body {
+    if body.is_some() {
         cmd.arg("-H")
             .arg("Content-Type: application/json")
+            // 禁用 `Expect: 100-continue`：curl 对超过 1KB 的请求体会先等
+            // 100ms~1s 的中间确认，网关不支持时还会直接 417。
+            .arg("-H")
+            .arg("Expect:")
             .arg("--data-binary")
-            .arg(body);
+            .arg("@-");
     }
     cmd.arg(url);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if body.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     let mut child = cmd
         .spawn()
         .map_err(|err| crate::trf!("无法调用 curl 发起请求：{err}", "Unable to run curl: {err}"))?;
+    // 请求体必须经管道送入，不能占用 argv（见 spawn_body_writer）。
+    let stdin_thread = body.map(|body| spawn_body_writer(child.stdin.take(), body.to_string()));
     // Drain pipes on helper threads so large responses cannot fill the pipe
     // buffer and block curl while we poll for completion / cancellation.
     let mut stdout_pipe = child.stdout.take();
@@ -180,6 +336,7 @@ fn http_request(
             let _ = child.wait();
             let _ = stdout_thread.join();
             let _ = stderr_thread.join();
+            let _ = stdin_thread.map(|handle| handle.join());
             return Err(REQUEST_CANCELLED.to_string());
         }
         match child.try_wait() {
@@ -190,6 +347,7 @@ fn http_request(
                     let _ = child.wait();
                     let _ = stdout_thread.join();
                     let _ = stderr_thread.join();
+                    let _ = stdin_thread.map(|handle| handle.join());
                     return Err(crate::trf!(
                         "请求超时（{timeout_secs} 秒）",
                         "Request timed out after {timeout_secs}s"
@@ -202,12 +360,14 @@ fn http_request(
                 let _ = child.wait();
                 let _ = stdout_thread.join();
                 let _ = stderr_thread.join();
+                let _ = stdin_thread.map(|handle| handle.join());
                 return Err(crate::trf!("请求进程异常：{err}", "Request process error: {err}"));
             }
         }
     };
     let stdout = stdout_thread.join().unwrap_or_default();
     let stderr = stderr_thread.join().unwrap_or_default();
+    let _ = stdin_thread.map(|handle| handle.join());
     if !exit_status.success() {
         let err = String::from_utf8_lossy(&stderr).trim().to_string();
         return Err(if err.is_empty() {
@@ -217,24 +377,24 @@ fn http_request(
         });
     }
     let stdout = String::from_utf8_lossy(&stdout).to_string();
-    let (response_body, code) = stdout.rsplit_once('\n').unwrap_or((stdout.as_str(), "0"));
-    let status = code.trim().parse::<u16>().unwrap_or(0);
+    let (response_body, status, retry_after) = split_meta(&stdout);
     if status == 0 {
-        return Err(crate::i18n::tr("无法解析服务器响应", "Unable to parse server response").to_string());
+        return Err(crate::ui::i18n::tr("无法解析服务器响应", "Unable to parse server response").to_string());
     }
     Ok(HttpResponse {
         status,
         body: response_body.to_string(),
+        retry_after,
     })
 }
 
 fn check_base(base_url: &str) -> Result<String, String> {
     let base = normalize_base_url(base_url);
     if base.is_empty() {
-        return Err(crate::i18n::tr("请先填写 API 地址", "Please enter the API base URL first").to_string());
+        return Err(crate::ui::i18n::tr("请先填写 API 地址", "Please enter the API base URL first").to_string());
     }
     if !base.starts_with("http://") && !base.starts_with("https://") {
-        return Err(crate::i18n::tr("API 地址需以 http:// 或 https:// 开头", "API base URL must start with http:// or https://").to_string());
+        return Err(crate::ui::i18n::tr("API 地址需以 http:// 或 https:// 开头", "API base URL must start with http:// or https://").to_string());
     }
     Ok(base)
 }
@@ -548,7 +708,7 @@ fn build_chat_body(
 ) -> Result<Value, String> {
     let model = config.model.trim();
     if model.is_empty() {
-        return Err(crate::i18n::tr(
+        return Err(crate::ui::i18n::tr(
             "请先在 设置 → 大模型 API 中选择或填写模型名称",
             "Select or enter a model name in Settings → Model API first",
         )
@@ -613,22 +773,46 @@ pub fn chat_completion_cancellable(
     let base = check_base(&config.base_url)?;
     let body = build_chat_body(config, messages, tools, false, false)?;
     let url = format!("{base}/chat/completions");
-    let response = http_request(
+    let mut permit = acquire_permit(cancel, messages, tools)?;
+    // 失败分支都记一次模型健康（超时 / 失败 / 限流，见 `model::health`）。
+    let response = match http_request(
         "POST",
         &url,
         &config.api_key,
         Some(&body.to_string()),
         180,
         cancel,
-    )?;
+    ) {
+        Ok(response) => response,
+        Err(err) => {
+            note_health(config, &err);
+            return Err(err);
+        }
+    };
     if !(200..300).contains(&response.status) {
-        return Err(format!(
+        let message = format!(
             "HTTP {}：{}",
             response.status,
             error_from_body(&response.body)
-        ));
+        );
+        note_failure(
+            response.status,
+            &response.body,
+            response.retry_after,
+            &message,
+        );
+        note_health(config, &message);
+        return Err(note_retry_after(message, response.retry_after));
     }
-    parse_chat_reply(&response.body)
+    let reply = match parse_chat_reply(&response.body) {
+        Ok(reply) => reply,
+        Err(err) => {
+            note_health(config, &err);
+            return Err(err);
+        }
+    };
+    permit.record_usage(reply.usage.total_tokens);
+    Ok(reply)
 }
 
 /// Incremental accumulator for an SSE chat completion.
@@ -642,6 +826,13 @@ struct StreamAcc {
 }
 
 impl StreamAcc {
+    /// 流里到底有没有拿到可用的东西（文本、思考或工具调用）。
+    fn is_empty(&self) -> bool {
+        self.content.trim().is_empty()
+            && self.reasoning.trim().is_empty()
+            && self.calls.iter().all(|slot| slot.is_none())
+    }
+
     /// Apply one parsed SSE `data:` payload, forwarding fragments to `sink`.
     fn apply(&mut self, value: &Value, sink: &StreamSink<'_>) {
         // Usage arrives on a chunk of its own (usually with empty `choices`)
@@ -745,11 +936,64 @@ impl StreamAcc {
     }
 }
 
+/// One streaming request attempt: what came back, before judging success.
+struct StreamAttempt {
+    status: u16,
+    acc: StreamAcc,
+    /// Body lines that were neither SSE `data:` payloads nor SSE comments.
+    raw: String,
+    stderr: String,
+    /// Seconds from the `Retry-After` response header, when the provider sent it.
+    retry_after: Option<u64>,
+}
+
+impl StreamAttempt {
+    /// 2xx 但既没有解析出任何内容，也没有可作为非流式 JSON 解析的原文：服务端
+    /// 收下了请求却没给出可用的流，这种情况下换非流式再试一次才可能有用。
+    fn is_empty_success(&self) -> bool {
+        (200..300).contains(&self.status)
+            && self.acc.is_empty()
+            && self.raw.trim().is_empty()
+    }
+
+    /// 服务端明确拒绝了流式请求（4xx / 501，且报错里提到 stream / sse）。
+    ///
+    /// 这类错误换非流式重发可能成功；限流、鉴权、5xx 与网络错误绝不在此列 ——
+    /// 重发只会把配额消耗翻倍、把真正的原因藏起来。
+    fn rejected_stream(&self) -> bool {
+        if !matches!(self.status, 400 | 404 | 405 | 406 | 415 | 422 | 501) {
+            return false;
+        }
+        let text = format!("{} {}", self.raw, self.stderr).to_ascii_lowercase();
+        text.contains("stream") || text.contains("sse") || text.contains("event-stream")
+    }
+
+    fn error_message(&self) -> String {
+        let detail = if self.raw.trim().is_empty() {
+            if self.stderr.trim().is_empty() {
+                crate::ui::i18n::tr("空响应", "Empty response").to_string()
+            } else {
+                self.stderr.trim().to_string()
+            }
+        } else {
+            error_from_body(&self.raw)
+        };
+        format!("HTTP {}：{detail}", self.status)
+    }
+}
+
 /// Streaming chat completion: sends `"stream": true` and forwards every
 /// fragment to `on_delta`, returning the fully assembled reply at the end.
 ///
 /// Servers that ignore `stream` and answer with a plain JSON body still work:
 /// the body is buffered and parsed with [`parse_chat_reply`].
+///
+/// If the stream itself is unusable (the server rejects `stream` outright, or
+/// answers 2xx with nothing that can be parsed) the request is retried **once**
+/// as a plain non-streaming call. Rate limits, auth failures, 5xx responses and
+/// network errors are returned as-is: re-sending them would double the quota
+/// burn (a 429 would become two requests) and hide the real cause from the
+/// retry layer. See [`StreamAttempt::rejected_stream`].
 pub fn chat_completion_stream(
     config: &ModelConfig,
     messages: &[Value],
@@ -762,34 +1006,115 @@ pub fn chat_completion_stream(
     }
     let base = check_base(&config.base_url)?;
     let url = format!("{base}/chat/completions");
-    let body = build_chat_body(config, messages, tools, true, true)?;
-    let (mut status, mut acc, mut raw, mut stderr_text) =
-        stream_request_once(config, &url, &body.to_string(), cancel, on_delta)?;
-    // Providers that reject `stream_options` (unknown field) get one retry
-    // without it, so streaming still works and usage simply stays zero.
-    if status >= 400 && raw.contains("stream_options") {
-        let fallback = build_chat_body(config, messages, tools, true, false)?;
-        let retry = stream_request_once(config, &url, &fallback.to_string(), cancel, on_delta)?;
-        status = retry.0;
-        acc = retry.1;
-        raw = retry.2;
-        stderr_text = retry.3;
-    }
+    let attempt = stream_attempt(config, &url, messages, tools, cancel, on_delta)?;
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return Err(REQUEST_CANCELLED.to_string());
     }
-    finish_stream_reply(status, acc, raw, stderr_text)
+    if attempt.is_empty_success() || attempt.rejected_stream() {
+        return chat_completion_cancellable(config, messages, tools, cancel);
+    }
+    let status = attempt.status;
+    let result = finish_stream_reply(
+        attempt.status,
+        attempt.acc,
+        attempt.raw,
+        attempt.stderr,
+        attempt.retry_after,
+    );
+    // HTTP 状态码 >= 400 的失败已经在 `stream_attempt` 里记过；这里补记 2xx 但
+    // 内容为空 / 解析失败这类失败。
+    if let Err(err) = &result {
+        if status < 400 {
+            note_health(config, err);
+        }
+    }
+    result
+}
+
+/// One full streaming attempt (with the `stream_options` retry), taken through
+/// the process-wide request gate. Reports failures to the gate so a 429 cools
+/// every request down, not just this one.
+fn stream_attempt(
+    config: &ModelConfig,
+    url: &str,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    cancel: Option<&AtomicBool>,
+    on_delta: &StreamSink<'_>,
+) -> Result<StreamAttempt, String> {
+    let mut permit = acquire_permit(cancel, messages, tools)?;
+    let body = build_chat_body(config, messages, tools, true, true)?;
+    let mut attempt = match stream_request_once(config, url, &body.to_string(), cancel, on_delta) {
+        Ok(attempt) => attempt,
+        Err(err) => {
+            note_health(config, &err);
+            return Err(err);
+        }
+    };
+    // Providers that reject `stream_options` (unknown field) get one retry
+    // without it, so streaming still works and usage simply stays zero.
+    if attempt.status >= 400 && attempt.raw.contains("stream_options") {
+        let fallback = build_chat_body(config, messages, tools, true, false)?;
+        attempt = match stream_request_once(config, url, &fallback.to_string(), cancel, on_delta) {
+            Ok(retried) => retried,
+            Err(err) => {
+                note_health(config, &err);
+                return Err(err);
+            }
+        };
+    }
+    if attempt.status >= 400 {
+        let message = attempt.error_message();
+        note_failure(attempt.status, &attempt.raw, attempt.retry_after, &message);
+        note_health(config, &message);
+    } else if attempt.status == 0 && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        // 没拿到 HTTP 状态码：curl 失败（超时 / 连接失败）或服务端没给出可解析的
+        // 响应。用户主动取消（status 0 + 取消标记）不算异常。
+        note_health(config, &attempt.stderr);
+    } else {
+        permit.record_usage(attempt.acc.usage.total_tokens);
+    }
+    Ok(attempt)
+}
+
+/// Queue for a slot in the process-wide request gate. Returns
+/// [`REQUEST_CANCELLED`] when the user stopped the turn while queued.
+fn acquire_permit(
+    cancel: Option<&AtomicBool>,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+) -> Result<crate::model::rate_limit::Permit<'static>, String> {
+    let est = crate::chat::estimate_messages_tokens(messages, tools.unwrap_or(&[])).total();
+    crate::model::rate_limit::gate()
+        .acquire(cancel, est)
+        .ok_or_else(|| REQUEST_CANCELLED.to_string())
+}
+
+/// Tell the gate about a failed request: a rate limit sets a global cooldown
+/// (and teaches it the account's TPM / RPM quota from the error text).
+fn note_failure(status: u16, body: &str, retry_after: Option<u64>, message: &str) {
+    let rate_limited =
+        status == 429 || is_rate_limit_error(message) || is_rate_limit_error(body);
+    if !rate_limited {
+        return;
+    }
+    let hint = retry_after
+        .or_else(|| retry_after_secs(message))
+        .or_else(|| retry_after_secs(body));
+    let text: String = format!("{message} {body}").chars().take(4_000).collect();
+    crate::model::rate_limit::gate()
+        .note_rate_limit(hint.map(Duration::from_secs), &text);
 }
 
 /// One streaming request attempt: spawns `curl -N`, parses the SSE stream and
-/// returns `(status, accumulator, raw_body, stderr)`.
+/// returns what came back.
 fn stream_request_once(
     config: &ModelConfig,
     url: &str,
     body: &str,
     cancel: Option<&AtomicBool>,
     on_delta: &StreamSink<'_>,
-) -> Result<(u16, StreamAcc, String, String), String> {
+) -> Result<StreamAttempt, String> {
     let timeout_secs = 180u64;
 
     let mut cmd = Command::new("curl");
@@ -800,7 +1125,7 @@ fn stream_request_once(
         .arg("--max-time")
         .arg(timeout_secs.to_string())
         .arg("-w")
-        .arg("\n%{http_code}")
+        .arg(META_FORMAT)
         .arg("-X")
         .arg("POST")
         .arg("-H")
@@ -811,23 +1136,30 @@ fn stream_request_once(
         cmd.arg("-H")
             .arg(format!("Authorization: Bearer {}", config.api_key.trim()));
     }
-    cmd.arg("--data-binary").arg(body).arg(url);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // `--data-binary @-`：请求体走 stdin 管道，不走 argv（见 spawn_body_writer）。
+    cmd.arg("-H")
+        .arg("Expect:")
+        .arg("--data-binary")
+        .arg("@-")
+        .arg(url);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|err| crate::trf!("无法调用 curl 发起请求：{err}", "Unable to run curl: {err}"))?;
+    let stdin_thread = spawn_body_writer(child.stdin.take(), body.to_string());
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let started = Instant::now();
     let hard_deadline = Duration::from_secs(timeout_secs + 5);
 
-    let (status, acc, raw, stderr_text) = std::thread::scope(|scope| {
-        let reader = scope.spawn(move || -> (u16, StreamAcc, String) {
+    let (status, retry_after, acc, raw, stderr_text) = std::thread::scope(|scope| {
+        let reader = scope.spawn(move || -> (u16, Option<u64>, StreamAcc, String) {
             let mut status = 0u16;
+            let mut retry_after: Option<u64> = None;
             let mut acc = StreamAcc::default();
             let mut raw = String::new();
             let Some(pipe) = stdout_pipe else {
-                return (0, acc, raw);
+                return (0, None, acc, raw);
             };
             let mut reader = std::io::BufReader::new(pipe);
             let mut line = String::new();
@@ -839,6 +1171,18 @@ fn stream_request_once(
                 }
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
+                    continue;
+                }
+                // curl `-w` trailer: status code + Retry-After header. It is the
+                // last line of the output, marked so it cannot be confused with
+                // stream data or an error body.
+                if let Some((code, retry)) = parse_meta(trimmed) {
+                    if code != 0 {
+                        status = code;
+                    }
+                    if retry.is_some() {
+                        retry_after = retry;
+                    }
                     continue;
                 }
                 if let Some(data) = trimmed.strip_prefix("data:") {
@@ -858,14 +1202,10 @@ fn stream_request_once(
                 {
                     continue;
                 }
-                if trimmed.len() <= 3 && trimmed.chars().all(|ch| ch.is_ascii_digit()) {
-                    status = trimmed.parse().unwrap_or(status);
-                    continue;
-                }
                 raw.push_str(trimmed);
                 raw.push('\n');
             }
-            (status, acc, raw)
+            (status, retry_after, acc, raw)
         });
         let err_reader = scope.spawn(move || -> String {
             let mut buf = Vec::new();
@@ -897,14 +1237,22 @@ fn stream_request_once(
                 }
             }
         }
-        let (status, acc, raw) = reader
+        let (status, retry_after, acc, raw) = reader
             .join()
-            .unwrap_or_else(|_| (0, StreamAcc::default(), String::new()));
+            .unwrap_or_else(|_| (0, None, StreamAcc::default(), String::new()));
         let stderr_text = err_reader.join().unwrap_or_default();
-        (status, acc, raw, stderr_text)
+        (status, retry_after, acc, raw, stderr_text)
     });
 
-    Ok((status, acc, raw, stderr_text))
+    let _ = stdin_thread.join();
+
+    Ok(StreamAttempt {
+        status,
+        acc,
+        raw,
+        stderr: stderr_text,
+        retry_after,
+    })
 }
 
 fn finish_stream_reply(
@@ -912,18 +1260,19 @@ fn finish_stream_reply(
     acc: StreamAcc,
     raw: String,
     stderr_text: String,
+    retry_after: Option<u64>,
 ) -> Result<ChatReply, String> {
     if status >= 400 {
         let detail = if raw.trim().is_empty() {
             if stderr_text.trim().is_empty() {
-                crate::i18n::tr("空响应", "Empty response").to_string()
+                crate::ui::i18n::tr("空响应", "Empty response").to_string()
             } else {
                 stderr_text.trim().to_string()
             }
         } else {
             error_from_body(&raw)
         };
-        return Err(format!("HTTP {status}：{detail}"));
+        return Err(note_retry_after(format!("HTTP {status}：{detail}"), retry_after));
     }
     if !acc.content.trim().is_empty()
         || !acc.reasoning.trim().is_empty()
@@ -936,13 +1285,13 @@ fn finish_stream_reply(
     }
     if status == 0 {
         let detail = if stderr_text.trim().is_empty() {
-            crate::i18n::tr("无法解析服务器响应", "Unable to parse server response").to_string()
+            crate::ui::i18n::tr("无法解析服务器响应", "Unable to parse server response").to_string()
         } else {
         crate::trf!("连接失败：{err}", "Connection failed: {err}", err = stderr_text.trim())
         };
         return Err(detail);
     }
-    Err(crate::i18n::tr("模型返回为空", "The model returned an empty response").to_string())
+    Err(crate::ui::i18n::tr("模型返回为空", "The model returned an empty response").to_string())
 }
 
 #[cfg(test)]
@@ -1121,5 +1470,317 @@ mod tests {
         assert!(check_base("").is_err());
         assert!(check_base("api.example.com/v1").is_err());
         assert!(check_base("https://api.example.com/v1").is_ok());
+    }
+
+    #[test]
+    fn classifies_rate_limit_and_retryable_errors() {
+        assert!(is_rate_limit_error("HTTP 429：Too Many Requests"));
+        assert!(is_rate_limit_error("Rate limit reached: TPM:10000000 / RPM:600"));
+        assert!(is_rate_limit_error("{\"error\":{\"code\":\"RateLimitExceeded\"}}"));
+        assert!(!is_rate_limit_error("HTTP 401：invalid api key"));
+        assert!(!is_rate_limit_error(REQUEST_CANCELLED));
+
+        assert!(is_retryable_error("HTTP 429：TPM:10000000 / RPM:600"));
+        assert!(is_retryable_error("HTTP 503：service unavailable"));
+        assert!(is_retryable_error("请求超时（180 秒）"));
+        // 鉴权失败、参数错误重试也没用，只会白烧配额。
+        assert!(!is_retryable_error("HTTP 401：invalid api key"));
+        assert!(!is_retryable_error("HTTP 400：bad request"));
+        assert!(!is_retryable_error(REQUEST_CANCELLED));
+
+        assert_eq!(retry_after_secs("HTTP 429：slow down（Retry-After: 12s）"), Some(12));
+        assert_eq!(retry_after_secs("{\"error\":{\"message\":\"x\",\"retry_after\":30}}"), Some(30));
+        assert_eq!(retry_after_secs("HTTP 429：no hint"), None);
+    }
+
+    #[test]
+    fn splits_curl_meta_and_retry_after_header() {
+        // 现代 curl：`-w` 尾部带状态码和 Retry-After 响应头。
+        let (body, status, retry) = split_meta("{\"a\":1}\n__aiapp_meta__429|17");
+        assert_eq!(body, "{\"a\":1}");
+        assert_eq!(status, 429);
+        assert_eq!(retry, Some(17));
+
+        // 没有该响应头（或老版本 curl 打出了字面量）：Retry-After 视为不存在。
+        let (_, status, retry) = split_meta("body\n__aiapp_meta__200|%header{retry-after}");
+        assert_eq!(status, 200);
+        assert_eq!(retry, None);
+        let (_, status, retry) = split_meta("body\n__aiapp_meta__200|");
+        assert_eq!(status, 200);
+        assert_eq!(retry, None);
+
+        // 兼容不带标记的旧输出。
+        let (body, status, retry) = split_meta("{\"a\":1}\n200");
+        assert_eq!(body, "{\"a\":1}");
+        assert_eq!(status, 200);
+        assert_eq!(retry, None);
+    }
+
+    /// 用 mock server 发真实请求的用例会动到进程级闸门（冷却 / 配额），串行跑并把
+    /// 状态清掉，免得互相把对方挡在冷却里。
+    fn gate_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        crate::model::rate_limit::gate().reset_for_tests();
+        guard
+    }
+
+    /// 读出一个完整的 HTTP 请求（头部 + Content-Length 指定的正文）。
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_length = 0usize;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                    for line in headers.lines() {
+                        if let Some(value) = line.strip_prefix("content-length:") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    /// Mock server：按顺序回 `replies` 里的响应，并在 `window` 内继续接受连接，
+    /// 返回一共收到几个请求（用来断言「没有多发请求」）。
+    fn serve(
+        replies: Vec<String>,
+        window: Duration,
+    ) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let deadline = Instant::now() + window;
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        requests.push(read_request(&mut stream));
+                        let reply = replies
+                            .get(requests.len() - 1)
+                            .cloned()
+                            .unwrap_or_else(|| replies.last().cloned().unwrap_or_default());
+                        let _ = stream.write_all(reply.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+            requests
+        });
+        (addr.port(), handle)
+    }
+
+    fn http_response(status: &str, headers: &[(&str, &str)], body: &str) -> String {
+        let mut out = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n");
+        for (name, value) in headers {
+            out.push_str(&format!("{name}: {value}\r\n"));
+        }
+        out.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        ));
+        out
+    }
+
+    #[test]
+    fn rate_limited_stream_is_not_retried_as_a_second_request() {
+        let _guard = gate_test_lock();
+        let limit_body = r#"{"error":{"message":"Rate limit reached: TPM:10000000 / RPM:600"}}"#;
+        let (port, server) = serve(
+            vec![http_response(
+                "429 Too Many Requests",
+                &[("Retry-After", "1")],
+                limit_body,
+            )],
+            Duration::from_millis(600),
+        );
+        let config = ModelConfig {
+            id: "test".into(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            api_key: String::new(),
+            model: "test-model".into(),
+            ..ModelConfig::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let sink = |_: StreamDelta| {};
+        let err = chat_completion_stream(
+            &config,
+            &[json!({"role": "user", "content": "hi"})],
+            None,
+            Some(&cancel),
+            &sink,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("429"), "err = {err}");
+        // 服务端给的 Retry-After 被带出来，重试层才能照着等。
+        assert!(err.contains("Retry-After: 1s"), "err = {err}");
+        assert!(is_rate_limit_error(&err));
+        assert_eq!(retry_after_secs(&err), Some(1));
+
+        // 限流不该被回退成一次非流式重发：只发了一个请求。
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1, "a rate limit must not be re-sent");
+        assert!(requests[0].contains("\"stream\":true"));
+
+        // 这次 429 让整个进程进入冷却，并学到了账号配额：清掉，别影响其他用例。
+        crate::model::rate_limit::gate().reset_for_tests();
+    }
+
+    #[test]
+    fn rejected_stream_falls_back_to_a_single_non_streaming_request() {
+        let _guard = gate_test_lock();
+        let reject = r#"{"error":{"message":"stream is not supported by this model"}}"#;
+        let ok = r#"{"choices":[{"message":{"role":"assistant","content":"hello"}}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}"#;
+        let (port, server) = serve(
+            vec![
+                http_response("400 Bad Request", &[], reject),
+                http_response("200 OK", &[], ok),
+            ],
+            Duration::from_millis(400),
+        );
+        let config = ModelConfig {
+            id: "test".into(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            api_key: String::new(),
+            model: "test-model".into(),
+            ..ModelConfig::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let sink = |_: StreamDelta| {};
+        let reply = chat_completion_stream(
+            &config,
+            &[json!({"role": "user", "content": "hi"})],
+            None,
+            Some(&cancel),
+            &sink,
+        )
+        .unwrap();
+        assert_eq!(reply.content, "hello");
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2, "exactly one fallback request");
+        assert!(requests[0].contains("\"stream\":true"));
+        assert!(requests[1].contains("\"stream\":false"));
+    }
+
+    #[test]
+    fn server_errors_are_not_retried_as_a_second_request() {
+        let _guard = gate_test_lock();
+        let (port, server) = serve(
+            vec![http_response(
+                "503 Service Unavailable",
+                &[],
+                r#"{"error":{"message":"service unavailable"}}"#,
+            )],
+            Duration::from_millis(500),
+        );
+        let config = ModelConfig {
+            id: "test".into(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            api_key: String::new(),
+            model: "test-model".into(),
+            ..ModelConfig::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let sink = |_: StreamDelta| {};
+        let err = chat_completion_stream(
+            &config,
+            &[json!({"role": "user", "content": "hi"})],
+            None,
+            Some(&cancel),
+            &sink,
+        )
+        .unwrap_err();
+        assert!(err.contains("503"), "err = {err}");
+        assert!(is_retryable_error(&err));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1, "a 5xx must not be re-sent as a fallback");
+    }
+
+    /// 回归：请求体必须走 stdin 管道（`--data-binary @-`），不能塞进命令行参数。
+    /// 以前 body 直接作为 argv 传给 curl，一旦超过内核限制（Linux 单个参数
+    /// 128KB、macOS argv+env 合计约 1MB），`Command::spawn` 就直接返回
+    /// `Argument list too long (os error 7)`——curl 根本没启动，跟限流和网络
+    /// 都没关系。长对话 / 大段工具输出很容易到这个体量。
+    #[test]
+    fn large_request_body_goes_through_stdin_not_argv() {
+        // 1.5MB：超过 Linux 的单个参数上限（128KB），也超过 macOS 的
+        // argv+env 合计上限（约 1MB），两种平台都会复现旧写法。
+        const HUGE: usize = 1536 * 1024;
+        let _guard = gate_test_lock();
+        let cancel = AtomicBool::new(false);
+        let sink = |_: StreamDelta| {};
+        let messages = vec![json!({"role": "user", "content": "x".repeat(HUGE)})];
+
+        // 流式：stream_request_once
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+        let (port, server) = serve(
+            vec![http_response("200 OK", &[], sse)],
+            Duration::from_millis(600),
+        );
+        let config = ModelConfig {
+            id: "test".into(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            api_key: "sk-test".into(),
+            model: "test-model".into(),
+            ..ModelConfig::default()
+        };
+        let reply = chat_completion_stream(&config, &messages, None, Some(&cancel), &sink).unwrap();
+        assert_eq!(reply.content, "ok");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].len() > HUGE,
+            "正文被截断了：只收到 {} 字节",
+            requests[0].len()
+        );
+
+        // 非流式：http_request
+        let ok = r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+        let (port, server) = serve(
+            vec![http_response("200 OK", &[], ok)],
+            Duration::from_millis(600),
+        );
+        let config = ModelConfig {
+            id: "test".into(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            api_key: "sk-test".into(),
+            model: "test-model".into(),
+            ..ModelConfig::default()
+        };
+        let reply = chat_completion_cancellable(&config, &messages, None, Some(&cancel)).unwrap();
+        assert_eq!(reply.content, "ok");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].len() > HUGE,
+            "正文被截断了：只收到 {} 字节",
+            requests[0].len()
+        );
     }
 }

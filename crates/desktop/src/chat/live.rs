@@ -24,7 +24,7 @@ use gpui_kit::*;
 
 use crate::app::App;
 use crate::chat::ToolTrace;
-use crate::theme;
+use crate::ui::theme;
 use crate::ui::{self, c};
 
 /// Maximum body height of an expanded thinking panel: it grows with the
@@ -55,6 +55,14 @@ struct FollowState {
 struct LiveState {
     /// Panel key -> expanded. Missing entries are treated as collapsed.
     panels: HashMap<String, bool>,
+    /// Panel key -> which option a multi-way tab strip shows (the composer
+    /// status panel has three tabs, which one on/off flag cannot express).
+    /// Missing entries fall back to the caller's own default.
+    choices: HashMap<String, String>,
+    /// Message key -> how many extra (older) rounds the user asked to show
+    /// beyond the newest `VISIBLE_ROUNDS` of that reply. See [`extra_rounds`]
+    /// and [`reveal_earlier_rounds`].
+    extra_rounds: HashMap<String, usize>,
     /// Conversation id -> scroll handle of its message list.
     scroll: HashMap<String, ScrollHandle>,
     /// Panel scroll key -> scroll handle of its inner fixed-height body.
@@ -230,6 +238,65 @@ pub fn toggle_panel(key: &str) {
     toggle_panel_with_default(key, PANEL_DEFAULT_OPEN);
 }
 
+/// Set a panel's state outright (e.g. picking a tab in a tab strip, where the
+/// click means "show this one" rather than "flip"). Shares the `panels` map and
+/// its cap with the toggle helpers above.
+pub fn set_panel(key: &str, open: bool) {
+    with_state(|state| {
+        if state.panels.len() >= MAX_PANEL_STATES && !state.panels.contains_key(key) {
+            state.panels.clear();
+        }
+        state.panels.insert(key.to_string(), open);
+    });
+}
+
+/// 多标签条当前选中的是哪一枚标签（输入框上方的状态面板现在是三选一，一个
+/// on/off 标志装不下）。没点过的标签条返回 `None`，由调用方决定默认看哪一页。
+pub fn panel_choice(key: &str) -> Option<String> {
+    with_state(|state| state.choices.get(key).cloned())
+}
+
+/// 记下多标签条里点中的那一枚标签；容量上限与上面的面板开关共用。
+pub fn set_panel_choice(key: &str, choice: &str) {
+    with_state(|state| {
+        if state.choices.len() >= MAX_PANEL_STATES && !state.choices.contains_key(key) {
+            state.choices.clear();
+        }
+        state.choices.insert(key.to_string(), choice.to_string());
+    });
+}
+
+/// How many extra rounds of the reply `key` are revealed on top of the newest
+/// `VISIBLE_ROUNDS`.
+pub fn extra_rounds(key: &str) -> usize {
+    with_state(|state| state.extra_rounds.get(key).copied().unwrap_or(0))
+}
+
+/// Reveal `step` more older rounds of the reply `key` (and return the new
+/// total). Deliberately a page at a time instead of "expand the whole
+/// timeline" in one click: a long reply holds hundreds of rounds, and laying
+/// all of them out in one frame is what left the renderer with tens of
+/// megabytes of primitives and text layouts that it then kept for the rest of
+/// the session.
+pub fn reveal_earlier_rounds(key: &str, step: usize) -> usize {
+    with_state(|state| {
+        if state.extra_rounds.len() >= MAX_PANEL_STATES && !state.extra_rounds.contains_key(key) {
+            state.extra_rounds.clear();
+        }
+        let total = state.extra_rounds.get(key).copied().unwrap_or(0) + step;
+        state.extra_rounds.insert(key.to_string(), total);
+        total
+    })
+}
+
+/// Collapse the revealed older rounds of the reply `key` again, keeping only
+/// the newest `VISIBLE_ROUNDS`.
+pub fn reset_earlier_rounds(key: &str) {
+    with_state(|state| {
+        state.extra_rounds.remove(key);
+    });
+}
+
 // -------------------------------------------------------------------------
 // Copy feedback
 // -------------------------------------------------------------------------
@@ -401,6 +468,13 @@ pub fn sync_auto_scroll(key: &str, handle: &ScrollHandle, revision: usize) -> bo
     follow
 }
 
+/// 「我发过的消息」卡片里那张消息列表的滚动句柄：卡片要把与轨道符号对齐的那一段
+/// 锚到列表顶部，所以句柄得跨帧稳定。跟思考 / 工具面板的内层列表共用同一个句柄
+/// 缓存，只是 key 固定。
+pub fn jump_card_scroll() -> ScrollHandle {
+    panel_scroll_handle("chat-jump-card")
+}
+
 /// Stable scroll handle for the inner body of a thinking / tool panel.
 fn panel_scroll_handle(key: &str) -> ScrollHandle {
     with_state(|state| {
@@ -419,7 +493,7 @@ fn panel_scroll_handle(key: &str) -> ScrollHandle {
 // Shared small widgets
 // -------------------------------------------------------------------------
 
-fn copy_chip(id: SharedString, text: SharedString, cx: &mut Context<App>) -> Stateful<Div> {
+pub fn copy_chip(id: SharedString, text: SharedString, cx: &mut Context<App>) -> Stateful<Div> {
     let copied = chip_copied(&id);
     let mut chip = div()
         .id(id.clone())
@@ -436,9 +510,9 @@ fn copy_chip(id: SharedString, text: SharedString, cx: &mut Context<App>) -> Sta
         }))
         .hover(|s| s.bg(c(theme::SURFACE)).text_color(c(theme::BRAND_600)))
         .child(if copied {
-            crate::i18n::tr("已复制", "Copied")
+            crate::ui::i18n::tr("已复制", "Copied")
         } else {
-            crate::i18n::tr("复制", "Copy")
+            crate::ui::i18n::tr("复制", "Copy")
         });
     if copied {
         chip = chip.bg(c(theme::GREEN_50));
@@ -446,6 +520,48 @@ fn copy_chip(id: SharedString, text: SharedString, cx: &mut Context<App>) -> Sta
     chip.on_click(cx.listener(move |this, _, _window, cx| {
         this.copy_with_feedback(id.to_string(), text.to_string(), cx);
     }))
+}
+
+/// Dynamic feedback text (error / status / notice) with a one-click copy chip.
+///
+/// Every place that shows runtime text — settings errors, git failures, SSH
+/// and directory errors, notices — goes through this so the exact message can
+/// be pasted into a bug report or a terminal. `key` is the flash key: it must
+/// be unique per feedback surface so "已复制" only lights up on the clicked one.
+pub fn copyable_text(
+    key: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    size: f32,
+    hex: u32,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let key: SharedString = key.into();
+    let text: SharedString = text.into();
+    h_flex()
+        .w_full()
+        .items_start()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(size))
+                .line_height(relative(1.4))
+                .text_color(c(hex))
+                .child(text.clone()),
+        )
+        .child(copy_chip(key, text, cx))
+        .into_any_element()
+}
+
+/// Same as [`copyable_text`] for feedback already living inside a coloured
+/// banner: only the copy chip is added, the banner keeps its own layout.
+pub fn feedback_copy_chip(
+    key: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    cx: &mut Context<App>,
+) -> Stateful<Div> {
+    copy_chip(key.into(), text.into(), cx)
 }
 
 /// Collapsible thinking / reasoning panel. Expanded by default so reasoning is
@@ -495,7 +611,7 @@ pub fn render_thinking_panel(
         ))
         .child(ui::icon(IconName::Sparkles, 11., theme::BRAND_600))
         .child(ui::tb(
-            crate::i18n::tr("深度思考", "Deep thinking"),
+            crate::ui::i18n::tr("深度思考", "Deep thinking"),
             11.,
             theme::INK_2,
             ui::ui_medium(),
@@ -503,16 +619,16 @@ pub fn render_thinking_panel(
         .child(div().flex_1())
         .when(live, |s| {
             s.child(ui::pill(
-                crate::i18n::tr("生成中", "Streaming"),
+                crate::ui::i18n::tr("生成中", "Streaming"),
                 theme::BRAND_50,
                 theme::BRAND_600,
             ))
         })
         .child(ui::t(
             if open {
-                crate::i18n::tr("收起", "Collapse")
+                crate::ui::i18n::tr("收起", "Collapse")
             } else {
-                crate::i18n::tr("展开", "Expand")
+                crate::ui::i18n::tr("展开", "Expand")
             },
             10.,
             theme::INK_4,
@@ -533,6 +649,10 @@ pub fn render_thinking_panel(
         if live {
             body_scroll.scroll_to_bottom();
         }
+        // 面板自己滚的时候把滚轮事件截住，不再冒泡给外层对话列表（不然滚思考
+        // 内容时整个对话跟着一起滚）。内容没超限高（没什么可滚）时不截，滚轮照旧
+        // 滚对话。
+        let stop_scroll = body_scroll.clone();
         card = card.child(
             v_flex()
                 .w_full()
@@ -546,6 +666,11 @@ pub fn render_thinking_panel(
                         .w_full()
                         .max_h(px(THINK_BODY_MAX_H))
                         .overflow_y_scroll()
+                        .on_scroll(move |_, _, cx| {
+                            if stop_scroll.max_offset().y > px(0.) {
+                                cx.stop_propagation();
+                            }
+                        })
                         .child(
                             div()
                                 .w_full()
@@ -573,6 +698,9 @@ fn tool_icon(kind: crate::chat::ToolKind) -> IconName {
         ToolKind::Command => IconName::SquareTerminal,
         ToolKind::Confirm => IconName::CircleQuestionMark,
         ToolKind::Plan => IconName::ListTodo,
+        ToolKind::Team => IconName::Users,
+        ToolKind::Capture => IconName::Brain,
+        ToolKind::ProjectItem => IconName::ListTodo,
         ToolKind::Other => IconName::FileCode,
     }
 }
@@ -685,7 +813,7 @@ pub fn render_tool_panel(
     }
     header = header.child(div().flex_1()).when(live, |s| {
         s.child(ui::pill(
-            crate::i18n::tr("执行中", "Running"),
+            crate::ui::i18n::tr("执行中", "Running"),
             theme::BRAND_50,
             theme::BRAND_600,
         ))
@@ -693,9 +821,9 @@ pub fn render_tool_panel(
     header = header
         .child(ui::t(
             if open {
-                crate::i18n::tr("收起", "Collapse")
+                crate::ui::i18n::tr("收起", "Collapse")
             } else {
-                crate::i18n::tr("展开", "Expand")
+                crate::ui::i18n::tr("展开", "Expand")
             },
             10.,
             theme::INK_4,
@@ -711,9 +839,9 @@ pub fn render_tool_panel(
         // copying the preview on every frame was wasted work.
         let preview: SharedString = if trace.preview.trim().is_empty() {
             SharedString::from(if live {
-                crate::i18n::tr("正在执行，等待输出…", "Running, waiting for output…").to_string()
+                crate::ui::i18n::tr("正在执行，等待输出…", "Running, waiting for output…").to_string()
             } else {
-                crate::i18n::tr("（无预览）", "(no preview)").to_string()
+                crate::ui::i18n::tr("（无预览）", "(no preview)").to_string()
             })
         } else {
             SharedString::from(trace.preview.as_str())
@@ -723,6 +851,8 @@ pub fn render_tool_panel(
         if live {
             body_scroll.scroll_to_bottom();
         }
+        // 同思考面板：工具输出自己滚时截住滚轮，不再带动外层对话。
+        let stop_scroll = body_scroll.clone();
         card = card.child(
             v_flex()
                 .w_full()
@@ -736,6 +866,11 @@ pub fn render_tool_panel(
                         .w_full()
                         .max_h(px(TOOL_BODY_MAX_H))
                         .overflow_y_scroll()
+                        .on_scroll(move |_, _, cx| {
+                            if stop_scroll.max_offset().y > px(0.) {
+                                cx.stop_propagation();
+                            }
+                        })
                         .child(tool_preview_body(body_id, trace, &preview)),
                 )
                 .child(h_flex().w_full().justify_end().child(copy_chip(copy_id, preview, cx))),
@@ -940,7 +1075,7 @@ pub fn render_composer(
                 .text_color(c(theme::INK)),
         );
 
-    let send = ui::btn_primary("chat-send", crate::i18n::tr("发送", "Send"))
+    let send = ui::btn_primary("chat-send", crate::ui::i18n::tr("发送", "Send"))
         .h(px(34.))
         .px(px(14.))
         .on_click(cx.listener(|this, _, window, cx| {
@@ -966,7 +1101,7 @@ pub fn render_composer(
                 .child(send),
         )
         .child(ui::t(
-            crate::i18n::tr(
+            crate::ui::i18n::tr(
                 "Enter 发送，Shift + Enter 换行",
                 "Enter to send, Shift + Enter for a new line",
             ),
@@ -979,9 +1114,25 @@ pub fn render_composer(
 #[cfg(test)]
 mod tests {
     use super::{
-        panel_open, panel_open_with_default, toggle_panel, toggle_panel_with_default,
-        tool_panel_default_open, PANEL_DEFAULT_OPEN,
+        extra_rounds, panel_choice, panel_open, panel_open_with_default, reset_earlier_rounds,
+        reveal_earlier_rounds, set_panel, set_panel_choice, toggle_panel,
+        toggle_panel_with_default, tool_panel_default_open, PANEL_DEFAULT_OPEN,
     };
+
+    #[test]
+    fn earlier_rounds_reveal_a_page_at_a_time() {
+        let key = "rounds-paging-test";
+        // Nothing extra until the bar is clicked.
+        assert_eq!(extra_rounds(key), 0);
+        // Each click reveals one more page, and the count is kept per message.
+        assert_eq!(reveal_earlier_rounds(key, 8), 8);
+        assert_eq!(extra_rounds(key), 8);
+        assert_eq!(reveal_earlier_rounds(key, 8), 16);
+        assert_eq!(extra_rounds("rounds-paging-other"), 0);
+        // Collapsing drops back to the newest page.
+        reset_earlier_rounds(key);
+        assert_eq!(extra_rounds(key), 0);
+    }
 
     #[test]
     fn panel_uses_default_until_toggled() {
@@ -1001,6 +1152,33 @@ mod tests {
         toggle_panel_with_default(key, false);
         assert!(!panel_open_with_default(key, true));
         assert!(!panel_open(key));
+    }
+
+    #[test]
+    fn set_panel_overrides_the_default_both_ways() {
+        // A tab strip's click means "show this one", not "flip": `set_panel` writes
+        // the state outright, so picking the already-open tab keeps it open.
+        let key = "panel-set-test";
+        assert!(panel_open_with_default(key, true));
+        set_panel(key, true);
+        assert!(panel_open_with_default(key, false));
+        set_panel(key, true);
+        assert!(panel_open_with_default(key, false));
+        set_panel(key, false);
+        assert!(panel_open_with_default(key, true) == false);
+    }
+
+    #[test]
+    fn panel_choice_remembers_the_picked_tab() {
+        // The composer status panel has three tabs (changes / task list /
+        // artifacts): one on/off flag cannot say which of the three is showing,
+        // so the picked tab is remembered by name and wins over the default.
+        let key = "panel-choice-test";
+        assert_eq!(panel_choice(key), None);
+        set_panel_choice(key, "artifacts");
+        assert_eq!(panel_choice(key).as_deref(), Some("artifacts"));
+        set_panel_choice(key, "plan");
+        assert_eq!(panel_choice(key).as_deref(), Some("plan"));
     }
 
     #[test]

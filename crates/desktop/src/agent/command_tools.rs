@@ -35,8 +35,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::chat::{ChatMode, PermissionMode};
-use crate::model_api::REQUEST_CANCELLED;
-use crate::target::WorkspaceTarget;
+use crate::model::api::REQUEST_CANCELLED;
+use crate::workspace::target::WorkspaceTarget;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
 /// Hard ceiling for `timeout_secs`: no single command may run longer than five
@@ -667,7 +667,7 @@ pub fn parse_command_args(arguments: &str) -> Result<CommandArgs, String> {
         )
     })?;
     if !value.is_object() {
-        return Err(crate::i18n::tr(
+        return Err(crate::ui::i18n::tr(
             "工具参数必须是 JSON 对象",
             "Tool arguments must be a JSON object",
         )
@@ -679,25 +679,25 @@ pub fn parse_command_args(arguments: &str) -> Result<CommandArgs, String> {
         .map(str::trim)
         .filter(|command| !command.is_empty())
         .map(str::to_string)
-        .ok_or_else(|| crate::i18n::tr("缺少 command 参数", "Missing command argument").to_string())?;
+        .ok_or_else(|| crate::ui::i18n::tr("缺少 command 参数", "Missing command argument").to_string())?;
     let timeout_secs = match value.get("timeout_secs") {
         None | Some(Value::Null) => DEFAULT_TIMEOUT_SECS,
         Some(Value::Number(number)) => number.as_u64().ok_or_else(|| {
-            crate::i18n::tr(
+            crate::ui::i18n::tr(
                 "timeout_secs 必须是正整数",
                 "timeout_secs must be a positive integer",
             )
             .to_string()
         })?,
         Some(Value::String(text)) => text.trim().parse::<u64>().map_err(|_| {
-            crate::i18n::tr(
+            crate::ui::i18n::tr(
                 "timeout_secs 必须是正整数",
                 "timeout_secs must be a positive integer",
             )
             .to_string()
         })?,
         _ => {
-            return Err(crate::i18n::tr(
+            return Err(crate::ui::i18n::tr(
                 "timeout_secs 必须是正整数",
                 "timeout_secs must be a positive integer",
             )
@@ -705,7 +705,7 @@ pub fn parse_command_args(arguments: &str) -> Result<CommandArgs, String> {
         }
     };
     if timeout_secs == 0 {
-        return Err(crate::i18n::tr(
+        return Err(crate::ui::i18n::tr(
             "timeout_secs 必须大于 0",
             "timeout_secs must be greater than 0",
         )
@@ -771,10 +771,37 @@ impl Capture {
     }
 }
 
-/// Sink receiving command output while the command is still running. The
-/// bytes are handed over from the polling loop of [`run_command_streaming`],
+/// What the live sink of [`run_command_streaming`] receives while the command
+/// runs: a chunk of its output, or a heartbeat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandEvent {
+    /// Output the command printed since the last event.
+    Output(String),
+    /// Liveness tick emitted about once a second, so the UI can show that a
+    /// silent command (`cargo build` fetching, `grep` scanning a huge tree) is
+    /// still running instead of looking frozen. `silent_secs` is how long the
+    /// command has printed nothing.
+    ///
+    /// `waiting` means the command is not actually running: it is waiting for
+    /// another conversation to release the build lock — either before it
+    /// started (the per-project verification gate) or because the build tool
+    /// itself reported `Blocking waiting for file lock on build directory`.
+    /// The status line then says 「待其他对话释放后验证」 instead of
+    /// 「正在执行-编译验证（已运行 …）」.
+    Heartbeat {
+        elapsed_secs: u64,
+        silent_secs: u64,
+        waiting: bool,
+    },
+}
+
+/// Sink receiving [`CommandEvent`]s while the command is still running. The
+/// events are handed over from the polling loop of [`run_command_streaming`],
 /// so the closure never leaves the calling thread.
-pub type OutputSink<'a> = &'a mut dyn FnMut(&str);
+pub type OutputSink<'a> = &'a mut dyn FnMut(CommandEvent);
+
+/// How often the polling loop hands a [`CommandEvent::Heartbeat`] to the sink.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
 #[cfg(target_os = "windows")]
 fn shell_command(command: &str) -> Command {
@@ -792,15 +819,17 @@ fn shell_command(command: &str) -> Command {
 
 /// Put the spawned command in its own process group so that a timeout or a
 /// cancel can take down everything it spawned (see [`terminate`]).
+///
+/// `crate::run`（快捷运行）也用它：停止一个运行目标要把整组进程一起杀掉。
 #[cfg(unix)]
-fn isolate_process_group(cmd: &mut Command) {
+pub(crate) fn isolate_process_group(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     // `0` means "a new group whose id is the child's pid".
     cmd.process_group(0);
 }
 
 #[cfg(not(unix))]
-fn isolate_process_group(_cmd: &mut Command) {}
+pub(crate) fn isolate_process_group(_cmd: &mut Command) {}
 
 /// Kill the command *and* every process it spawned.
 ///
@@ -955,18 +984,366 @@ fn format_result(
     let raw = String::from_utf8_lossy(&captured.data);
     let trimmed = raw.trim_end();
     if trimmed.trim().is_empty() {
-        out.push_str(crate::i18n::tr("（无输出）", "(no output)"));
+        out.push_str(crate::ui::i18n::tr("（无输出）", "(no output)"));
     } else {
         out.push_str(&truncate_output(trimmed, MAX_OUTPUT_CHARS));
     }
     if captured.truncated {
         out.push('\n');
-        out.push_str(crate::i18n::tr(
+        out.push_str(crate::ui::i18n::tr(
             "… 输出过长，后续内容已丢弃。",
             "… output was too long; further output was dropped.",
         ));
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Verification commands: recognition + cross-conversation coordination
+// ---------------------------------------------------------------------------
+
+/// Whether `command` is a *verification* command: a build / test / type-check /
+/// lint run that reads the whole project and wants the build directory lock
+/// (`cargo check`, `cargo test`, `npm test`, `tsc`, `go build`, `moon test`,
+/// `pytest`, ...).
+///
+/// Those are the commands that must be serialised inside one project — two of
+/// them running at once means the second one blocks on
+/// `Blocking waiting for file lock on build directory` and may burn its whole
+/// timeout budget (see [`crate::workspace::project_gate`]). Everything else
+/// (`ls`, `git status`, a dev server) is left alone.
+///
+/// The matcher is a **fixed whitelist** of program + subcommand on purpose:
+/// failing to recognise a command only means "run it as before", while a false
+/// positive would serialise a fast command behind someone else's build.
+pub fn is_verification_command(command: &str) -> bool {
+    if command.trim().is_empty() {
+        return false;
+    }
+    shell_segments(command)
+        .iter()
+        .any(|segment| segment_verifies(&strip_wrappers(segment)))
+}
+
+/// 验证命令在状态行和工具卡里的分类名。写死：只要 [`is_verification_command`]
+/// 认出这条命令，界面就显示「正在执行-编译验证」，而不是把整条 shell 流水线
+/// （`cd … && sleep 90 && cargo build … | grep …`）摊在状态行上——用户要一眼
+/// 看出这是「编译测试」而不是「调用工具」。
+pub fn verification_category() -> String {
+    crate::ui::i18n::tr("编译验证", "build & test").to_string()
+}
+
+/// 验证命令的短标示：命令里真正做验证的那一段（`cargo build --offline`），
+/// 已经去掉 `cd … &&` / `sleep … &&` 之类的前缀与重定向、压平空白并限制长度。
+/// 不是验证命令时返回 `None`（调用方仍按原样显示整条命令）。
+pub fn verification_label(command: &str) -> Option<String> {
+    const MAX_CHARS: usize = 48;
+    for segment in shell_segments(command) {
+        let tokens = strip_wrappers(&segment);
+        if !segment_verifies(&tokens) {
+            continue;
+        }
+        // 重定向（`2>&1`、`> out.log`）不是「在验证什么」，去掉。
+        let words: Vec<&str> = tokens
+            .iter()
+            .copied()
+            .filter(|token| !token.contains('>') && !token.contains('<'))
+            .collect();
+        let joined = if words.is_empty() {
+            tokens.join(" ")
+        } else {
+            words.join(" ")
+        };
+        let joined = joined.trim().to_string();
+        if joined.chars().count() <= MAX_CHARS {
+            return Some(joined);
+        }
+        let mut short: String = joined.chars().take(MAX_CHARS).collect();
+        short.push('…');
+        return Some(short);
+    }
+    None
+}
+
+/// 命令自己在等别人放锁时会打印的提示。cargo 抢不到构建目录的锁就打印
+/// `Blocking waiting for file lock on build directory` 然后干等 —— 这和项目
+/// 闸门一样属于「等其他对话跑完」，状态行要按等待显示，而不是看起来在跑。
+const LOCK_WAIT_MARKERS: &[&str] = &[
+    "waiting for file lock",
+    "waiting for lock",
+    "waiting for build lock",
+    "waiting to acquire exclusive lock",
+];
+
+/// 一段新输出是否表示「命令此刻卡在等锁上」：只看**最后一行非空输出**。
+/// 拿到锁之后 cargo 会继续打印（`Compiling …`），那一行一到，等待就结束了。
+fn output_waits_for_lock(text: &str) -> bool {
+    match text.lines().rev().find(|line| !line.trim().is_empty()) {
+        Some(line) => {
+            let lower = line.to_ascii_lowercase();
+            LOCK_WAIT_MARKERS
+                .iter()
+                .any(|marker| lower.contains(marker))
+        }
+        None => false,
+    }
+}
+
+/// Script names that mean "verify" for `npm run <name>` / `pnpm <name>`.
+const VERIFY_SCRIPTS: &[&str] = &[
+    "test",
+    "build",
+    "lint",
+    "check",
+    "typecheck",
+    "type-check",
+    "tsc",
+    "compile",
+    "verify",
+    "ci",
+];
+
+/// Split a shell line at the points where one command ends and the next begins
+/// (`&&`, `||`, `;`, `|`, newline, subshell parentheses, backticks) and return
+/// each part as a list of words. Quoted text stays inside one word, so
+/// `echo "cargo test"` does not look like a build.
+fn shell_segments(command: &str) -> Vec<Vec<String>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '&' if chars.peek() == Some(&'&') => {
+                chars.next();
+                flush_segment(&mut word, &mut tokens, &mut segments);
+            }
+            '|' if chars.peek() == Some(&'|') => {
+                chars.next();
+                flush_segment(&mut word, &mut tokens, &mut segments);
+            }
+            ';' | '|' | '\n' | '\r' | '(' | ')' | '`' => {
+                flush_segment(&mut word, &mut tokens, &mut segments);
+            }
+            quote @ ('\'' | '"') => {
+                // Quoted text: kept as part of the current word, never split.
+                for q in chars.by_ref() {
+                    if q == quote {
+                        break;
+                    }
+                    word.push(q);
+                }
+            }
+            c if c.is_whitespace() => flush_word(&mut word, &mut tokens),
+            c => word.push(c),
+        }
+    }
+    flush_segment(&mut word, &mut tokens, &mut segments);
+    segments
+}
+
+fn flush_word(word: &mut String, tokens: &mut Vec<String>) {
+    if !word.is_empty() {
+        tokens.push(std::mem::take(word));
+    }
+}
+
+fn flush_segment(word: &mut String, tokens: &mut Vec<String>, segments: &mut Vec<Vec<String>>) {
+    flush_word(word, tokens);
+    if !tokens.is_empty() {
+        segments.push(std::mem::take(tokens));
+    }
+}
+
+/// Drop the prefixes that do not change *what* runs: `FOO=1 …`, `env`,
+/// `time`, `nice -n 5`, `timeout 60`, `cd dir &&`, `sudo`.
+fn strip_wrappers(segment: &[String]) -> Vec<&str> {
+    let mut tokens: Vec<&str> = segment.iter().map(String::as_str).collect();
+    loop {
+        let Some(first) = tokens.first().copied() else {
+            break;
+        };
+        if first.contains('=') && !first.starts_with('-') && !first.starts_with('/') {
+            // `FOO=bar` environment assignment.
+            tokens.remove(0);
+            continue;
+        }
+        match first {
+            "env" | "time" | "exec" | "command" | "nohup" | "sudo" | "doas" => {
+                tokens.remove(0);
+                // Skip the options of these wrappers (`env -i`, `sudo -E`).
+                while tokens.first().map(|t| t.starts_with('-')).unwrap_or(false) {
+                    tokens.remove(0);
+                }
+            }
+            "nice" | "timeout" => {
+                tokens.remove(0);
+                // `nice -n 5`, `timeout 60`: flags and the first positional
+                // argument belong to the wrapper, not to the real program.
+                while tokens.first().map(|t| t.starts_with('-')).unwrap_or(false) {
+                    tokens.remove(0);
+                }
+                if first == "timeout" && tokens.first().is_some() {
+                    tokens.remove(0);
+                }
+            }
+            "cd" | "pushd" => {
+                tokens.remove(0);
+                if tokens.first().is_some() {
+                    tokens.remove(0);
+                }
+            }
+            _ => break,
+        }
+    }
+    tokens
+}
+
+/// Does one shell segment (already stripped of wrappers) run a verification?
+fn segment_verifies(tokens: &[&str]) -> bool {
+    let Some(program) = tokens.first().copied() else {
+        return false;
+    };
+    // `/usr/local/bin/cargo check` counts the same as `cargo check`.
+    let program = program.rsplit('/').next().unwrap_or(program);
+    let args = &tokens[1..];
+    // First non-flag, non-`+toolchain` token: the subcommand.
+    let subcommand = args
+        .iter()
+        .find(|token| !token.starts_with('-') && !token.starts_with('+'))
+        .copied();
+    match program {
+        "cargo" => matches!(
+            subcommand,
+            Some("check" | "test" | "build" | "clippy" | "doc" | "bench")
+        ),
+        "go" => matches!(subcommand, Some("build" | "test" | "vet")),
+        "moon" => matches!(subcommand, Some("build" | "test" | "check" | "info")),
+        "dotnet" => matches!(subcommand, Some("build" | "test")),
+        "swift" => matches!(subcommand, Some("build" | "test")),
+        "zig" => matches!(subcommand, Some("build" | "test")),
+        "mvn" | "mvnw" | "gradle" | "gradlew" => matches!(
+            subcommand,
+            Some("test" | "verify" | "package" | "compile" | "build" | "check")
+        ),
+        "tsc" | "vue-tsc" | "eslint" | "jest" | "vitest" | "pytest" | "tox" | "mypy"
+        | "flake8" | "pyright" | "shellcheck" | "hadolint" => true,
+        // `python3 -m pytest …`: the `-m` module is the real program.
+        "python" | "python3" | "py" => matches!(
+            subcommand,
+            Some("pytest" | "unittest" | "mypy" | "flake8" | "tox" | "compileall")
+        ),
+        "ruff" => matches!(subcommand, Some("check") | None),
+        "biome" => matches!(subcommand, Some("check" | "ci" | "lint")),
+        "rustfmt" | "prettier" => args.iter().any(|token| *token == "--check" || *token == "-c"),
+        "npm" | "pnpm" | "yarn" | "bun" => package_manager_verifies(args),
+        "npx" | "pnpx" | "bunx" => matches!(
+            subcommand,
+            Some("tsc" | "vue-tsc" | "jest" | "vitest" | "eslint" | "prettier" | "pyright")
+        ),
+        "cmake" => args.iter().any(|token| *token == "--build"),
+        "make" | "just" => match subcommand {
+            // No target: the default target of a Makefile is a build.
+            None => true,
+            Some(target) => name_looks_like_verification(target),
+        },
+        _ => false,
+    }
+}
+
+/// `npm test` / `pnpm run build` / `yarn lint` and friends.
+fn package_manager_verifies(args: &[&str]) -> bool {
+    let mut words = args.iter().filter(|token| !token.starts_with('-'));
+    match words.next() {
+        Some(&"test" | &"t") => true,
+        Some(&"run" | &"run-script") => match words.next() {
+            Some(script) => {
+                VERIFY_SCRIPTS.contains(script) || name_looks_like_verification(script)
+            }
+            None => false,
+        },
+        // `yarn build` / `pnpm lint`: the script runs directly. `npm ci` is an
+        // install, not a verification, so it stays out.
+        Some(&"ci") => false,
+        Some(word) => VERIFY_SCRIPTS.contains(&word) || name_looks_like_verification(word),
+        None => false,
+    }
+}
+
+/// Loose name check used for script / make target names only
+/// (`test:unit`, `build:web`, `lint-fix`, `check-types`).
+fn name_looks_like_verification(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const HINTS: &[&str] = &[
+        "test",
+        "check",
+        "lint",
+        "build",
+        "compile",
+        "typecheck",
+        "type-check",
+        "verify",
+    ];
+    HINTS.iter().any(|hint| lower.contains(hint))
+}
+
+/// The note prepended when the gate could not be acquired in time: the command
+/// runs anyway (we never block indefinitely), but the model is told that a
+/// concurrent build may be the reason it is slow or fails.
+fn gate_busy_note(other_command: &str, waited_secs: u64) -> String {
+    crate::trf!(
+        "注意：另一对话正在运行「{other}」，已等待 {waited} 秒仍未结束，本次命令与它并行执行 —— 可能因构建目录锁而变慢，若失败请先排除并发构建的影响。",
+        "Note: another conversation is still running \"{other}\" after waiting {waited}s, so this command ran alongside it — it may be slower, and a failure may come from the concurrent build rather than from your change.",
+        other = other_command,
+        waited = waited_secs
+    )
+}
+
+/// The note appended when a command failed while another conversation was
+/// editing files: these errors may come from that unfinished edit, so the model
+/// must not "fix" those files based on this output.
+fn cross_conversation_note(edits: &[(String, String)]) -> String {
+    const MAX_FILES: usize = 6;
+    let total = edits.len();
+    let files: Vec<&str> = edits
+        .iter()
+        .take(MAX_FILES)
+        .map(|(path, _)| path.as_str())
+        .collect();
+    let mut file_list = files.join("、");
+    if total > MAX_FILES {
+        file_list.push_str(&crate::trf!(
+            " 等 {n} 个文件",
+            " and {n} files in total",
+            n = total
+        ));
+    }
+    let mut conversations: Vec<String> = edits
+        .iter()
+        .map(|(_, scope)| short_scope(scope))
+        .collect();
+    conversations.sort();
+    conversations.dedup();
+    crate::trf!(
+        "\n注意：本次命令执行期间，另一对话（{conversations}）修改了这些文件：{files}。若报错指向它们，很可能是对方尚未完成的改动 —— 不要据此修改这些文件；先 read_file 确认当前内容，或等对方这一轮结束后再重试。",
+        "\nNote: while this command was running, another conversation ({conversations}) modified these files: {files}. If the errors point at them they most likely come from that unfinished edit — do not \"fix\" those files based on this output; read the current content first, or retry after the other conversation has finished its turn.",
+        conversations = conversations.join("、"),
+        files = file_list
+    )
+}
+
+/// The note for a conversation id in a message the model reads: ids look like
+/// `conv-1755869930000-7`, so only the tail is kept.
+fn short_scope(scope: &str) -> String {
+    let tail: String = scope
+        .chars()
+        .rev()
+        .take(8)
+        .collect::<Vec<char>>()
+        .into_iter()
+        .rev()
+        .collect();
+    crate::trf!("对话 …{tail}", "conversation …{tail}", tail = tail)
 }
 
 /// Execute `command` in the workspace target with cancellation and timeout
@@ -978,22 +1355,94 @@ pub fn run_command(
     arguments: &str,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
-    run_command_streaming(target, arguments, cancel, None)
+    run_command_streaming(target, arguments, cancel, None, "")
 }
 
 /// Same as [`run_command`], but every chunk of output is also forwarded to
 /// `sink` while the command is still running, so the chat can show the
-/// output live instead of only after the command exits.
+/// output live instead of only after the command exits. On top of the output,
+/// a [`CommandEvent::Heartbeat`] is handed over about once a second, so the UI
+/// can show how long a silent command has been running.
+///
+/// `scope` is the conversation id (empty for unscoped calls). It drives two
+/// cross-conversation rules for local projects:
+/// * verification commands ([`is_verification_command`]) are serialised per
+///   project through [`crate::workspace::project_gate`], with a bounded,
+///   cancellable wait;
+/// * a failing command is annotated with the files another conversation edited
+///   while it ran, so the model does not try to "fix" someone else's
+///   half-finished change.
 pub fn run_command_streaming(
     target: &WorkspaceTarget,
     arguments: &str,
     cancel: &AtomicBool,
     mut sink: Option<OutputSink<'_>>,
+    scope: &str,
 ) -> Result<String, String> {
     let args = parse_command_args(arguments)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(REQUEST_CANCELLED.to_string());
     }
+    let local_root = target.local_path().map(|root| root.to_path_buf());
+    let mut gate_note: Option<String> = None;
+    // 计时从「命令开始」算起：等项目闸门的时间也算这条命令已经跑了多久。
+    let started = Instant::now();
+    let verification = is_verification_command(&args.command);
+    let mut waited_for_peer = false;
+    let _gate = match (&local_root, !scope.is_empty() && verification) {
+        (Some(root), true) => {
+            // 等另一个对话的验证命令跑完：期间每秒报一次心跳（`waiting = true`），
+            // 状态行就显示「待其他对话释放后验证」，而不是让用户看着一条安静
+            // 的命令猜它是不是卡死了。
+            let mut waited = false;
+            let gate = {
+                let mut on_wait = |waited_secs: u64| {
+                    waited = true;
+                    if let Some(sink) = sink.as_mut() {
+                        sink(CommandEvent::Heartbeat {
+                            elapsed_secs: waited_secs,
+                            silent_secs: waited_secs,
+                            waiting: true,
+                        });
+                    }
+                };
+                crate::workspace::project_gate::acquire_verification_notifying(
+                    root,
+                    scope,
+                    &args.command,
+                    cancel,
+                    crate::workspace::project_gate::VERIFY_WAIT,
+                    &mut on_wait,
+                )
+            };
+            waited_for_peer = waited;
+            if waited_for_peer {
+                // 对方放手了：立刻把状态行从「等待」换回「正在执行」。
+                if let Some(sink) = sink.as_mut() {
+                    sink(CommandEvent::Heartbeat {
+                        elapsed_secs: started.elapsed().as_secs(),
+                        silent_secs: started.elapsed().as_secs(),
+                        waiting: false,
+                    });
+                }
+            }
+            match gate {
+                crate::workspace::project_gate::Gate::Acquired(ticket) => Some(ticket),
+                crate::workspace::project_gate::Gate::Cancelled => {
+                    return Err(REQUEST_CANCELLED.to_string())
+                }
+                crate::workspace::project_gate::Gate::Busy {
+                    command: other,
+                    waited,
+                    ..
+                } => {
+                    gate_note = Some(gate_busy_note(&other, waited.as_secs()));
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let mut cmd = match target {
         WorkspaceTarget::Local(root) => {
             let mut cmd = shell_command(&args.command);
@@ -1001,7 +1450,7 @@ pub fn run_command_streaming(
             cmd
         }
         WorkspaceTarget::Remote(r) => {
-            crate::ssh::build_remote_command(&r.host, r.password.as_deref(), &r.dir, &args.command)?
+            crate::remote::ssh::build_remote_command(&r.host, r.password.as_deref(), &r.dir, &args.command)?
         }
     };
     cmd.stdin(Stdio::null())
@@ -1024,7 +1473,12 @@ pub fn run_command_streaming(
     if let Some(pipe) = child.stderr.take() {
         readers.push(spawn_reader(pipe, capture.clone()));
     }
+    let mut last_output = Instant::now();
+    let mut last_heartbeat = last_output;
+    // 等闸门的时间不算进命令自己的超时预算（闸门等的是别人，不是这条命令）。
     let deadline = Instant::now() + Duration::from_secs(args.timeout_secs);
+    // 命令自己卡在等锁上（cargo 的 `Blocking waiting for file lock …`）。
+    let mut lock_waiting = false;
     let mut timed_out = false;
     let mut wait_error: Option<String> = None;
     let exit_code;
@@ -1042,7 +1496,32 @@ pub fn run_command_streaming(
                 .map(|mut guard| guard.take_pending())
                 .unwrap_or_default();
             if !fresh.is_empty() {
-                sink(&fresh);
+                last_output = Instant::now();
+                // 构建工具抢不到锁时打印一行「Blocking waiting for file
+                // lock…」然后干等：那是在等其他对话（或另一个终端），不是自己
+                // 在跑，状态行要按等待显示。
+                let now_waiting = verification && output_waits_for_lock(&fresh);
+                sink(CommandEvent::Output(fresh));
+                if now_waiting != lock_waiting {
+                    lock_waiting = now_waiting;
+                    last_heartbeat = Instant::now();
+                    sink(CommandEvent::Heartbeat {
+                        elapsed_secs: started.elapsed().as_secs(),
+                        silent_secs: last_output.elapsed().as_secs(),
+                        waiting: lock_waiting,
+                    });
+                }
+            }
+            // Liveness tick: a command that prints nothing for minutes (a big
+            // `cargo build`, a `grep` over the whole tree with `target/` in it)
+            // must look like it is still working, not frozen.
+            if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
+                last_heartbeat = Instant::now();
+                sink(CommandEvent::Heartbeat {
+                    elapsed_secs: started.elapsed().as_secs(),
+                    silent_secs: last_output.elapsed().as_secs(),
+                    waiting: lock_waiting,
+                });
             }
         }
         match child.try_wait() {
@@ -1079,7 +1558,7 @@ pub fn run_command_streaming(
             .map(|mut guard| guard.take_pending())
             .unwrap_or_default();
         if !fresh.is_empty() {
-            sink(&fresh);
+            sink(CommandEvent::Output(fresh));
         }
     }
     if let Some(err) = wait_error {
@@ -1089,13 +1568,28 @@ pub fn run_command_streaming(
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
-    Ok(format_result(
+    let mut out = format_result(
         &args.command,
         args.timeout_secs,
         exit_code,
         timed_out,
         &captured,
-    ))
+    );
+    // A failure is only informative when the project is not mid-edit by another
+    // conversation: name those files so the model does not "fix" them.
+    if (timed_out || exit_code != Some(0)) && !scope.is_empty() {
+        if let Some(root) = &local_root {
+            let edits = crate::workspace::project_gate::edits_since(root, scope, started);
+            if !edits.is_empty() {
+                out.push_str(&cross_conversation_note(&edits));
+            }
+        }
+    }
+    // The gate timed out: the command ran anyway, say so first.
+    if let Some(note) = gate_note {
+        out = format!("{note}\n{out}");
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1403,12 +1897,17 @@ mod tests {
         let target = WorkspaceTarget::local(dir.clone());
         let cancel = AtomicBool::new(false);
         let mut streamed = String::new();
-        let mut sink = |text: &str| streamed.push_str(text);
+        let mut sink = |event: CommandEvent| {
+            if let CommandEvent::Output(text) = event {
+                streamed.push_str(&text);
+            }
+        };
         let result = run_command_streaming(
             &target,
             r#"{"command":"printf 'line-1\\n'; sleep 0.3; printf 'line-2\\n'"}"#,
             &cancel,
             Some(&mut sink),
+            "",
         )
         .unwrap();
         // The live sink saw both lines, and the final result carries them too.
@@ -1420,9 +1919,11 @@ mod tests {
         // sink is called from the polling loop, not only at the end.
         let mut seen = Vec::new();
         let started = Instant::now();
-        let mut sink = |text: &str| {
-            if text.contains("early") {
-                seen.push(started.elapsed());
+        let mut sink = |event: CommandEvent| {
+            if let CommandEvent::Output(text) = event {
+                if text.contains("early") {
+                    seen.push(started.elapsed());
+                }
             }
         };
         run_command_streaming(
@@ -1430,11 +1931,59 @@ mod tests {
             r#"{"command":"printf 'early\\n'; sleep 1"}"#,
             &cancel,
             Some(&mut sink),
+            "",
         )
         .unwrap();
         assert!(
             seen.first().is_some_and(|d| d.as_millis() < 800),
             "early line should stream before the command ends: {seen:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A command that prints nothing for a while must still tick, so the UI can
+    /// show how long it has been running instead of looking frozen.
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn silent_command_emits_heartbeats_while_it_runs() {
+        let dir = temp_dir("heartbeat");
+        let target = WorkspaceTarget::local(dir.clone());
+        let cancel = AtomicBool::new(false);
+        let mut outputs = String::new();
+        let mut beats: Vec<(u64, u64, bool)> = Vec::new();
+        let mut sink = |event: CommandEvent| match event {
+            CommandEvent::Output(text) => outputs.push_str(&text),
+            CommandEvent::Heartbeat {
+                elapsed_secs,
+                silent_secs,
+                waiting,
+            } => beats.push((elapsed_secs, silent_secs, waiting)),
+        };
+        run_command_streaming(
+            &target,
+            r#"{"command":"printf 'start\\n'; sleep 3.2"}"#,
+            &cancel,
+            Some(&mut sink),
+            "",
+        )
+        .unwrap();
+        assert!(outputs.contains("start"), "output: {outputs:?}");
+        assert!(!beats.is_empty(), "a silent command must still tick");
+        // The heartbeat reports how long the command has been quiet, which is
+        // what lets the status line say "32s 无新输出".
+        assert!(
+            beats.iter().any(|(_, silent, _)| *silent >= 2),
+            "heartbeat must report the silent time: {beats:?}"
+        );
+        // 没有闸门挡路时这不是「在等别人」：状态行必须说它在跑。
+        assert!(
+            beats.iter().all(|(_, _, waiting)| !*waiting),
+            "a command that runs must not report waiting: {beats:?}"
+        );
+        // About once a second — not once per 40ms poll.
+        assert!(
+            (2..=5).contains(&beats.len()),
+            "unexpected heartbeat count: {beats:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1497,6 +2046,181 @@ mod tests {
             result.contains("超时") || result.contains("timed out"),
             "unexpected result: {result}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn verification_commands_are_recognised_and_ordinary_ones_are_not() {
+        // Builds / tests / type-checks / lints: serialised per project.
+        for command in [
+            "cargo check",
+            "cargo check --offline --all-targets",
+            "cd aiapp-client/crates/desktop && cargo test",
+            "cargo +nightly test --lib",
+            "CARGO_TERM_COLOR=never cargo clippy -- -D warnings",
+            "cargo build 2>&1 | tail -30",
+            "timeout 120 cargo test --offline",
+            "npm test",
+            "npm run build",
+            "pnpm run typecheck",
+            "yarn lint",
+            "npx tsc --noEmit",
+            "tsc -p tsconfig.json",
+            "npx vue-tsc --noEmit",
+            "go test ./...",
+            "go build ./cmd/app",
+            "moon test --target js",
+            "pytest -q",
+            "python3 -m pytest tests/",
+            "make test",
+            "make",
+            "ruff check .",
+            "biome check src",
+            "prettier --check src",
+            "dotnet build",
+            "mvn verify",
+        ] {
+            assert!(
+                is_verification_command(command),
+                "should be a verification command: {command}"
+            );
+        }
+        // Everything else keeps running in parallel as before.
+        for command in [
+            "ls -la",
+            "git status",
+            "cat Cargo.toml",
+            "grep -rn TODO src",
+            "echo \"cargo test\"",
+            "cargo fmt",
+            "cargo run",
+            "npm install",
+            "npm run dev",
+            "rm -rf target",
+            "sleep 5",
+            "",
+        ] {
+            assert!(
+                !is_verification_command(command),
+                "should NOT be a verification command: {command}"
+            );
+        }
+    }
+
+    /// 状态行只贴真正做验证的那一段：`cd … && sleep 90 && cargo build … | grep …`
+    /// 记成 `cargo build --offline`，用户一眼看出这是编译而不是一条长流水线。
+    #[test]
+    fn verification_label_keeps_only_the_verifying_part() {
+        let label = verification_label(
+            "cd /Users/peng/proj/aiapp-client/crates/desktop && sleep 90 && cargo build --offline 2>&1 | grep -E 'error|warning'",
+        );
+        assert_eq!(label.as_deref(), Some("cargo build --offline"));
+        // 普通命令没有标签（调用方照原样显示整条命令）。
+        assert_eq!(verification_label("cd /tmp && ls -la"), None);
+        // 引号里的字不是命令：`echo "cargo test"` 不算验证。
+        assert_eq!(verification_label("echo \"cargo test\""), None);
+        // 太长的验证段被截断，不会把状态行撑爆。
+        let long = format!("cargo test --offline {}", "--filter x".repeat(20));
+        let label = verification_label(&long).unwrap();
+        assert!(label.chars().count() <= 49, "label: {label}");
+        assert!(label.ends_with('…'), "label: {label}");
+    }
+
+    /// Another conversation holds the project gate: the waiting command must not
+    /// look like it is running (`waiting = true` heartbeats), and the moment the
+    /// gate is released the status has to switch back to "running".
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn waiting_for_the_gate_is_reported_as_waiting_heartbeats() {
+        let dir = temp_dir("gate-wait");
+        let target = WorkspaceTarget::local(dir.clone());
+        let holder_root = dir.clone();
+        let holder = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let gate = crate::workspace::project_gate::acquire_verification(
+                &holder_root,
+                "conv-other",
+                "cargo test",
+                &cancel,
+                Duration::from_secs(5),
+            );
+            std::thread::sleep(Duration::from_millis(600));
+            drop(gate);
+        });
+        let waited = Instant::now();
+        while crate::workspace::project_gate::verification_busy(&dir).is_none() {
+            assert!(waited.elapsed() < Duration::from_secs(5), "对方应当拿到闸门");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let cancel = AtomicBool::new(false);
+        let mut beats: Vec<(u64, bool)> = Vec::new();
+        let mut sink = |event: CommandEvent| {
+            if let CommandEvent::Heartbeat { elapsed_secs, waiting, .. } = event {
+                beats.push((elapsed_secs, waiting));
+            }
+        };
+        // `cargo build` 在空目录里立刻失败，只用来走完「闸门 → 真跑」这条路径。
+        let _ = run_command_streaming(
+            &target,
+            r#"{"command":"cargo build --offline"}"#,
+            &cancel,
+            Some(&mut sink),
+            "conv-mine",
+        );
+        holder.join().unwrap();
+
+        assert!(
+            beats.iter().any(|(_, waiting)| *waiting),
+            "等闸门期间必须报 waiting 心跳: {beats:?}"
+        );
+        // 闸门放开后要立刻有一条「不在等」的心跳，状态行才能换回「正在执行」。
+        let first_waiting = beats.iter().position(|(_, waiting)| *waiting).unwrap();
+        assert!(
+            beats[first_waiting + 1..].iter().any(|(_, waiting)| !*waiting),
+            "闸门放开后应当报一次 waiting=false: {beats:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A failing command is annotated with the files another conversation
+    /// edited while it ran, so the model does not "fix" someone else's
+    /// half-finished change.
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn failure_is_attributed_to_another_conversations_edits() {
+        let dir = temp_dir("attribute");
+        let target = WorkspaceTarget::local(dir.clone());
+        let root = dir.clone();
+        // Another conversation writes a file while our command is running.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            crate::workspace::project_gate::record_edit(&root, "src/lib.rs", "conv-other-9");
+        });
+        let cancel = AtomicBool::new(false);
+        let result = run_command_streaming(
+            &target,
+            r#"{"command":"sleep 0.4; exit 1"}"#,
+            &cancel,
+            None,
+            "conv-me-1",
+        )
+        .unwrap();
+        writer.join().unwrap();
+        assert!(
+            result.contains("src/lib.rs"),
+            "the note must name the file: {result}"
+        );
+        assert!(
+            result.contains("conv-other-9") || result.contains("另一对话") || result.contains("another conversation"),
+            "the note must say another conversation is involved: {result}"
+        );
+
+        // The conversation's own edits never count as an excuse.
+        crate::workspace::project_gate::record_edit(&dir, "src/mine.rs", "conv-me-1");
+        let since = Instant::now();
+        let own = crate::workspace::project_gate::edits_since(&dir, "conv-me-1", since);
+        assert!(own.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

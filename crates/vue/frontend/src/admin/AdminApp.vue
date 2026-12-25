@@ -15,6 +15,8 @@ import {
   ElTableColumn,
   ElTag,
 } from 'element-plus';
+import { errorToast } from '../shared/copy';
+import CopyChip from '../components/CopyChip.vue';
 
 interface AdminUser {
   id: string;
@@ -280,7 +282,7 @@ async function setRole(row: AdminUser, role: string) {
     role,
   });
   if (!d.ok) {
-    ElMessage.error(d.error || '修改失败');
+    errorToast(d.error || '修改失败');
     return;
   }
   row.role = role;
@@ -296,7 +298,7 @@ async function loadPanel() {
     else if (panel.value === 'prompt') await loadPrompt();
     else if (panel.value === 'sso') await loadSso();
   } catch (e) {
-    ElMessage.error(errText(e));
+    errorToast(errText(e));
   }
 }
 
@@ -377,7 +379,7 @@ async function review(app: AdminApp, action: 'approve' | 'reject') {
     ElMessage.success('操作成功');
     await Promise.all([loadApps(), loadStats()]);
   } catch (e) {
-    ElMessage.error(errText(e));
+    errorToast(errText(e));
   }
 }
 
@@ -404,7 +406,7 @@ async function changeStatus(app: AdminApp, action: 'unpublish' | 'disable' | 'en
     ElMessage.success('操作成功');
     await Promise.all([loadApps(), loadStats()]);
   } catch (e) {
-    ElMessage.error(errText(e));
+    errorToast(errText(e));
   }
 }
 
@@ -423,7 +425,7 @@ async function removeApp(app: AdminApp) {
     ElMessage.success('已删除');
     await Promise.all([loadApps(), loadStats()]);
   } catch (e) {
-    ElMessage.error(errText(e));
+    errorToast(errText(e));
   }
 }
 
@@ -448,7 +450,7 @@ async function submitEdit() {
     ElMessage.success('已保存');
     await loadApps();
   } catch (e) {
-    ElMessage.error(errText(e));
+    errorToast(errText(e));
   }
 }
 
@@ -464,7 +466,7 @@ async function openDetail(app: AdminApp) {
     detailAlerts.value = alerts.value.filter((a) => a.ref_id === app.id);
     detailOpen.value = true;
   } catch (e) {
-    ElMessage.error(errText(e));
+    errorToast(errText(e));
   }
 }
 
@@ -478,7 +480,7 @@ async function toggleUser(user: AdminUser) {
     await loadUsers();
     if (panel.value === 'stats') await loadStats();
   } catch (e) {
-    ElMessage.error(errText(e));
+    errorToast(errText(e));
   }
 }
 
@@ -488,7 +490,7 @@ async function resolveAlert(alert: Alert) {
     ElMessage.success('已处理');
     await loadAlerts();
   } catch (e) {
-    ElMessage.error(errText(e));
+    errorToast(errText(e));
   }
 }
 
@@ -499,7 +501,7 @@ async function savePrompt() {
     ElMessage.success('已保存并生效');
     await loadPrompt();
   } catch (e) {
-    ElMessage.error(errText(e));
+    errorToast(errText(e));
   }
 }
 async function resetPrompt() {
@@ -518,7 +520,7 @@ async function resetPrompt() {
     ElMessage.success('已恢复默认');
     await loadPrompt();
   } catch (e) {
-    ElMessage.error(errText(e));
+    errorToast(errText(e));
   }
 }
 
@@ -541,7 +543,7 @@ async function saveSso() {
     assignSso(d.config);
     ElMessage.success('已保存');
   } catch (e) {
-    ElMessage.error(errText(e));
+    errorToast(errText(e));
   }
 }
 async function testSso() {
@@ -552,9 +554,9 @@ async function testSso() {
       { issuer: sso.value.issuer },
     );
     if (d.ok) ElMessage.success(`连接成功：${d.authorization_endpoint || ''}`);
-    else ElMessage.error(d.error || '连接失败');
+    else errorToast(d.error || '连接失败');
   } catch (e) {
-    ElMessage.error(errText(e));
+    errorToast(errText(e));
   }
 }
 
@@ -851,7 +853,10 @@ onMounted(init);
           />
         </el-form-item>
       </el-form>
-      <p v-if="loginError" class="error">{{ loginError }}</p>
+      <div v-if="loginError" class="error-row">
+        <p class="error">{{ loginError }}</p>
+        <CopyChip :text="loginError" />
+      </div>
       <template #footer>
         <el-button type="primary" :loading="loginBusy" @click="doLogin">登录</el-button>
       </template>
@@ -1089,10 +1094,19 @@ onMounted(init);
 .alerts li {
   margin: 6px 0;
 }
-.error {
+.error-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
   margin: 8px 0 0;
+}
+.error {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
   color: #dc2626;
   font-size: 13px;
+  word-break: break-word;
 }
 @media (max-width: 900px) {
   .stats-grid {

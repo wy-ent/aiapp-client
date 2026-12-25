@@ -498,10 +498,19 @@ export class AiappApi {
     message: string,
     history: { role: string; content: string }[],
     capabilities: string[],
+    /** 会话能力与它捆绑的技能 / 连接器（老服务端会忽略这些字段）。 */
+    options?: { capability?: string; skills?: string[]; connectors?: string[] },
   ): Promise<ChatResponse> {
     return this.request(ROUTES.chat, {
       method: 'POST',
-      body: { message, history, capabilities },
+      body: {
+        message,
+        history,
+        capabilities,
+        capability: options?.capability || 'plain',
+        skills: options?.skills || [],
+        connectors: options?.connectors || [],
+      },
     });
   }
 

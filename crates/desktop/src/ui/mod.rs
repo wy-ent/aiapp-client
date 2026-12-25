@@ -1,5 +1,19 @@
 //! Shared visual primitives. The whole shell (normal mode, developer mode and
 //! the preview window chrome) is painted natively with these helpers.
+//!
+//! 目录结构：
+//! * 本文件：共享绘制原语（行 / 列容器、文本、按钮、图标等）
+//! * [`theme`]：设计令牌（品牌色、明暗主题、组件主题）
+//! * [`md`]：助手输出的轻量 markdown 渲染
+//! * [`i18n`]：运行期中英文切换（`tr` 与 `trf!`）
+//! * [`highlight`]：文件后缀 → 编辑器高亮语言
+//! * [`split`]：可拖动分栏的宽度读取与保存
+
+pub mod highlight;
+pub mod i18n;
+pub mod md;
+pub mod split;
+pub mod theme;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, Textarea};
@@ -10,7 +24,7 @@ use gpui_kit::*;
 
 pub use gpui_kit::component::{h_flex, v_flex};
 
-use crate::theme::{self, color};
+use self::theme::color;
 
 pub fn c(hex: u32) -> Hsla {
     color(hex)

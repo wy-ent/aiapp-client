@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use crate::prefs::Language;
+use crate::core::prefs::Language;
 
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 
@@ -61,7 +61,7 @@ pub fn tr_owned(zh: String, en: String) -> String {
 #[macro_export]
 macro_rules! trf {
     ($zh:literal, $en:literal $(, $($arg:tt)*)?) => {
-        if $crate::i18n::is_en() {
+        if $crate::ui::i18n::is_en() {
             format!($en $(, $($arg)*)?)
         } else {
             format!($zh $(, $($arg)*)?)

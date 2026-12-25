@@ -28,3 +28,15 @@ body {
   display: block;
   background: #fff;
 }
+
+/* Runtime feedback text (errors / notices) with a one-click copy chip */
+.error-copy-row {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  max-width: 100%;
+}
+.error-copy-row > :first-child {
+  min-width: 0;
+  word-break: break-word;
+}

@@ -1,93 +1,145 @@
-//! Developer mode shell: left project / conversation sidebar, 46px top bar,
-//! 26px status bar, 64px right navigation rail and the content dispatch
-//! (V1 workbench / V2 Git / V3-V4 remote / V5 settings).
+//! Developer mode shell: one left sidebar whose header holds the mode switch
+//! (top-left), followed by the conversation list and a settings row right below
+//! the list. Then the 46px top bar, the 26px status bar and the content
+//! dispatch (V1 workbench / V2 Git / V3-V4 remote / V5 settings).
 //!
-//! Layout:  [ 项目与对话 ] | [ topbar / content / status ] | [ 导航菜单 ]
+//! Layout:  [ 侧栏：模式切换 / 对话列表 / 设置 ] | [ topbar / content / status ]
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use std::collections::HashSet;
 use std::time::Duration;
 
-use crate::app::{Activity, App, DevTab, ProjectTab, RemoteScreen};
+use crate::app::{Activity, App, DevTab, ProjectTab, RemoteScreen, RightDockTab};
 use crate::chat;
-use crate::prefs::UiMode;
-use crate::theme;
+use crate::core::prefs::{CodeView, UiMode};
+use crate::ui::theme;
 use crate::ui::{self, c};
 
-const RAIL_W: f32 = 64.;
-const SIDEBAR_W: f32 = 288.;
+/// How narrow / wide the sidebar (chat list, file tree, …) may be dragged. The
+/// current width lives in `prefs.dev_sidebar_width`; the default is 288
+/// (`core::prefs::Prefs::default`).
+const SIDEBAR_MIN_W: f32 = 200.;
+const SIDEBAR_MAX_W: f32 = 520.;
+/// How narrow / wide the docked browser column on the right may be dragged. The
+/// current width lives in `prefs.browser_width`.
+const BROWSER_MIN_W: f32 = 300.;
+const BROWSER_MAX_W: f32 = 820.;
+/// IDE 右侧对话列的宽度范围：默认宽度沿用 `prefs.ai_panel_width`。
+const CHAT_COL_MIN_W: f32 = 260.;
+const CHAT_COL_MAX_W: f32 = 560.;
 const TOPBAR_H: f32 = 46.;
 const STATUSBAR_H: f32 = 26.;
+/// Height of the mode-switch row at the very top-left of the sidebar.
+const SIDEBAR_HEADER_H: f32 = TOPBAR_H;
+/// 左侧会话列表的标题字号：列表只有标题一行，字比正文略大一点更好认。
+const CONV_TITLE_FONT: f32 = 13.;
 
 pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
-    // Viewing a chat clears the green "finished reply" dot of that conversation.
-    if app.activity == Activity::Chat && app.dev_tab == DevTab::Workbench {
+    let ide = app.prefs.code_view == CodeView::Ide;
+    // 正在看的对话清掉「回复完了」的绿点：SOLO 一进对话页就算在看，IDE 要右侧
+    // 对话列开着。
+    let chat_visible = if ide {
+        app.dev_tab == DevTab::Workbench && app.ide_chat_col_open
+    } else {
+        app.dev_tab != DevTab::Settings
+    };
+    if chat_visible {
         app.clear_active_conversation_unread(cx);
     }
     // Every spinner of the shell is drawn below, so this is where the repaints
     // that turn them are kept coming while one is on screen.
     app.ensure_spin_ticker(cx);
-    let sidebar = project_sidebar(app, cx);
+    // Sidebar width: the drag result while there is one, else the saved
+    // preference. It is written back to `prefs` once the drag has ended, so the
+    // width survives a restart.
+    let sidebar_w = ui::split::panel_width(
+        &app.dev_split,
+        0,
+        app.prefs
+            .dev_sidebar_width
+            .clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W),
+        cx,
+    );
+    if !ui::split::is_resizing(&app.dev_split, cx)
+        && (sidebar_w - app.prefs.dev_sidebar_width).abs() > 0.5
+    {
+        app.prefs.dev_sidebar_width = sidebar_w;
+        let _ = crate::core::prefs::save_prefs(&app.prefs);
+    }
+    let sidebar = if ide {
+        ide_sidebar(app, window, cx)
+    } else {
+        project_sidebar(app, window, cx)
+    };
+    // SOLO 的对话页自己带页头（头像 / 会话名 / 更多 / AI↗），顶栏只留给设置这类
+    // 整页；IDE 一直有顶栏（运行、预览、对话、AI↗ 都在上面）。
+    let show_topbar = ide || app.dev_tab != DevTab::Workbench;
     let topbar = top_bar(app, window, cx);
+    // 工作台是两种视图唯一的差别：SOLO 是对话页，IDE 是代码编辑区 + 右侧对话列。
+    // Git / 远程 / 项目详情 / 设置这几个整页两种视图共用。
     let content: AnyElement = match app.dev_tab {
-        DevTab::Workbench if app.activity == Activity::Chat => chat_page(app, window, cx),
-        DevTab::Workbench => crate::views::workbench::render(app, window, cx),
+        DevTab::Workbench if ide => ide_workbench(app, window, cx),
+        DevTab::Workbench => chat_page(app, window, cx),
         DevTab::Git => git_page(app, window, cx),
         DevTab::Remote => crate::views::remote::render(app, window, cx),
         DevTab::Settings => crate::views::settings::render(app, window, cx),
         DevTab::Project => crate::views::project::render(app, window, cx),
     };
-    let status = status_bar(app, cx);
-    let rail = nav_rail(app, window, cx);
+    let content = dock_right_panel(app, window, content, cx);
 
-    let mut root = h_flex()
+    // Sidebar | (topbar / content), split by a draggable handle: the sidebar
+    // width is what the user last dragged it to. 状态栏（分支 / 语言服务）只贴在
+    // IDE 代码编辑区底部，这里不再铺一条。
+    let mut root = div()
         .size_full()
         .relative()
-        .items_stretch()
         .bg(c(theme::SURFACE))
-        .child(sidebar)
-        .child(ui::vline(theme::LINE))
         .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .child(topbar)
+            h_resizable("developer-root")
+                .with_state(&app.dev_split)
                 .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .overflow_hidden()
-                        .child(content),
+                    resizable_panel()
+                        .size(px(sidebar_w))
+                        .size_range(px(SIDEBAR_MIN_W)..px(SIDEBAR_MAX_W))
+                        // Keeps the dragged width when the window resizes.
+                        .fixed()
+                        .child(sidebar),
                 )
-                .child(status),
-        )
-        .child(ui::vline(theme::LINE))
-        .child(rail);
+                .child(resizable_panel().child(
+                    v_flex()
+                        .size_full()
+                        .min_w_0()
+                        .when(show_topbar, |s| s.child(topbar))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_hidden()
+                                .child(content),
+                        ),
+                )),
+        );
 
-    // Overlay menus (avatar / more).
-    if app.avatar_menu_open {
-        root = root
-            .child(
-                div()
-                    .id("avatar-menu-backdrop")
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .occlude()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.avatar_menu_open = false;
-                        cx.notify();
-                    })),
-            )
-            .child(avatar_menu(app, window, cx));
+    // 语言服务的两张卡片：贴在窗口最底部状态栏上方、靠右弹出（锚在根节点上，
+    // 状态栏里那一段语言服务就在它们正下方）。
+    if app.dev_tab == DevTab::Workbench {
+        if app.lsp_card_open {
+            root = root.child(crate::views::workbench::language_service_card(app, cx));
+        }
+        if app.lsp.install.is_some() {
+            root = root.child(crate::views::workbench::language_service_install_card(app, cx));
+        }
     }
+
+    // Overlay menus (more).
     if let Some(path) = app.project_delete_confirm.clone() {
         let name = app
             .chat
@@ -98,13 +150,36 @@ pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
             .unwrap_or_else(|| path.clone());
         root = root.child(project_delete_dialog(&path, &name, cx));
     }
+    if let Some(parent) = app.open_subproject_for.clone() {
+        let (parent_name, remote_host) = app
+            .chat
+            .projects
+            .iter()
+            .find(|project| project.path == parent)
+            .map(|project| {
+                (
+                    project.name.clone(),
+                    project.remote.as_ref().map(|remote| remote.host_name.clone()),
+                )
+            })
+            .unwrap_or_else(|| (parent.clone(), None));
+        let candidates = app.subproject_candidates.clone();
+        root = root.child(subproject_dialog(
+            &parent_name,
+            remote_host.as_deref(),
+            app.subproject_loading,
+            app.subproject_error.as_deref(),
+            &candidates,
+            cx,
+        ));
+    }
     if let Some(conv_id) = app.conversation_delete_confirm.clone() {
-        let title = app
+        let (title, archived) = app
             .chat
             .conversation(&conv_id)
-            .map(|conv| conv.title.clone())
+            .map(|conv| (conv.title.clone(), conv.archived))
             .unwrap_or_default();
-        root = root.child(conversation_delete_dialog(&conv_id, &title, cx));
+        root = root.child(conversation_delete_dialog(&conv_id, &title, archived, cx));
     }
     if app.more_menu_open {
         root = root
@@ -123,14 +198,248 @@ pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
             )
             .child(more_menu(app, window, cx));
     }
+    // 状态栏上方的分支下拉（只有 IDE 的代码编辑区有状态栏）。
+    if app.branch_menu_open && ide && app.dev_tab == DevTab::Workbench {
+        root = root
+            .child(
+                div()
+                    .id("branch-menu-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .occlude()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.branch_menu_open = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(sidebar_w + 10.))
+                    .bottom(px(34.))
+                    .child(branch_menu(app, cx)),
+            );
+    }
 
     root.into_any_element()
+}
+
+/// 右侧停靠面板：预览 / 终端 / 文件浏览 / Git 四个页签共用一列。
+///
+/// The panel is a column inside the shell, not a separate window: it keeps the
+/// width the user dragged it to (`.fixed()`, saved in `prefs.browser_width`) and
+/// stays glued to the window's right edge when the window is resized. The
+/// content column on its left shrinks to leave the room. 面板收起
+/// （`app.right_dock == None`）时原样返回内容区。
+fn dock_right_panel(
+    app: &mut App,
+    window: &mut Window,
+    content: AnyElement,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let Some(tab) = app.right_dock else {
+        return content;
+    };
+    let dock_w = ui::split::panel_width(
+        &app.browser_split,
+        1,
+        app.prefs
+            .browser_width
+            .clamp(BROWSER_MIN_W, BROWSER_MAX_W),
+        cx,
+    );
+    if !ui::split::is_resizing(&app.browser_split, cx)
+        && (dock_w - app.prefs.browser_width).abs() > 0.5
+    {
+        app.prefs.browser_width = dock_w;
+        let _ = crate::core::prefs::save_prefs(&app.prefs);
+    }
+
+    let column = right_dock_column(app, window, cx, tab);
+
+    h_resizable("workbench-right-dock")
+        .with_state(&app.browser_split)
+        .child(resizable_panel().child(content))
+        .child(
+            resizable_panel()
+                .size(px(dock_w))
+                .size_range(px(BROWSER_MIN_W)..px(BROWSER_MAX_W))
+                // Keeps the dragged width when the window resizes, so the dock
+                // never drifts away from the right edge.
+                .fixed()
+                .child(column),
+        )
+        .into_any_element()
+}
+
+/// 右侧面板的一列：顶部页签条 + 当前页签的内容。
+///
+/// 「预览」页签需要已经有停靠的浏览器面板（`app.browser`）；面板不在（被关掉、或搬
+/// 到了独立窗口）时退回「终端」，不把面板留成一片空白。
+fn right_dock_column(
+    app: &mut App,
+    window: &mut Window,
+    cx: &mut Context<App>,
+    tab: RightDockTab,
+) -> AnyElement {
+    let tab = match tab {
+        RightDockTab::Preview if app.browser.is_none() => RightDockTab::Terminal,
+        other => other,
+    };
+    let body: AnyElement = match tab {
+        RightDockTab::Preview => match app.browser.clone() {
+            Some(panel) => panel.into_any_element(),
+            // 上面的兜底已经排除了这种情形。
+            None => div().into_any_element(),
+        },
+        RightDockTab::Terminal => crate::views::workbench::terminal_panel(app, window, cx),
+        RightDockTab::Files => v_flex()
+            .size_full()
+            .child(crate::views::workbench::explorer_folder_row(app))
+            .child(crate::views::workbench::tree_body(app, window, cx, true))
+            .child(crate::views::workbench::explorer_note(app))
+            .into_any_element(),
+        RightDockTab::Git => crate::views::git_panel::side_panel(app, window, cx),
+    };
+
+    v_flex()
+        .size_full()
+        .min_w_0()
+        .bg(c(theme::SURFACE))
+        .border_l_1()
+        .border_color(c(theme::LINE))
+        .child(right_dock_tabs(tab, cx))
+        // 内容区占满页签条剩下的高度。这里得是横向容器：四个页签的内容根都是
+        // `size_full()`，父容器要是纵向的，它们会按整列高度把自己的子块顶出去。
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(body),
+        )
+        .into_any_element()
+}
+
+/// 右侧面板顶部的页签条：「预览」「终端」「文件」「Git」四个页签 + 右侧的关闭「✕」。
+fn right_dock_tabs(current: RightDockTab, cx: &mut Context<App>) -> AnyElement {
+    let tab = |id: &'static str,
+               icon: IconName,
+               label: &'static str,
+               target: RightDockTab,
+               active: bool| {
+        ui::h_flex()
+            .id(id)
+            .h(px(24.))
+            .px(px(7.))
+            .gap(px(5.))
+            .items_center()
+            .flex_shrink_0()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_size(px(11.5))
+            .line_height(relative(1.))
+            .text_color(c(if active {
+                theme::INK
+            } else {
+                theme::INK_3
+            }))
+            .when(active, |s| {
+                s.bg(c(theme::SURFACE)).border_1().border_color(c(theme::LINE))
+            })
+            .when(!active, |s| s.hover(|h| h.bg(c(theme::SURFACE))))
+            .child(ui::icon(
+                icon,
+                11.,
+                if active {
+                    theme::BRAND_600
+                } else {
+                    theme::INK_4
+                },
+            ))
+            .child(label)
+            .on_click(cx.listener(move |this, _, window, cx| match target {
+                // 「预览」页签：停靠面板还在就只是切回去，没有就先开起来。
+                RightDockTab::Preview => {
+                    if this.browser.is_some() {
+                        this.right_dock = Some(RightDockTab::Preview);
+                        cx.notify();
+                    } else {
+                        this.open_preview(window, cx);
+                    }
+                }
+                // 「Git」页签：与对话「更多」里的 Git 同一件事（回更改列表 + 刷一次
+                // Git 状态），别让页签里还停在上次看过的差异上。
+                RightDockTab::Git => this.open_right_dock_git(window, cx),
+                other => {
+                    this.right_dock = Some(other);
+                    cx.notify();
+                }
+            }))
+    };
+
+    ui::h_flex()
+        .h(px(32.))
+        .w_full()
+        .flex_shrink_0()
+        .px(px(6.))
+        .gap(px(4.))
+        .items_center()
+        .bg(c(theme::SURFACE_SOFT))
+        .border_b_1()
+        .border_color(c(theme::LINE))
+        .child(tab(
+            "right-dock-preview",
+            IconName::Globe,
+            crate::ui::i18n::tr("预览", "Preview"),
+            RightDockTab::Preview,
+            current == RightDockTab::Preview,
+        ))
+        .child(tab(
+            "right-dock-terminal",
+            IconName::SquareTerminal,
+            crate::ui::i18n::tr("终端", "Terminal"),
+            RightDockTab::Terminal,
+            current == RightDockTab::Terminal,
+        ))
+        .child(tab(
+            "right-dock-files",
+            IconName::FolderTree,
+            crate::ui::i18n::tr("文件", "Files"),
+            RightDockTab::Files,
+            current == RightDockTab::Files,
+        ))
+        .child(tab(
+            "right-dock-git",
+            IconName::GitBranch,
+            crate::ui::i18n::tr("Git", "Git"),
+            RightDockTab::Git,
+            current == RightDockTab::Git,
+        ))
+        .child(div().flex_1())
+        .child(
+            ui::icon_btn(
+                "right-dock-close",
+                IconName::X,
+                theme::INK_3,
+                theme::SURFACE,
+            )
+            .size(px(24.))
+            .on_click(cx.listener(|this, _, _, cx| this.close_right_dock(cx))),
+        )
+        .into_any_element()
 }
 
 // -------------------------------------------------------------------------
 // Left sidebar: projects & conversations
 // -------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct ConvSnapshot {
     id: String,
     title: String,
@@ -140,20 +449,127 @@ struct ConvSnapshot {
     responding: bool,
     /// A reply finished while the conversation was not on screen (green dot).
     unread: bool,
+    /// 置顶: sorts ahead of the rest of the group (pin icon).
+    pinned: bool,
+    /// 待办标记：标题后的「待办」文字标签（右键菜单手动标 / 取消，或在对话里创建
+    /// 了需求 / 待办时自动点亮）。
+    todo: bool,
+    /// 对话类型：普通对话 / 员工单聊 / 员工群聊（决定头像）。列表只有标题一行，
+    /// 不再挂「协作 / 单聊 / N 人」这些标记。
+    kind: chat::TeamChatKind,
 }
 
 struct ProjectSnapshot {
     path: String,
     name: String,
     remote: bool,
+    /// 侧栏里这个项目的名称颜色（`0xRRGGBB`）：用户自定义的，或按项目 key 自动
+    /// 配出来的（见 `chat::auto_project_color`）。
+    color: u32,
+    /// 这个项目设了自己的颜色（`false` = 用自动配色，「自动」可以点回来）。
+    custom_color: bool,
     /// The group shows every conversation instead of the default preview.
     expanded: bool,
+    /// 这个分组在侧栏里折叠着（`chat_collapsed`）。
+    collapsed: bool,
+    /// 这个项目的 ⋮ 菜单正展开着。
+    menu_open: bool,
+    /// 它是当前项目（侧栏表头亮起、对话页显示它）。
+    active: bool,
+    /// 挂在总项目下的子项目：缩进列在总项目分组的对话下面。顶层项目的它才有内容。
+    subs: Vec<ProjectSnapshot>,
+    /// 总项目工作区里还没挂上来的仓库数量：大于 0 才显示「打开子项目」入口。
+    unopened_repos: usize,
+    /// 主列表里的对话（未归档，置顶优先、其余按最近更新倒序）。
     conversations: Vec<ConvSnapshot>,
+    /// 已归档的对话，最近更新的在前：只在项目名称菜单的「已归档」区里列出。
+    archived: Vec<ConvSnapshot>,
+    /// 项目名称菜单里的「已归档」区展开着（默认收起）。
+    menu_archived_expanded: bool,
+    /// 这个项目的员工名单（单聊头像、群成员名都用它）。
+    roster: Vec<chat::TeamMember>,
 }
 
-/// Left-hand avatar of a chat row: a plain chat glyph. The conversation status
-/// lives next to the title instead, see `conv_status_indicator`.
-fn conv_avatar(is_active: bool) -> impl IntoElement {
+/// 拍侧栏快照要用的界面状态：当前项目、展开的菜单、折叠 / 展开的分组、在跑的对话。
+struct SidebarState<'a> {
+    active_project: &'a str,
+    menu_open: Option<&'a str>,
+    collapsed: &'a HashSet<String>,
+    expanded_groups: &'a HashSet<String>,
+    /// 项目名称菜单里展开了「已归档」区的项目 key。
+    menu_archived_groups: &'a HashSet<String>,
+    responding_ids: &'a [String],
+}
+
+/// 把一个项目拍成侧栏用的快照。`subs` / `unopened_repos` 只有顶层项目会传。
+fn project_snapshot(
+    project: &chat::Project,
+    state: &SidebarState,
+    subs: Vec<ProjectSnapshot>,
+    unopened_repos: usize,
+) -> ProjectSnapshot {
+    let responding_ids = state.responding_ids;
+    ProjectSnapshot {
+        path: project.path.clone(),
+        name: project.name.clone(),
+        remote: project.remote.is_some(),
+        color: project.color_hex(),
+        custom_color: project.color.is_some(),
+        expanded: state.expanded_groups.contains(&project.path),
+        collapsed: state.collapsed.contains(&project.path),
+        menu_open: state.menu_open == Some(project.path.as_str()),
+        active: project.path == state.active_project,
+        subs,
+        unopened_repos,
+        conversations: project
+            .sorted_conversations()
+            .into_iter()
+            .map(|conv| conv_snapshot(conv, responding_ids))
+            .collect(),
+        archived: project
+            .archived_conversations()
+            .into_iter()
+            .map(|conv| conv_snapshot(conv, responding_ids))
+            .collect(),
+        menu_archived_expanded: state.menu_archived_groups.contains(&project.path),
+        roster: project.team.members.clone(),
+    }
+}
+
+/// 把一条对话拍成对话行的快照（侧栏主列表与项目菜单的「已归档」区都用它）。
+fn conv_snapshot(conv: &chat::Conversation, responding_ids: &[String]) -> ConvSnapshot {
+    ConvSnapshot {
+        id: conv.id.clone(),
+        title: conv.title.clone(),
+        updated_at: conv.updated_at,
+        pending: conv.pending_confirmation_index().is_some(),
+        responding: responding_ids.iter().any(|id| id == &conv.id),
+        unread: conv.unread,
+        pinned: conv.pinned,
+        todo: conv.todo,
+        kind: conv.kind.clone(),
+    }
+}
+
+/// Left-hand avatar of a chat row. 员工单聊用员工头像（首字 + 角色配色），员工群聊
+/// 用群组图标，普通对话仍是对话气泡。The conversation status lives next to the
+/// title instead, see `conv_status_indicator`.
+fn conv_avatar(
+    is_active: bool,
+    kind: &chat::TeamChatKind,
+    roster: &[chat::TeamMember],
+) -> AnyElement {
+    if let chat::TeamChatKind::Direct { member } = kind {
+        if let Some(member) = chat::member_of(roster, member) {
+            return ui::avatar(
+                member.initial(),
+                20.,
+                member.hue,
+                theme::SURFACE,
+            )
+            .into_any_element();
+        }
+    }
     let box_bg = if is_active {
         theme::BRAND_600
     } else {
@@ -169,6 +585,11 @@ fn conv_avatar(is_active: bool) -> impl IntoElement {
     } else {
         theme::INK_3
     };
+    let glyph = if kind.is_group() {
+        IconName::Users
+    } else {
+        IconName::MessageSquare
+    };
 
     div()
         .flex_shrink_0()
@@ -182,8 +603,9 @@ fn conv_avatar(is_active: bool) -> impl IntoElement {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(ui::icon(IconName::MessageSquare, 11., icon_hex)),
+                .child(ui::icon(glyph, 11., icon_hex)),
         )
+        .into_any_element()
 }
 
 /// Status icon drawn to the right of the chat title: a spinning loader while a
@@ -212,7 +634,543 @@ fn conv_status_indicator(responding: bool, unread: bool) -> impl IntoElement {
         })
 }
 
-fn project_sidebar(app: &mut App, cx: &mut Context<App>) -> AnyElement {
+/// 置顶 marker of a chat row, drawn right after the title: a pin marks a chat
+/// kept at the top of its project group. The 待办 marker is a text tag instead,
+/// see `conversation_row`.
+fn conv_flag_icon(icon: IconName, hex: u32) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(ui::icon(icon, 11., hex))
+}
+
+/// 一条会话行：头像 + 标题（右侧是时间或「待确认」）。列表只有标题这一行，不再
+/// 显示最后一条消息的摘要，行高省下来能多看几条；行尾仍是删除按钮，右键菜单是
+/// 置顶 / 待办 / 归档。已归档的对话不在这个列表里，见
+/// `project_menu_archived_row`。
+fn conversation_row(
+    conv: &ConvSnapshot,
+    roster: &[chat::TeamMember],
+    is_active: bool,
+    nested: bool,
+    row_index: usize,
+    now: u64,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let conv_id = conv.id.clone();
+    let delete_conv_id = conv.id.clone();
+    let menu_conv_id = conv.id.clone();
+    let time = chat::format_relative(conv.updated_at, now);
+    let title_color = if is_active {
+        theme::BRAND_600
+    } else {
+        theme::INK
+    };
+
+    ui::h_flex()
+        .id(("conv-row", row_index))
+        .flex_shrink_0()
+        .mx(px(6.))
+        // 子项目里的对话比总项目的对话再往里缩一级，视觉上挂在子项目下面。
+        .when(nested, |s| s.ml(px(26.)))
+        .px(px(8.))
+        .py(px(7.))
+        .gap(px(8.))
+        .items_center()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .when(is_active, |s| s.bg(c(theme::BRAND_50)))
+        .when(!is_active, |s| s.hover(|h| h.bg(c(theme::SURFACE))))
+        .child(conv_avatar(is_active, &conv.kind, roster))
+        .child(
+            ui::h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(5.))
+                .items_center()
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(ui::tb(
+                            conv.title.clone(),
+                            CONV_TITLE_FONT,
+                            title_color,
+                            if is_active {
+                                ui::ui_semibold()
+                            } else {
+                                ui::ui_medium()
+                            },
+                        )),
+                )
+                // 置顶 / 待办 markers, right after the title and ahead
+                // of the status icon.
+                .when(conv.pinned, |s| {
+                    s.child(conv_flag_icon(IconName::Pin, theme::INK_3))
+                })
+                // 待办是一枚琥珀色文字标签（不是图标）：手动标记过、或者在对话里
+                // 创建了需求 / 待办时自动点亮。
+                .when(conv.todo, |s| {
+                    s.child(ui::pill(
+                        crate::ui::i18n::tr("待办", "To-do"),
+                        theme::AMBER_50,
+                        theme::AMBER_INK,
+                    ))
+                })
+                .when(conv.responding || conv.unread, |s| {
+                    s.child(conv_status_indicator(conv.responding, conv.unread))
+                })
+                .child(div().flex_1())
+                .when(conv.pending, |s| {
+                    s.child(ui::pill(
+                        crate::ui::i18n::tr("待确认", "Pending"),
+                        theme::AMBER_50,
+                        theme::AMBER_INK,
+                    ))
+                })
+                .when(!conv.pending, |s| s.child(ui::t(time, 10., theme::INK_4))),
+        )
+        // Delete this conversation (always visible, dimmed until the pointer is
+        // over the button or the row is hovered).
+        .child(
+            div()
+                .id(("conv-delete", row_index))
+                // 只挡点击不挡滚轮：`occlude()` 用的是 BlockMouse，会让它后面的滚动
+                // 容器收不到滚轮事件（鼠标停在这一行时列表就滑不动了）。
+                .block_mouse_except_scroll()
+                .size(px(20.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .opacity(0.5)
+                .hover(|s| s.opacity(1.).bg(c(theme::RED_50)))
+                .child(ui::icon(IconName::Trash, 11., theme::INK_4))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.request_delete_conversation(&delete_conv_id, cx);
+                })),
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.dev_tab = DevTab::Workbench;
+            this.activity = Activity::Chat;
+            this.select_conversation(&conv_id, window, cx);
+        }))
+        // Right-click: 置顶 / 标记为待办 / 归档.
+        .context_menu(conversation_context_menu(
+            cx.entity(),
+            menu_conv_id,
+            conv.pinned,
+            conv.todo,
+            false,
+        ))
+        .into_any_element()
+}
+
+/// Right-click menu of a chat row: 置顶 (pin to the top of its project group),
+/// 标记为待办 (a marker shown next to the title) and 归档 (hide it from the list,
+/// keeping the record; it lives on in the project menu's 「已归档」 section).
+/// 已归档的行（项目菜单里那些）只有「取消归档」一项。
+fn conversation_context_menu(
+    app: Entity<App>,
+    conversation_id: String,
+    pinned: bool,
+    todo: bool,
+    archived: bool,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, _| {
+        if archived {
+            let app_for_restore = app.clone();
+            let id_for_restore = conversation_id.clone();
+            return menu.item(
+                PopupMenuItem::new(crate::ui::i18n::tr("取消归档", "Unarchive"))
+                    .icon(IconName::ArchiveRestore)
+                    .on_click(move |_, _, cx| {
+                        app_for_restore.update(cx, |this, cx| {
+                            this.set_conversation_archived(&id_for_restore, false, cx);
+                        });
+                    }),
+            );
+        }
+        let app_for_pin = app.clone();
+        let app_for_todo = app.clone();
+        let app_for_archive = app.clone();
+        let id_for_pin = conversation_id.clone();
+        let id_for_todo = conversation_id.clone();
+        let id_for_archive = conversation_id.clone();
+
+        let pin_label = if pinned {
+            crate::ui::i18n::tr("取消置顶", "Unpin")
+        } else {
+            crate::ui::i18n::tr("置顶", "Pin to top")
+        };
+        let todo_label = if todo {
+            crate::ui::i18n::tr("取消待办", "Clear to-do mark")
+        } else {
+            crate::ui::i18n::tr("标记为待办", "Mark as to-do")
+        };
+
+        menu.item(
+            PopupMenuItem::new(pin_label)
+                .icon(if pinned { IconName::PinOff } else { IconName::Pin })
+                .on_click(move |_, _, cx| {
+                    app_for_pin.update(cx, |this, cx| {
+                        this.toggle_conversation_pinned(&id_for_pin, cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(todo_label)
+                .icon(IconName::ListTodo)
+                .on_click(move |_, _, cx| {
+                    app_for_todo.update(cx, |this, cx| {
+                        this.toggle_conversation_todo(&id_for_todo, cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(crate::ui::i18n::tr("归档", "Archive"))
+                .icon(IconName::Archive)
+                .on_click(move |_, _, cx| {
+                    app_for_archive.update(cx, |this, cx| {
+                        this.set_conversation_archived(&id_for_archive, true, cx);
+                    });
+                }),
+        )
+    }
+}
+
+// -------------------------------------------------------------------------
+// 文档 / 产物图标
+// -------------------------------------------------------------------------
+
+/// Icon of a previewable document, chosen from its extension. 浏览器面板的文档 /
+/// 产物列表与对话页状态面板的「产物」标签共用同一套图标。
+pub(crate) fn doc_icon(name: &str) -> IconName {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "xlsx" | "xls" | "xlsb" | "xlsm" | "ods" | "csv" => IconName::FileSpreadsheet,
+        "pdf" | "docx" | "doc" | "pptx" | "ppt" | "md" | "txt" | "rtf" => IconName::FileText,
+        _ => IconName::File,
+    }
+}
+
+/// 文件树侧栏（IDE 视图）：模式开关 / 工作区文件树 / AI 已修改 / 设置。
+fn ide_sidebar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
+    let header = sidebar_header(app, cx);
+    let folder = crate::views::workbench::explorer_folder_row(app);
+    let tree = crate::views::workbench::tree_body(app, window, cx, true);
+    let note = crate::views::workbench::explorer_note(app);
+    let settings = sidebar_settings_row(app, cx);
+    v_flex()
+        .size_full()
+        .min_w_0()
+        .bg(c(theme::SURFACE_SOFT))
+        .child(header)
+        .child(folder)
+        .child(tree)
+        .child(note)
+        .child(settings)
+        .into_any_element()
+}
+
+/// IDE 工作台：中间代码编辑区（底部贴状态栏）+ 右侧对话列（可隐藏）。
+fn ide_workbench(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
+    let center = crate::views::workbench::ide_center(app, window, cx);
+    if !app.ide_chat_col_open {
+        return center;
+    }
+    // 右侧对话列的宽度：拖出来的结果优先，否则用 prefs 里记的（默认 292）。
+    let chat_w = ui::split::panel_width(
+        &app.workbench_split,
+        1,
+        app.prefs
+            .ai_panel_width
+            .clamp(CHAT_COL_MIN_W, CHAT_COL_MAX_W),
+        cx,
+    );
+    if !ui::split::is_resizing(&app.workbench_split, cx)
+        && (chat_w - app.prefs.ai_panel_width).abs() > 0.5
+    {
+        app.prefs.ai_panel_width = chat_w;
+        let _ = crate::core::prefs::save_prefs(&app.prefs);
+    }
+    let chat = ide_chat_column(app, window, cx);
+    h_resizable("ide-workbench")
+        .with_state(&app.workbench_split)
+        .child(resizable_panel().child(center))
+        .child(
+            resizable_panel()
+                .size(px(chat_w))
+                .size_range(px(CHAT_COL_MIN_W)..px(CHAT_COL_MAX_W))
+                .fixed()
+                .child(chat),
+        )
+        .into_any_element()
+}
+
+/// IDE 右侧的对话列：标题条（对话列表开关 / 整列隐藏）+ 对话列表（可收起）+
+/// 当前对话。对话列表收起来后只剩一条「对话列表」窄条。
+fn ide_chat_column(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
+    let list_open = app.ide_chat_list_open;
+    let header = ui::h_flex()
+        .h(px(40.))
+        .w_full()
+        .flex_shrink_0()
+        .pl(px(12.))
+        .pr(px(8.))
+        .gap(px(7.))
+        .items_center()
+        .border_b_1()
+        .border_color(c(theme::LINE))
+        .child(ui::icon(IconName::MessageSquare, 12., theme::BRAND_600))
+        .child(ui::tb(
+            crate::ui::i18n::tr("对话", "Chat"),
+            12.5,
+            theme::INK,
+            ui::ui_semibold(),
+        ))
+        .child(div().flex_1())
+        .child(
+            ui::icon_btn(
+                "ide-chat-list-toggle",
+                IconName::List,
+                if list_open {
+                    theme::BRAND_600
+                } else {
+                    theme::INK_3
+                },
+                if list_open {
+                    theme::BRAND_50
+                } else {
+                    theme::SURFACE_SOFT
+                },
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.ide_chat_list_open = !this.ide_chat_list_open;
+                cx.notify();
+            })),
+        )
+        .child(
+            ui::icon_btn(
+                "ide-chat-close",
+                IconName::X,
+                theme::INK_3,
+                theme::SURFACE_SOFT,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.ide_chat_col_open = false;
+                cx.notify();
+            })),
+        );
+
+    let mut column = v_flex()
+        .size_full()
+        .min_w_0()
+        .bg(c(theme::SURFACE))
+        .border_l_1()
+        .border_color(c(theme::LINE))
+        .child(header);
+    if list_open {
+        column = column.child(
+            div()
+                .h(px(212.))
+                .w_full()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .border_b_1()
+                .border_color(c(theme::LINE))
+                .child(project_sidebar_body(app, window, cx)),
+        );
+    } else {
+        column = column.child(
+            ui::h_flex()
+                .id("ide-chat-list-collapsed")
+                .h(px(30.))
+                .w_full()
+                .flex_shrink_0()
+                .px(px(12.))
+                .gap(px(6.))
+                .items_center()
+                .cursor_pointer()
+                .border_b_1()
+                .border_color(c(theme::LINE))
+                .text_size(px(11.5))
+                .text_color(c(theme::INK_3))
+                .hover(|h| h.bg(c(theme::SURFACE_SOFT)))
+                .child(ui::icon(IconName::List, 11., theme::INK_4))
+                .child(crate::ui::i18n::tr("对话列表", "Chat list"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ide_chat_list_open = true;
+                    cx.notify();
+                })),
+        );
+    }
+    column
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(chat_page(app, window, cx)),
+        )
+        .into_any_element()
+}
+
+/// 跳转按钮（右上角）：代码页是「AI↗」，AI 页是「CODE↗」，两边同一套样式。
+pub(crate) fn jump_button(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    cx: &mut Context<App>,
+    action: Box<dyn Fn(&mut App, &mut Window, &mut Context<App>)>,
+) -> AnyElement {
+    ui::h_flex()
+        .id(id)
+        .h(px(26.))
+        .px(px(10.))
+        .gap(px(4.))
+        .items_center()
+        .flex_shrink_0()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .bg(c(theme::BRAND_50))
+        .border_1()
+        .border_color(c(theme::BRAND_50))
+        .text_size(px(12.))
+        .font_weight(ui::ui_semibold())
+        .text_color(c(theme::BRAND_600))
+        .hover(|h| h.bg(c(theme::BRAND_600)).text_color(c(theme::SURFACE)))
+        .child(ui::icon(icon, 12., theme::BRAND_600))
+        .child(label)
+        .child(div().text_size(px(13.)).line_height(relative(1.)).child("↗"))
+        .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
+        .into_any_element()
+}
+
+/// 代码页右上角的「AI↗」：回 AI 页。
+fn ai_jump_button(cx: &mut Context<App>) -> AnyElement {
+    jump_button(
+        "jump-ai",
+        IconName::Sparkles,
+        "AI",
+        cx,
+        Box::new(|this, window, cx| this.go_ai_page(window, cx)),
+    )
+}
+
+/// 状态栏上方的分支下拉菜单：列本地分支（当前分支打勾），点一条切过去。
+fn branch_menu(app: &App, cx: &mut Context<App>) -> AnyElement {
+    let current = app
+        .git
+        .status
+        .branch
+        .clone()
+        .unwrap_or_else(|| app.prefs.default_branch.clone());
+    let mut menu = v_flex()
+        .id("branch-menu")
+        .w(px(232.))
+        .p(px(6.))
+        .rounded(px(11.))
+        .bg(c(theme::SURFACE))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .shadow_md()
+        .gap(px(2.))
+        .occlude()
+        .child(
+            div().px(px(8.)).py(px(4.)).child(ui::t(
+                crate::ui::i18n::tr("切换分支", "Switch branch"),
+                11.,
+                theme::INK_4,
+            )),
+        );
+    if app.git_branches.is_empty() {
+        menu = menu.child(
+            div().px(px(8.)).py(px(6.)).child(ui::t(
+                crate::ui::i18n::tr("没有可切换的本地分支", "No local branches"),
+                11.5,
+                theme::INK_4,
+            )),
+        );
+    }
+    for (index, name) in app.git_branches.clone().into_iter().enumerate() {
+        let active = name == current;
+        menu = menu.child(
+            ui::h_flex()
+                .id(("branch-row", index))
+                .h(px(30.))
+                .px(px(8.))
+                .gap(px(7.))
+                .items_center()
+                .flex_shrink_0()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .when(active, |s| s.bg(c(theme::BRAND_50)))
+                .when(!active, |s| s.hover(|h| h.bg(c(theme::SURFACE_SOFT))))
+                .child(div().w(px(12.)).flex_shrink_0().when(active, |s| {
+                    s.child(ui::icon(IconName::Check, 11., theme::BRAND_600))
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(12.))
+                        .font_weight(if active {
+                            ui::ui_semibold()
+                        } else {
+                            ui::ui_regular()
+                        })
+                        .text_color(c(if active {
+                            theme::BRAND_600
+                        } else {
+                            theme::INK_2
+                        }))
+                        .child(name.clone()),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.git_switch_branch(&name, window, cx);
+                })),
+        );
+    }
+    menu.into_any_element()
+}
+
+fn project_sidebar(
+    app: &mut App,
+    window: &mut Window,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let header = sidebar_header(app, cx);
+    let body = project_sidebar_body(app, window, cx);
+    let settings = sidebar_settings_row(app, cx);
+
+    // Width comes from the surrounding resizable panel (drag handle), not from
+    // the sidebar itself.
+    v_flex()
+        .size_full()
+        .min_w_0()
+        .bg(c(theme::SURFACE_SOFT))
+        .child(header)
+        .child(body)
+        .child(settings)
+        .into_any_element()
+}
+
+/// Middle section of the sidebar: the conversation list (grouped by project).
+fn project_sidebar_body(
+    app: &mut App,
+    window: &mut Window,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let mut body = v_flex().flex_1().min_h_0().w_full();
+
     let now = chat::now_ms();
     // Conversations with a turn in flight, plus failed turns waiting for their
     // automatic retry: both count as "in progress" (spinning icon).
@@ -227,78 +1185,57 @@ fn project_sidebar(app: &mut App, cx: &mut Context<App>) -> AnyElement {
                 .map(|(id, _)| id.clone()),
         )
         .collect();
-    let projects: Vec<ProjectSnapshot> = app
+    // 顶层项目按侧栏顺序（按项目里最新对话时间倒序，见 `sidebar_projects`）；
+    // 子项目挂在各自的总项目下面，同样按最新对话时间倒序，关掉的子项目由
+    // `sub_projects` 过滤掉，不会出现在列表里。
+    let active_conv_id = app.chat.active_conversation.clone();
+    let collapsed = app.chat_collapsed.clone();
+    let expanded_groups = app.chat_expanded.clone();
+    let menu_archived_groups = app.project_menu_archived.clone();
+    let menu_open = app.project_menu.clone();
+    let top_keys: Vec<String> = app
         .chat
         .sidebar_projects()
         .iter()
-        .map(|project| ProjectSnapshot {
-            path: project.path.clone(),
-            name: project.name.clone(),
-            remote: project.remote.is_some(),
-            expanded: app.chat_expanded.contains(&project.path),
-            conversations: project
-                .sorted_conversations()
-                .into_iter()
-                .map(|conv| ConvSnapshot {
-                    id: conv.id.clone(),
-                    title: conv.title.clone(),
-                    updated_at: conv.updated_at,
-                    pending: conv.pending_confirmation_index().is_some(),
-                    responding: responding_ids.contains(&conv.id),
-                    unread: conv.unread,
-                })
-                .collect(),
-        })
+        .map(|project| project.path.clone())
         .collect();
+    let mut projects: Vec<ProjectSnapshot> = Vec::with_capacity(top_keys.len());
+    {
+        let state = SidebarState {
+            active_project: &app.active_project,
+            menu_open: menu_open.as_deref(),
+            collapsed: &collapsed,
+            expanded_groups: &expanded_groups,
+            menu_archived_groups: &menu_archived_groups,
+            responding_ids: &responding_ids,
+        };
+        for key in &top_keys {
+            let Some(project) = app.chat.projects.iter().find(|p| &p.path == key) else {
+                continue;
+            };
+            let sub_keys: Vec<String> = app
+                .chat
+                .sub_projects(key)
+                .iter()
+                .map(|sub| sub.path.clone())
+                .collect();
+            let subs: Vec<ProjectSnapshot> = sub_keys
+                .iter()
+                .filter_map(|sub_key| app.chat.projects.iter().find(|p| &p.path == sub_key))
+                .map(|sub| project_snapshot(sub, &state, Vec::new(), 0))
+                .collect();
+            let unopened = app.unopened_repo_count(key);
+            projects.push(project_snapshot(project, &state, subs, unopened));
+        }
+    }
 
-    let active_project = app.active_project.clone();
-    let active_conv_id = app.chat.active_conversation.clone();
-    let collapsed = app.chat_collapsed.clone();
-
-    let mut sidebar = v_flex()
-        .w(px(SIDEBAR_W))
-        .h_full()
-        .flex_shrink_0()
-        .bg(c(theme::SURFACE_SOFT));
-
-    let header = ui::h_flex()
-        .h(px(TOPBAR_H))
-        .w_full()
-        .flex_shrink_0()
-        .px(px(12.))
-        .gap(px(6.))
-        .items_center()
-        .border_b_1()
-        .border_color(c(theme::LINE))
-        .child(ui::icon(IconName::MessagesSquare, 14., theme::BRAND_600))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(ui::tb(
-                    crate::i18n::tr("项目与对话", "Projects & chats"),
-                    12.5,
-                    theme::INK,
-                    ui::ui_semibold(),
-                )),
-        )
-        .child(
-            ui::icon_btn(
-                "chat-open-dir",
-                IconName::FolderPlus,
-                theme::INK_3,
-                theme::LINE_SOFT,
-            )
-            .on_click(cx.listener(|this, _, window, cx| this.open_dir_modal(window, cx))),
-        );
-    sidebar = sidebar.child(header);
-    sidebar = sidebar.child(chat_search_box(app, cx));
+    body = body.child(chat_search_box(app, cx));
 
     // While a search query is present the sidebar lists the matching messages
     // instead of the project tree.
     if !app.chat_search_query.trim().is_empty() {
-        sidebar = sidebar.child(chat_search_scope_row(app, cx));
-        return sidebar.child(chat_search_results(app, cx)).into_any_element();
+        body = body.child(chat_search_scope_row(app, cx));
+        return body.child(chat_search_results(app, cx)).into_any_element();
     }
 
     let mut list = v_flex()
@@ -309,322 +1246,50 @@ fn project_sidebar(app: &mut App, cx: &mut Context<App>) -> AnyElement {
         .overflow_y_scroll()
         .py(px(6.));
 
+    // 列表顶部原来有个「通知」区（待确认 / 新回复 / 待办），现已撤掉：这三样在
+    // 会话行里都有（待确认胶囊、未读绿点、待办图标），再顶一遍是重复。这个位置
+    // 只留给系统级内容 —— 系统提醒、告警、模型认为有必要警告的事，目前还没有
+    // 这类来源，所以先整块不显示。其下按项目分组列对话，每个项目只有一份连续
+    // 列表，员工单聊、员工群聊与普通对话混排，不再分区。
+
     let mut project_counter = 0usize;
     let mut row_counter = 0usize;
     for project in projects {
-        let is_collapsed = collapsed.contains(&project.path);
-        let is_expanded = project.expanded;
-        let is_active_project = project.path == active_project;
-        let path_for_collapse = project.path.clone();
-        let path_for_toggle = project.path.clone();
-        let path_for_new = project.path.clone();
-        let path_for_name = project.path.clone();
-        let path_for_menu = project.path.clone();
-        let project_name = project.name.clone();
-        let conv_count = project.conversations.len();
-        let is_remote = project.remote;
-        let menu_open = app.project_menu.as_deref() == Some(project.path.as_str());
-        let project_index = project_counter;
+        // 总项目表头
+        list = list.child(project_group_header(app, &project, false, project_counter, cx));
         project_counter += 1;
 
-        let group_header = ui::h_flex()
-            .id(("project-header", project_index))
-            .w_full()
-            .flex_shrink_0()
-            .px(px(10.))
-            .pt(px(8.))
-            .pb(px(6.))
-            .gap(px(6.))
-            .items_center()
-            .cursor_pointer()
-            .hover(|s| s.bg(c(theme::SURFACE)))
-            .child(
-                div()
-                    .id(("project-collapse", project_index))
-                    .occlude()
-                    .size(px(16.))
-                    .rounded(px(4.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(theme::LINE_SOFT)))
-                    .child(ui::icon(
-                        if is_collapsed {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        },
-                        12.,
-                        theme::INK_4,
-                    ))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_project_group(&path_for_collapse, cx);
-                    })),
-            )
-            .child(ui::icon(
-                if is_remote {
-                    IconName::Globe
-                } else {
-                    IconName::Folder
-                },
-                13.,
-                if is_active_project {
-                    theme::BRAND_600
-                } else {
-                    theme::INK_3
-                },
-            ))
-            // Clicking the project name expands / collapses its chat list.
-            .child(
-                div()
-                    .id(("project-name", project_index))
-                    .occlude()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .child(ui::tb(
-                        project_name,
-                        12.,
-                        if is_active_project {
-                            theme::INK
-                        } else {
-                            theme::INK_2
-                        },
-                        ui::ui_medium(),
-                    ))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_project_group(&path_for_name, cx);
-                    })),
-            )
-            // Multi-level menu: project details / browse files / terminal /
-            // artifacts / delete.
-            .child(
-                div()
-                    .id(("project-more", project_index))
-                    .occlude()
-                    .size(px(20.))
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .when(menu_open, |s| s.bg(c(theme::LINE_SOFT)))
-                    .hover(|s| s.bg(c(theme::LINE_SOFT)))
-                    .child(ui::icon(IconName::EllipsisVertical, 12., theme::INK_3))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.project_menu = if this.project_menu.as_deref()
-                            == Some(path_for_menu.as_str())
-                        {
-                            None
-                        } else {
-                            Some(path_for_menu.clone())
-                        };
-                        cx.notify();
-                    })),
-            )
-            .when(is_active_project, |s| s.child(ui::dot(theme::BRAND_600)))
-            .when(is_remote, |s| {
-                s.child(ui::pill(
-                    crate::i18n::tr("远程", "Remote"),
-                    theme::BRAND_50,
-                    theme::BRAND_600,
-                ))
-            })
-            .child(ui::pill(format!("{conv_count}"), theme::LINE_SOFT, theme::INK_3))
-            .child(
-                div()
-                    .id(("project-new-conv", project_index))
-                    .occlude()
-                    .size(px(20.))
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(theme::LINE_SOFT)))
-                    .child(ui::icon(IconName::MessageSquarePlus, 12., theme::INK_3))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.new_conversation_in_project(&path_for_new, window, cx);
-                    })),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_project_group(&path_for_toggle, cx);
-            }));
-
-        // Header + dropdown menu share one positioned wrapper so the menu drops
-        // down right below the row that opened it. The menu itself is deferred:
-        // it keeps its layout next to the row but paints after the whole list,
-        // otherwise the following chat rows would draw on top of it.
-        let mut group = v_flex()
-            .relative()
-            .w_full()
-            .flex_shrink_0()
-            .child(group_header);
-        if menu_open {
-            group = group.child(deferred(project_menu_card(&project.path, cx)));
-        }
-        list = list.child(group);
-
-        if !is_collapsed {
-            if project.conversations.is_empty() {
-                list = list.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(36.))
-                        .py(px(6.))
-                        .child(ui::t(
-                            crate::i18n::tr("暂无对话", "No conversations"),
-                            11.,
-                            theme::INK_4,
-                        )),
-                );
-            }
-            // A group shows at most CONVERSATION_PREVIEW_LIMIT chats until the
-            // user expands it with the "更多" row below the list.
-            let visible = chat::visible_conversation_count(conv_count, is_expanded);
-            for conv in project.conversations.into_iter().take(visible) {
-                let is_active =
-                    active_conv_id.as_deref() == Some(conv.id.as_str()) && is_active_project;
-                let row_index = row_counter;
-                row_counter += 1;
-                let conv_id = conv.id.clone();
-                let delete_conv_id = conv.id.clone();
-                let time = chat::format_relative(conv.updated_at, now);
-
-                let title_color = if is_active {
-                    theme::BRAND_600
-                } else {
-                    theme::INK
-                };
-                // Single-line row: avatar, title (+ status icon), then the time
-                // (or the pending pill) and the delete button.
-                let row = ui::h_flex()
-                    .id(("conv-row", row_index))
-                    .flex_shrink_0()
-                    .mx(px(6.))
-                    .px(px(8.))
-                    .py(px(7.))
-                    .gap(px(8.))
-                    .items_center()
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .when(is_active, |s| s.bg(c(theme::BRAND_50)))
-                    .when(!is_active, |s| s.hover(|h| h.bg(c(theme::SURFACE))))
-                    .child(conv_avatar(is_active))
-                    .child(
-                        ui::h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(5.))
-                            .items_center()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .child(ui::tb(
-                                        conv.title.clone(),
-                                        12.,
-                                        title_color,
-                                        if is_active {
-                                            ui::ui_semibold()
-                                        } else {
-                                            ui::ui_medium()
-                                        },
-                                    )),
-                            )
-                            .when(conv.responding || conv.unread, |s| {
-                                s.child(conv_status_indicator(conv.responding, conv.unread))
-                            })
-                            .child(div().flex_1())
-                            .when(conv.pending, |s| {
-                                s.child(ui::pill(
-                                    crate::i18n::tr("待确认", "Pending"),
-                                    theme::AMBER_50,
-                                    theme::AMBER_INK,
-                                ))
-                            })
-                            .when(!conv.pending, |s| s.child(ui::t(time, 10., theme::INK_4))),
-                    )
-                    // Delete this conversation (always visible, dimmed until
-                    // the pointer is over the button or the row is hovered).
-                    .child(
-                        div()
-                            .id(("conv-delete", row_index))
-                            .occlude()
-                            .size(px(20.))
-                            .rounded(px(5.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .opacity(0.5)
-                            .hover(|s| s.opacity(1.).bg(c(theme::RED_50)))
-                            .child(ui::icon(IconName::Trash, 11., theme::INK_4))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.request_delete_conversation(&delete_conv_id, cx);
-                            })),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.dev_tab = DevTab::Workbench;
-                        this.activity = Activity::Chat;
-                        this.select_conversation(&conv_id, window, cx);
-                    }));
+        if !project.collapsed {
+            for row in project_conversation_rows(
+                &project,
+                false,
+                active_conv_id.as_deref(),
+                now,
+                &mut row_counter,
+                cx,
+            ) {
                 list = list.child(row);
             }
-
-            // Groups longer than the preview limit get a "更多 / 收起" row
-            // under their list: expand to see every chat, collapse back to
-            // the newest few.
-            if conv_count > chat::CONVERSATION_PREVIEW_LIMIT {
-                let hidden = conv_count - chat::CONVERSATION_PREVIEW_LIMIT;
-                let path_for_expand = project.path.clone();
-                let label = if is_expanded {
-                    crate::trf!("收起", "Show less")
-                } else {
-                    crate::trf!("更多 {hidden} 条", "{hidden} more", hidden = hidden)
-                };
-                let more_row = ui::h_flex()
-                    .id(("conv-more", project_index))
-                    .flex_shrink_0()
-                    .mx(px(6.))
-                    .pl(px(36.))
-                    .pr(px(8.))
-                    .py(px(5.))
-                    .gap(px(5.))
-                    .items_center()
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .hover(|h| h.bg(c(theme::SURFACE)))
-                    .child(ui::icon(
-                        if is_expanded {
-                            IconName::ChevronUp
-                        } else {
-                            IconName::ChevronDown
-                        },
-                        11.,
-                        theme::INK_4,
-                    ))
-                    .child(ui::tb(label, 11., theme::INK_3, ui::ui_medium()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.set_conversation_group_expanded(
-                            &path_for_expand,
-                            !is_expanded,
-                            cx,
-                        );
-                    }));
-                list = list.child(more_row);
+            // 子项目缩进列在总项目分组的对话下面：折叠总项目时一起收起。
+            for sub in &project.subs {
+                list = list.child(project_group_header(app, sub, true, project_counter, cx));
+                project_counter += 1;
+                if !sub.collapsed {
+                    for row in project_conversation_rows(
+                        sub,
+                        true,
+                        active_conv_id.as_deref(),
+                        now,
+                        &mut row_counter,
+                        cx,
+                    ) {
+                        list = list.child(row);
+                    }
+                }
+            }
+            // 工作区里还有没打开的仓库：分组末尾给一个「打开子项目」入口。
+            if project.unopened_repos > 0 {
+                list = list.child(open_subproject_row(&project.path, cx));
             }
         }
         list = list.child(
@@ -638,7 +1303,7 @@ fn project_sidebar(app: &mut App, cx: &mut Context<App>) -> AnyElement {
 
     list = list.child(
         div().px(px(12.)).py(px(8.)).child(ui::t(
-            crate::i18n::tr(
+            crate::ui::i18n::tr(
                 "打开的工作目录会自动创建为项目；不同目录对应不同项目，对话记录按项目分组保存。",
                 "Opened directories become projects automatically; each directory is a separate project and chats are grouped by project.",
             ),
@@ -647,7 +1312,379 @@ fn project_sidebar(app: &mut App, cx: &mut Context<App>) -> AnyElement {
         )),
     );
 
-    sidebar.child(list).into_any_element()
+    body.child(list).into_any_element()
+}
+
+/// 侧栏里一个项目分组的表头：顶层项目（`nested == false`）或缩进挂在总项目
+/// 下的子项目（`nested == true`），连同它的 ⋮ 下拉菜单。
+fn project_group_header(
+    app: &App,
+    project: &ProjectSnapshot,
+    nested: bool,
+    index: usize,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let path_for_collapse = project.path.clone();
+    let path_for_toggle = project.path.clone();
+    let path_for_new = project.path.clone();
+    let path_for_group = project.path.clone();
+    let path_for_name = project.path.clone();
+    let path_for_menu = project.path.clone();
+    let project_name = project.name.clone();
+    let project_color = project.color;
+    let conv_count = project.conversations.len();
+    let is_remote = project.remote;
+    let menu_open = project.menu_open;
+    let is_collapsed = project.collapsed;
+    let is_active_project = project.active;
+
+    let mut header = ui::h_flex()
+        .id(("project-header", index))
+        .w_full()
+        .flex_shrink_0()
+        .px(px(10.))
+        .pt(px(8.))
+        .pb(px(6.))
+        .gap(px(if nested { 5. } else { 6. }))
+        .items_center()
+        .cursor_pointer()
+        // 子项目比总项目往里缩一级，挂在总项目的对话列表下面。
+        .when(nested, |s| s.ml(px(20.)).pr(px(6.)))
+        .hover(|s| s.bg(c(theme::SURFACE)))
+        .child(
+            div()
+                .id(("project-collapse", index))
+                // 只挡点击不挡滚轮：`occlude()` 会让后面的滚动容器收不到滚轮。
+                .block_mouse_except_scroll()
+                .size(px(16.))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .hover(|s| s.bg(c(theme::LINE_SOFT)))
+                .child(ui::icon(
+                    if is_collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    },
+                    12.,
+                    theme::INK_4,
+                ))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_project_group(&path_for_collapse, cx);
+                })),
+        )
+        .child(ui::icon(
+            if is_remote {
+                IconName::Globe
+            } else if nested {
+                // 子项目就是一个仓库，用分支图标和总项目（文件夹）区分开。
+                IconName::GitBranch
+            } else {
+                IconName::Folder
+            },
+            13.,
+            if is_active_project {
+                theme::BRAND_600
+            } else {
+                theme::INK_3
+            },
+        ))
+        // Clicking the project name expands / collapses its chat list.
+        .child(
+            div()
+                .id(("project-name", index))
+                // 只挡点击不挡滚轮，否则鼠标停在项目名上时整个列表滑不动。
+                .block_mouse_except_scroll()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(relative(1.35))
+                        // 项目名称按项目配色上色（用户自定义或按项目自动配），
+                        // 侧栏里几组对话一眼就能分清是哪个项目的。
+                        .text_color(theme::project_ink(project_color))
+                        .font_weight(ui::ui_medium())
+                        .child(project_name),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_project_group(&path_for_name, cx);
+                })),
+        );
+
+    // 子项目跟在名字后面的小标记：总项目下的子项目一眼能认出来。
+    if nested {
+        header = header.child(ui::pill(
+            crate::ui::i18n::tr("子项目", "Sub-project"),
+            theme::LINE_SOFT,
+            theme::INK_3,
+        ));
+    }
+
+    // Multi-level menu: project details / browse files / terminal /
+    // artifacts / delete (子项目是「关闭子项目」).
+    header = header
+        .child(
+            div()
+                .id(("project-more", index))
+                .block_mouse_except_scroll()
+                .size(px(20.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .when(menu_open, |s| s.bg(c(theme::LINE_SOFT)))
+                .hover(|s| s.bg(c(theme::LINE_SOFT)))
+                .child(ui::icon(IconName::EllipsisVertical, 12., theme::INK_3))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.chat_more_menu_open = false;
+                    this.toggle_project_menu(&path_for_menu, cx);
+                })),
+        )
+        .when(is_active_project, |s| s.child(ui::dot(theme::BRAND_600)))
+        .when(is_remote && !nested, |s| {
+            s.child(ui::pill(
+                crate::ui::i18n::tr("远程", "Remote"),
+                theme::BRAND_50,
+                theme::BRAND_600,
+            ))
+        })
+        .child(ui::pill(format!("{conv_count}"), theme::LINE_SOFT, theme::INK_3))
+        .child(
+            div()
+                .id(("project-new-conv", index))
+                .block_mouse_except_scroll()
+                .size(px(20.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .hover(|s| s.bg(c(theme::LINE_SOFT)))
+                .child(ui::icon(IconName::MessageSquarePlus, 12., theme::INK_3))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.new_conversation_in_project(&path_for_new, window, cx);
+                })),
+        );
+
+    // 拉群协作：总项目才在表头放这个按钮；子项目在 ⋮ 菜单里也能拉到群聊。
+    if !nested {
+        header = header.child(
+            div()
+                .id(("project-new-group", index))
+                .block_mouse_except_scroll()
+                .size(px(20.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .hover(|s| s.bg(c(theme::LINE_SOFT)))
+                .child(ui::icon(IconName::Users, 12., theme::INK_3))
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    cx.stop_propagation();
+                    let path = path_for_group.clone();
+                    let enabled: Vec<String> = this
+                        .chat
+                        .project_index(&path)
+                        .and_then(|index| this.chat.projects.get(index))
+                        .map(|project| {
+                            project
+                                .team
+                                .active_members()
+                                .into_iter()
+                                .map(|member| member.id.to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    this.open_group_modal(&path, &enabled, cx);
+                })),
+        );
+    }
+
+    let header = header.on_click(cx.listener(move |this, _, _, cx| {
+        this.toggle_project_group(&path_for_toggle, cx);
+    }));
+
+    // Header + dropdown menu share one positioned wrapper so the menu drops
+    // down right below the row that opened it. The menu itself is deferred:
+    // it keeps its layout next to the row but paints after the whole list,
+    // otherwise the following chat rows would draw on top of it.
+    let mut group = v_flex()
+        .relative()
+        .w_full()
+        .flex_shrink_0()
+        .child(header);
+    if menu_open {
+        group = group.child(deferred(project_menu_card(
+            app,
+            project,
+            nested,
+            cx,
+        )));
+    }
+    group.into_any_element()
+}
+
+/// 一个项目分组里的对话行：空态「暂无对话」、预览上限内的对话、「更多 N 条 /
+/// 收起」。已归档的对话不在这里（它们只在项目名称菜单的「已归档」里看，见
+/// `project_menu_archived_section`）。子项目（`nested`）整体比总项目往里缩一级。
+fn project_conversation_rows(
+    project: &ProjectSnapshot,
+    nested: bool,
+    active_conv_id: Option<&str>,
+    now: u64,
+    row_counter: &mut usize,
+    cx: &mut Context<App>,
+) -> Vec<AnyElement> {
+    let mut rows: Vec<AnyElement> = Vec::new();
+    let conv_count = project.conversations.len();
+    let indent = if nested { 56. } else { 36. };
+    // 一个项目就是一份连续列表：员工单聊、员工群聊与普通对话混排在一起
+    // （顺序取自 `sorted_conversations`：置顶优先，其余按最近更新倒序）。
+    let roster = project.roster.clone();
+    if conv_count == 0 {
+        rows.push(
+            div()
+                .flex_shrink_0()
+                .pl(px(indent))
+                .pr(px(8.))
+                .py(px(6.))
+                .child(ui::t(
+                    crate::ui::i18n::tr("暂无对话", "No conversations"),
+                    11.,
+                    theme::INK_4,
+                ))
+                .into_any_element(),
+        );
+    } else {
+        // A group shows at most CONVERSATION_PREVIEW_LIMIT chats until the user
+        // expands it with the "更多" row below the list.
+        let visible = chat::visible_conversation_count(conv_count, project.expanded);
+        for conv in project.conversations.iter().take(visible) {
+            let is_active = active_conv_id == Some(conv.id.as_str()) && project.active;
+            let row_index = *row_counter;
+            *row_counter += 1;
+            rows.push(conversation_row(
+                conv,
+                &roster,
+                is_active,
+                nested,
+                row_index,
+                now,
+                cx,
+            ));
+        }
+        // Groups longer than the preview limit get a "更多 / 收起" row under their
+        // list: expand to see every chat, collapse back to the newest few.
+        if conv_count > chat::CONVERSATION_PREVIEW_LIMIT {
+            let hidden = conv_count - chat::CONVERSATION_PREVIEW_LIMIT;
+            let path_for_expand = project.path.clone();
+            let is_expanded = project.expanded;
+            let label = if is_expanded {
+                crate::trf!("收起", "Show less")
+            } else {
+                crate::trf!("更多 {hidden} 条", "{hidden} more", hidden = hidden)
+            };
+            rows.push(conv_fold_row(
+                format!("conv-more-{}", project.path),
+                nested,
+                is_expanded,
+                label,
+                cx,
+                move |this, cx| {
+                    this.set_conversation_group_expanded(&path_for_expand, !is_expanded, cx);
+                },
+            ));
+        }
+    }
+
+    rows
+}
+
+/// 对话列表里的折叠行（「更多 N 条 / 收起」）：与对话行同样的缩进，左边一枚
+/// chevron，右边一行文字。点一下走 `on_click`。
+fn conv_fold_row(
+    id: String,
+    nested: bool,
+    expanded: bool,
+    label: String,
+    cx: &mut Context<App>,
+    on_click: impl Fn(&mut App, &mut Context<App>) + 'static,
+) -> AnyElement {
+    ui::h_flex()
+        .id(SharedString::from(id))
+        .flex_shrink_0()
+        .mx(px(6.))
+        .when(nested, |s| s.ml(px(26.)))
+        .pl(px(if nested { 56. } else { 36. }))
+        .pr(px(8.))
+        .py(px(5.))
+        .gap(px(5.))
+        .items_center()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .hover(|h| h.bg(c(theme::SURFACE)))
+        .child(ui::icon(
+            if expanded {
+                IconName::ChevronUp
+            } else {
+                IconName::ChevronDown
+            },
+            11.,
+            theme::INK_4,
+        ))
+        .child(ui::tb(label, 11., theme::INK_3, ui::ui_medium()))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            on_click(this, cx);
+        }))
+        .into_any_element()
+}
+
+/// 总项目分组末尾的「打开子项目」入口：工作区里还有没打开的仓库时才出现，
+/// 点一下打开「打开子项目」弹窗。
+fn open_subproject_row(parent: &str, cx: &mut Context<App>) -> AnyElement {
+    let path = parent.to_string();
+    ui::h_flex()
+        .id(SharedString::from(format!("open-subproject-{parent}")))
+        .flex_shrink_0()
+        .ml(px(20.))
+        .mr(px(6.))
+        .pl(px(36.))
+        .pr(px(8.))
+        .py(px(5.))
+        .gap(px(5.))
+        .items_center()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .hover(|h| h.bg(c(theme::SURFACE)))
+        .child(ui::icon(IconName::FolderPlus, 11., theme::INK_4))
+        .child(ui::tb(
+            crate::ui::i18n::tr("打开子项目", "Open a sub-project"),
+            11.,
+            theme::INK_3,
+            ui::ui_medium(),
+        ))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.open_subproject_dialog(&path, cx);
+        }))
+        .into_any_element()
 }
 
 // -------------------------------------------------------------------------
@@ -761,14 +1798,14 @@ fn chat_search_scope_row(app: &App, cx: &mut Context<App>) -> AnyElement {
         .items_center()
         .child(search_scope_chip(
             "chat-search-scope-project",
-            crate::i18n::tr("当前项目", "This project"),
+            crate::ui::i18n::tr("当前项目", "This project"),
             project_only,
             true,
             cx,
         ))
         .child(search_scope_chip(
             "chat-search-scope-all",
-            crate::i18n::tr("全部项目", "All projects"),
+            crate::ui::i18n::tr("全部项目", "All projects"),
             !project_only,
             false,
             cx,
@@ -854,15 +1891,20 @@ fn chat_search_results(app: &App, cx: &mut Context<App>) -> AnyElement {
     for (index, hit) in hits.into_iter().enumerate() {
         let conv_id = hit.conversation_id.clone();
         let is_active = active_conv.as_deref() == Some(hit.conversation_id.as_str());
+        // 子项目里的命中带上总项目，和侧栏的分组一致（「总项目 › 子项目」）。
+        let project_label = match app.chat.parent_name_of(&hit.project_path) {
+            Some(parent) => format!("{parent} › {}", hit.project_name),
+            None => hit.project_name.clone(),
+        };
         let meta = if hit.count > 1 {
             crate::trf!(
                 "{project} · {count} 处",
                 "{project} · {count} matches",
-                project = hit.project_name,
+                project = project_label,
                 count = hit.count
             )
         } else {
-            hit.project_name.clone()
+            project_label
         };
         let row = ui::h_flex()
             .id(("chat-search-hit", index))
@@ -908,12 +1950,28 @@ fn chat_search_results(app: &App, cx: &mut Context<App>) -> AnyElement {
                     .min_w_0()
                     .gap(px(2.))
                     .child(
-                        div().w_full().min_w_0().overflow_hidden().child(ui::tb(
-                            hit.conversation_title.clone(),
-                            12.,
-                            theme::INK,
-                            ui::ui_medium(),
-                        )),
+                        ui::h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(5.))
+                            .items_center()
+                            .child(
+                                div().min_w_0().overflow_hidden().child(ui::tb(
+                                    hit.conversation_title.clone(),
+                                    12.,
+                                    theme::INK,
+                                    ui::ui_medium(),
+                                )),
+                            )
+                            // 已归档的对话不在主列表里，但搜索仍能找到它：标题后面带
+                            // 一枚灰色胶囊，免得用户以为它的记录被删了。
+                            .when(hit.archived, |s| {
+                                s.child(ui::pill(
+                                    crate::ui::i18n::tr("已归档", "Archived"),
+                                    theme::LINE_SOFT,
+                                    theme::INK_3,
+                                ))
+                            }),
                     )
                     .child(search_snippet_row(&hit.snippet, hit.snippet_range.clone()))
                     .child(ui::t(meta, 10., theme::INK_4)),
@@ -932,6 +1990,23 @@ fn chat_search_results(app: &App, cx: &mut Context<App>) -> AnyElement {
 // -------------------------------------------------------------------------
 
 fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
+    // SOLO 的对话页头右上角是「AI↗」返回 AI 页；IDE 的右侧对话列里放同一个按钮
+    // 会和顶栏重复，不放。
+    let solo_view = app.prefs.code_view == CodeView::Solo;
+    // 消息下方的「产物引用」chip 要读产物清单；清单还没扫过（首次进对话页、或刚
+    // 换过项目）就先扫一次。
+    if !app.browser_lists_loaded {
+        app.refresh_browser_lists(cx);
+    }
+    // 可运行目标：首次进入这个项目的对话时在后台扫一次（同一项目只扫一次）。
+    app.ensure_run_targets(cx);
+    // SOLO 没有顶栏，原来在顶栏里的「运行」入口（运行中胶囊 + 运行按钮）改放在
+    // 对话页右上角；IDE 的顶栏自带这两个，右侧对话列不重复。
+    let run_chip = if solo_view {
+        crate::views::run_panel::running_chip(app, cx)
+    } else {
+        None
+    };
     // Only the title is needed here; cloning the whole conversation on every
     // frame copied the entire transcript for one string.
     let active_title = app.active_conversation().map(|conv| conv.title.clone());
@@ -945,17 +2020,89 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| app.ws.folder_name.clone());
             let project_path = app.active_project.clone();
+            // 子项目：页头副标题与标记里带上总项目，写成「总项目 › 子项目」。
+            let parent_name = app.chat.parent_name_of(&app.active_project).map(str::to_string);
+            let is_sub_project = parent_name.is_some();
+            let project_label = match &parent_name {
+                Some(parent) => format!("{parent} › {project_name}"),
+                None => project_name.clone(),
+            };
             let find_open = app.chat_find_open;
-            let header = ui::h_flex()
-                .h(px(46.))
-                .w_full()
-                .flex_shrink_0()
-                .px(px(20.))
-                .gap(px(10.))
-                .items_center()
-                .border_b_1()
-                .border_color(c(theme::LINE))
-                .child(
+            let info_open = app.chat_info_open;
+            // 飞书 / 企微式页头：对端头像 + 名称 + 一行副标题（员工的角色 / 群里
+            // 都有谁 / 项目名），右侧是「角色详情 / 群信息」与搜索、代码工作台。
+            let conversation = app.active_conversation();
+            let kind = conversation
+                .map(|conv| conv.kind.clone())
+                .unwrap_or(chat::TeamChatKind::Agent);
+            // 群聊形态：员工群聊，或者点名的「拉群协作」（主 agent + 点名的员工）。
+            let group_like = conversation.is_some_and(|conv| conv.is_group_like());
+            let picked: Vec<String> = conversation
+                .map(|conv| conv.team_pick())
+                .unwrap_or_default();
+            let roster: Vec<chat::TeamMember> = app
+                .chat
+                .active_conversation
+                .clone()
+                .map(|id| app.roster_of_conversation(&id).to_vec())
+                .unwrap_or_default();
+            // 群聊的人数（页头上「群聊 · N 人」标记）。
+            let group_count = conversation
+                .map(|conv| conv.group_member_count())
+                .unwrap_or(0);
+            // 群里都有谁（页头副标题与「群信息」面板都用它）。
+            let member_ids: Vec<String> = match &kind {
+                chat::TeamChatKind::Group { members } => members.clone(),
+                _ => picked.clone(),
+            };
+            let names: Vec<String> = member_ids
+                .iter()
+                .filter_map(|id| chat::resolve_member(&roster, id))
+                .map(|member| member.name().to_string())
+                .collect();
+            let group_avatar = || {
+                div()
+                    .size(px(28.))
+                    .rounded(px(8.))
+                    .bg(c(theme::VIOLET_50))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(ui::icon(IconName::Users, 14., theme::VIOLET))
+                    .into_any_element()
+            };
+            let (avatar, name, subtitle) = match &kind {
+                chat::TeamChatKind::Direct { member } => {
+                    match chat::resolve_member(&roster, member) {
+                        Some(member) => (
+                            ui::avatar(member.initial(), 28., member.hue, theme::SURFACE)
+                                .into_any_element(),
+                            member.name().to_string(),
+                            format!("{} · {project_label}", member.role()),
+                        ),
+                        None => (
+                            ui::avatar("a", 28., theme::BRAND, theme::SURFACE).into_any_element(),
+                            title.clone(),
+                            project_label.clone(),
+                        ),
+                    }
+                }
+                chat::TeamChatKind::Group { .. } => (
+                    group_avatar(),
+                    // 群聊的标题就是生成出来的聊天名（模型起的名字），人数看
+                    // 标题旁边的「协作」「N 人」两个标记。
+                    title.clone(),
+                    format!("{} · {project_label}", names.join("、")),
+                ),
+                // 拉群协作：主 agent + 点名的员工一起干活，页头按群聊展示（群聊
+                // 标记 + 人数），标题仍是模型生成的聊天名。
+                chat::TeamChatKind::Agent if group_like => (
+                    group_avatar(),
+                    title.clone(),
+                    format!("{} · {project_label}", names.join("、")),
+                ),
+                chat::TeamChatKind::Agent => (
                     div()
                         .size(px(28.))
                         .rounded(px(8.))
@@ -964,20 +2111,120 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
-                        .child(ui::icon(IconName::Sparkles, 14., theme::BRAND_600)),
-                )
+                        .child(ui::icon(IconName::Sparkles, 14., theme::BRAND_600))
+                        .into_any_element(),
+                    title.clone(),
+                    format!("{project_label} · {project_path}"),
+                ),
+            };
+            let info_label = if group_like {
+                crate::ui::i18n::tr("协作信息", "Collaboration info")
+            } else if kind.is_direct() {
+                crate::ui::i18n::tr("角色详情", "Role details")
+            } else {
+                crate::ui::i18n::tr("助手信息", "Assistant")
+            };
+            // 页头的头像就是「助手信息 / 角色详情 / 群信息」面板的入口（点一下展开 /
+            // 收起）；页头右上角原来的「助手信息」「代码工作台」两个按钮合并成了一个
+            // 「更多」下拉。
+            let avatar_hint: SharedString = format!(
+                "{} · {}",
+                info_label,
+                crate::ui::i18n::tr("点击展开", "click to open")
+            )
+            .into();
+            let avatar_toggle = div()
+                .id("chat-info-avatar")
+                .size(px(28.))
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .when(info_open, |s| s.border_1().border_color(c(theme::BRAND_600)))
+                .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(avatar_hint.clone())
+                        .build(window, cx)
+                })
+                .child(avatar)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_chat_info_panel(cx)));
+            let more_open = app.chat_more_menu_open;
+            let header = ui::h_flex()
+                .relative()
+                .h(px(46.))
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.))
+                .gap(px(10.))
+                .items_center()
+                .border_b_1()
+                .border_color(c(theme::LINE))
+                .child(avatar_toggle)
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
                         .gap(px(1.))
-                        .child(ui::tb(title, 13., theme::INK, ui::ui_semibold()))
-                        .child(div().min_w_0().overflow_hidden().child(ui::t(
-                            format!("{project_name} · {project_path}"),
-                            10.5,
-                            theme::INK_4,
-                        ))),
+                        .child(
+                            ui::h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap(px(5.))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(ui::tb(
+                                            name,
+                                            13.,
+                                            theme::INK,
+                                            ui::ui_semibold(),
+                                        )),
+                                )
+                                // 这条对话跑在总项目下的某个子项目里：标题旁标一下。
+                                .when(is_sub_project, |s| {
+                                    s.child(ui::pill(
+                                        crate::ui::i18n::tr("子项目", "Sub-project"),
+                                        theme::LINE_SOFT,
+                                        theme::INK_3,
+                                    ))
+                                })
+                                .when(group_count > 0, |s| {
+                                    s.child(ui::pill(
+                                        crate::ui::i18n::tr("协作", "Collab"),
+                                        theme::VIOLET_50,
+                                        theme::VIOLET,
+                                    ))
+                                })
+                                .when(group_count > 0, |s| {
+                                    s.child(ui::pill(
+                                        crate::trf!("{} 人", "{} people", group_count),
+                                        theme::LINE_SOFT,
+                                        theme::INK_3,
+                                    ))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(ui::t(subtitle, 10.5, theme::INK_4)),
+                        ),
                 )
+                // SOLO 的「运行」入口：运行中胶囊 + 运行按钮，排在搜索前面（与 IDE
+                // 顶栏里「运行」最靠左的次序一致）。
+                .when_some(run_chip, |s, chip| s.child(chip))
+                .when(solo_view, |s| {
+                    s.child(crate::views::run_panel::top_button(app.run_menu_open, cx))
+                })
+                // SOLO 没有顶栏：预览与侧边工具（终端 / 文件 / Git / 产物）的图标也
+                // 放在页头右上角，与运行按钮并排。
+                .when(solo_view, |s| s.child(solo_tool_buttons(app, cx)))
                 .child(
                     ui::icon_btn(
                         "chat-find-toggle",
@@ -995,18 +2242,44 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                 )
                 .child(
                     ui::btn_outline(
-                        "chat-open-code",
-                        crate::i18n::tr("代码工作台", "Code workbench"),
+                        "chat-more-actions",
+                        crate::ui::i18n::tr("更多", "More"),
                     )
                     .h(px(28.))
-                    .px(px(10.))
-                    .child(ui::icon(IconName::Code, 12., theme::INK_3))
+                    .px(px(9.))
+                    .when(more_open, |s| {
+                        s.bg(c(theme::SURFACE_SOFT))
+                            .border_color(c(theme::BRAND_600))
+                    })
+                    .child(ui::icon(IconName::ChevronDown, 10., theme::INK_3))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.dev_tab = DevTab::Workbench;
-                        this.activity = Activity::Code;
+                        this.chat_more_menu_open = !this.chat_more_menu_open;
+                        this.more_menu_open = false;
+                        this.project_menu = None;
+                        this.theme_menu_open = false;
                         cx.notify();
                     })),
-                );
+                )
+                // SOLO 没有顶栏，外观按钮与「AI↗」一起放在页头右上角（IDE 的顶栏
+                // 已经有外观按钮，右侧对话列里不再重复）。
+                .when(solo_view, |s| {
+                    s.child(crate::views::theme_menu::top_button(app, cx))
+                })
+                .when(solo_view, |s| s.child(ai_jump_button(cx)));
+
+            // 下拉菜单挂在页头内部（贴着页头右上角定位），并用 `deferred` 延后绘制：
+            // 否则排在后面的消息列表会盖在菜单上。「Git」项上的数字就是这个工作区
+            // 还没提交的更改数（不是仓库就不标）。
+            let header = if more_open {
+                let git_changed = if app.git.status.is_repo {
+                    app.git.status.changed_count()
+                } else {
+                    0
+                };
+                header.child(deferred(chat_actions_menu(git_changed, cx)))
+            } else {
+                header
+            };
 
             let notice = app.dev_notice.clone();
             let mut column = v_flex()
@@ -1035,8 +2308,13 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(ui::t(note, 11.5, theme::INK_2)),
+                                .child(ui::t(note.clone(), 11.5, theme::INK_2)),
                         )
+                        .child(crate::chat::live::feedback_copy_chip(
+                            "dev-notice-copy",
+                            note,
+                            cx,
+                        ))
                         .child(
                             div()
                                 .id("chat-notice-close")
@@ -1055,17 +2333,40 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                         ),
                 );
             }
-            column
+            let column = column
                 .child(crate::views::chat::render_messages(app, false, cx))
                 .child(crate::views::chat::render_pinned_confirmation(
                     app, false, cx,
                 ))
                 .child(crate::views::chat::render_bottom(
-                    app, window, cx, false, true,
+                    app, window, cx, false,
                 ))
-                .into_any_element()
+                .into_any_element();
+            // 右侧一列：变更列表里点开的「文件预览」优先（点了文件就是想看它），
+            // 否则是「聊天信息」面板（角色详情 / 群信息）。两者共用同一列，不并排
+            // ——聊天区本来就窄，再挤两列就只剩半屏了。
+            let preview_open =
+                crate::views::git_panel::diff_preview_open() && app.git.selected.is_some();
+            if preview_open {
+                // 预览面板 + 中间的拖动把手：宽度由用户拖（`prefs.preview_panel_width`）。
+                let panel = crate::views::git_panel::diff_preview_panel(app, cx);
+                crate::views::git_panel::dock_file_preview(app, column, panel, cx)
+            } else if info_open {
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .items_start()
+                    .child(column)
+                    .child(crate::views::chat::render_peer_panel(app, cx))
+                    .into_any_element()
+            } else {
+                column
+            }
         }
         None => v_flex()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -1073,15 +2374,30 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
             .items_center()
             .justify_center()
             .gap(px(10.))
+            // 没有对话时页头整块不画，运行入口与外观按钮仍然留在右上角（与页头同一位置）。
+            .when(solo_view, |s| {
+                s.child(
+                    ui::h_flex()
+                        .absolute()
+                        .top(px(10.))
+                        .right(px(16.))
+                        .gap(px(6.))
+                        .items_center()
+                        .when_some(run_chip, |s, chip| s.child(chip))
+                        .child(crate::views::run_panel::top_button(app.run_menu_open, cx))
+                        .child(solo_tool_buttons(app, cx))
+                        .child(crate::views::theme_menu::top_button(app, cx)),
+                )
+            })
             .child(ui::icon(IconName::MessagesSquare, 32., theme::INK_4))
             .child(ui::tb(
-                crate::i18n::tr("还没有对话", "No conversations yet"),
+                crate::ui::i18n::tr("还没有对话", "No conversations yet"),
                 14.,
                 theme::INK,
                 ui::ui_medium(),
             ))
             .child(ui::t(
-                crate::i18n::tr(
+                crate::ui::i18n::tr(
                     "在左侧选择对话记录，或新建一个对话开始描述需求。",
                     "Select a conversation on the left, or create a new one to describe your request.",
                 ),
@@ -1089,7 +2405,7 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                 theme::INK_3,
             ))
             .child(
-                ui::btn_primary("chat-empty-new", crate::i18n::tr("新建对话", "New chat")).on_click(
+                ui::btn_primary("chat-empty-new", crate::ui::i18n::tr("新建对话", "New chat")).on_click(
                     cx.listener(|this, _, window, cx| this.new_conversation(window, cx)),
                 ),
             )
@@ -1107,7 +2423,7 @@ fn chat_find_bar(app: &mut App, cx: &mut Context<App>) -> AnyElement {
     let total = app.chat_find_total();
     let index = app.chat_find_index.min(total.saturating_sub(1));
     let counter = if total == 0 {
-        crate::i18n::tr("无结果", "No matches").to_string()
+        crate::ui::i18n::tr("无结果", "No matches").to_string()
     } else {
         format!("{}/{}", index + 1, total)
     };
@@ -1191,7 +2507,7 @@ fn git_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
         .border_color(c(theme::LINE))
         .child(ui::icon(IconName::Folder, 12., theme::INK_4))
         .child(ui::tb(
-            crate::i18n::tr("仓库", "Repositories"),
+            crate::ui::i18n::tr("仓库", "Repositories"),
             11.5,
             theme::INK_2,
             ui::ui_medium(),
@@ -1201,7 +2517,7 @@ fn git_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
         let (message, color) = match discover_error {
             Some(err) => (err, theme::RED_INK),
             None => (
-                crate::i18n::tr(
+                crate::ui::i18n::tr(
                     "当前工作目录下没有找到 Git 仓库（每个子文件夹可以是一个仓库）",
                     "No Git repository found under this workspace (each sub folder may be its own repository)",
                 )
@@ -1209,7 +2525,19 @@ fn git_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                 theme::INK_4,
             ),
         };
-        bar = bar.child(ui::t(message, 11., color));
+        bar = bar.child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.))
+                .items_start()
+                .child(div().min_w_0().child(ui::t(message.clone(), 11., color)))
+                .child(crate::chat::live::feedback_copy_chip(
+                    "git-discover-error-copy",
+                    message,
+                    cx,
+                )),
+        );
     }
     for (index, repo) in repos.into_iter().enumerate() {
         let is_active = repo.path == active;
@@ -1274,200 +2602,200 @@ fn git_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .child(crate::views::git_panel::render(app, window, cx)),
+                .child(crate::views::git_panel::diff_area(app, window, cx)),
         )
         .into_any_element()
 }
 
 // -------------------------------------------------------------------------
-// Right navigation rail (was the left activity bar)
+// Sidebar chrome: mode switch header, settings row
 // -------------------------------------------------------------------------
 
-fn nav_rail(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
-    let current = app.dev_tab;
-    let activity = app.activity;
-    let rail_item = |id: &'static str,
-                     icon: IconName,
-                     label: &'static str,
-                     active: bool,
-                     cx: &mut Context<App>,
-                     action: Box<dyn Fn(&mut App, &mut Window, &mut Context<App>)>| {
-        v_flex()
-            .id(id)
-            .w(px(52.))
-            .py(px(6.))
-            .rounded(px(9.))
-            .gap(px(3.))
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .when(active, |s| s.bg(c(theme::RAIL_ACTIVE)))
-            .when(!active, |s| s.hover(|h| h.bg(c(theme::RAIL_HOVER))))
-            .child(ui::icon(
-                icon,
-                17.,
-                if active { theme::SURFACE } else { theme::TERM_TEXT },
-            ))
-            .child(
-                div()
-                    .text_size(px(9.5))
-                    .line_height(relative(1.1))
-                    .font_weight(ui::ui_medium())
-                    .text_color(c(if active {
-                        theme::SURFACE
-                    } else {
-                        theme::TERM_TEXT
-                    }))
-                    .child(label),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                action(this, window, cx);
-                cx.notify();
-            }))
-    };
-
-    let mut rail = v_flex()
-        .w(px(RAIL_W))
-        .h_full()
+/// Top row of the sidebar: the mode switch sits in the top-left corner (same
+/// place in both modes). 头像按钮已去掉，这一行只放模式开关。
+fn sidebar_header(app: &mut App, cx: &mut Context<App>) -> AnyElement {
+    ui::h_flex()
+        .h(px(SIDEBAR_HEADER_H))
+        .w_full()
         .flex_shrink_0()
-        .bg(c(theme::RAIL))
+        .px(px(8.))
+        .gap(px(4.))
         .items_center()
-        .py(px(10.))
-        .gap(px(6.));
+        .child(crate::views::mode_switch::code_toggle(
+            app.prefs.code_view,
+            cx,
+        ))
+        .into_any_element()
+}
 
-    let mode_open = app.mode_menu_open;
-    rail = rail
+/// Settings entry sitting directly under the conversation list (no separate
+/// footer bar).
+fn sidebar_settings_row(app: &App, cx: &mut Context<App>) -> AnyElement {
+    let active = app.dev_tab == DevTab::Settings;
+    let fg = if active {
+        theme::BRAND_600
+    } else {
+        theme::INK_3
+    };
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(8.))
+        .pb(px(8.))
         .child(
-            div()
-                .mb(px(8.))
-                .child(crate::views::mode_switch::rail_trigger(mode_open, cx)),
-        )
-        .child(rail_item(
-            "rail-apps",
-            IconName::LayoutGrid,
-            crate::i18n::tr("应用", "Apps"),
-            current == DevTab::Workbench && activity == Activity::Apps,
-            cx,
-            Box::new(|this, _window, cx| {
-                this.dev_tab = DevTab::Workbench;
-                this.activity = Activity::Apps;
-                this.avatar_menu_open = false;
-                this.more_menu_open = false;
-                cx.notify();
-            }),
-        ))
-        .child(rail_item(
-            "rail-chat",
-            IconName::Sparkles,
-            crate::i18n::tr("对话", "Chat"),
-            current == DevTab::Workbench && activity == Activity::Chat,
-            cx,
-            Box::new(|this, window, cx| {
-                this.dev_tab = DevTab::Workbench;
-                this.activity = Activity::Chat;
-                this.avatar_menu_open = false;
-                this.more_menu_open = false;
-                this.focus_chat_input(window, cx);
-            }),
-        ))
-        .child(rail_item(
-            "rail-code",
-            IconName::Code,
-            crate::i18n::tr("代码", "Code"),
-            current == DevTab::Workbench && activity == Activity::Code,
-            cx,
-            Box::new(|this, _window, cx| {
-                this.dev_tab = DevTab::Workbench;
-                this.activity = Activity::Code;
-                this.avatar_menu_open = false;
-                this.more_menu_open = false;
-                cx.notify();
-            }),
-        ))
-        .child(rail_item(
-            "rail-git",
-            IconName::GitBranch,
-            "Git",
-            current == DevTab::Git,
-            cx,
-            Box::new(|this, window, cx| {
-                this.dev_tab = DevTab::Git;
-                this.activity = Activity::Git;
-                this.avatar_menu_open = false;
-                this.more_menu_open = false;
-                this.refresh_git(window, cx);
-            }),
-        ))
-        .child(rail_item(
-            "rail-remote",
-            IconName::Server,
-            crate::i18n::tr("远程", "Remote"),
-            current == DevTab::Remote,
-            cx,
-            Box::new(|this, _window, cx| {
-                this.dev_tab = DevTab::Remote;
-                this.activity = Activity::Remote;
-                this.avatar_menu_open = false;
-                this.more_menu_open = false;
-                cx.notify();
-            }),
-        ))
-        .child(rail_item(
-            "rail-run",
-            IconName::Play,
-            crate::i18n::tr("运行", "Run"),
-            current == DevTab::Workbench && activity == Activity::Run,
-            cx,
-            Box::new(|this, window, cx| {
-                this.dev_tab = DevTab::Workbench;
-                this.activity = Activity::Run;
-                this.avatar_menu_open = false;
-                this.more_menu_open = false;
-                this.open_preview(window, cx);
-            }),
-        ))
-        .child(div().flex_1())
-        .child(rail_item(
-            "rail-settings",
-            IconName::Settings,
-            crate::i18n::tr("设置", "Settings"),
-            current == DevTab::Settings,
-            cx,
-            Box::new(|this, _window, cx| {
-                this.dev_tab = DevTab::Settings;
-                this.avatar_menu_open = false;
-                this.more_menu_open = false;
-                cx.notify();
-            }),
-        ))
-        .child(
-            div()
-                .id("rail-avatar")
-                .size(px(30.))
-                .mt(px(2.))
-                .rounded(px(999.))
+            ui::h_flex()
+                .id("nav-settings")
+                .h(px(38.))
+                .px(px(9.))
+                .gap(px(8.))
+                .items_center()
+                .rounded(px(8.))
                 .cursor_pointer()
+                .when(active, |s| s.bg(c(theme::BRAND_50)))
+                .when(!active, |s| s.hover(|h| h.bg(c(theme::SURFACE))))
+                .child(ui::icon(IconName::Settings, 15., fg))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .line_height(relative(1.))
+                        .font_weight(ui::ui_medium())
+                        .text_color(c(fg))
+                        .child(crate::ui::i18n::tr("设置", "Settings")),
+                )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.avatar_menu_open = !this.avatar_menu_open;
+                    this.dev_tab = DevTab::Settings;
                     this.more_menu_open = false;
-                    this.project_menu = None;
                     cx.notify();
-                }))
-                .child(ui::avatar(
-                    crate::i18n::tr("陈", "C"),
-                    30.,
-                    theme::BRAND_600,
-                    theme::SURFACE,
-                )),
-        );
-
-    let _ = window;
-    rail.into_any_element()
+                })),
+        )
+        .into_any_element()
 }
 
 // -------------------------------------------------------------------------
 // Top bar
 // -------------------------------------------------------------------------
+
+/// 工具图标按钮：26×26 圆角方块，只有图标 + 悬停提示。「预览」与右侧面板的几个工具
+/// （终端 / 文件 / Git / 产物）共用这一套，顶栏和 SOLO 对话页头都用它。
+///
+/// `active` = 这个工具正开着（品牌淡底 + 品牌描边），与「运行」按钮的展开态同一套配色。
+fn tool_icon_button(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    active: bool,
+    cx: &mut Context<App>,
+    action: Box<dyn Fn(&mut App, &mut Window, &mut Context<App>)>,
+) -> AnyElement {
+    let hint: SharedString = label.into();
+    div()
+        .id(id)
+        .size(px(26.))
+        .rounded(px(7.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .bg(c(if active { 0xDBEAFE } else { theme::BRAND_50 }))
+        .when(active, |s| s.border_1().border_color(c(theme::BRAND_600)))
+        .hover(|s| s.bg(c(0xDBEAFE)))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(hint.clone()).build(window, cx)
+        })
+        .child(ui::icon(icon, 13., theme::BRAND_600))
+        .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
+        .into_any_element()
+}
+
+/// 顶栏「预览」图标按钮：紧挨着「运行」，点一下把预览开进右侧面板（再点收起）。
+/// 预览正停在右侧面板时高亮。
+fn preview_top_button(active: bool, cx: &mut Context<App>) -> AnyElement {
+    tool_icon_button(
+        "top-preview",
+        IconName::MonitorPlay,
+        crate::ui::i18n::tr("预览", "Preview"),
+        active,
+        cx,
+        Box::new(|this, window, cx| this.toggle_preview_dock(window, cx)),
+    )
+}
+
+/// SOLO 对话页头右上角的一组工具图标：预览 + 侧边面板的三个工具（终端 / 文件 /
+/// Git）+ 产物。
+///
+/// IDE 的顶栏有「预览」按钮、右侧面板的页签条自带终端 / 文件 / Git，所以这一组只在
+/// SOLO 的页头出现（有对话的页头与「还没有对话」的空态共用）。终端 / 文件 / Git 正停
+/// 在右侧面板时高亮，再点一下把面板收起；产物跳项目详情页的「产物」页签。
+fn solo_tool_buttons(app: &App, cx: &mut Context<App>) -> AnyElement {
+    let dock = app.right_dock;
+    let artifacts_active = app.dev_tab == DevTab::Project
+        && app
+            .project_detail
+            .as_ref()
+            .is_some_and(|detail| detail.tab == ProjectTab::Artifacts);
+    ui::h_flex()
+        .flex_shrink_0()
+        .gap(px(5.))
+        .items_center()
+        .child(preview_top_button(app.preview_dock_active(), cx))
+        .child(tool_icon_button(
+            "solo-dock-terminal",
+            IconName::SquareTerminal,
+            crate::ui::i18n::tr("终端", "Terminal"),
+            dock == Some(RightDockTab::Terminal),
+            cx,
+            Box::new(|this, window, cx| {
+                if this.right_dock == Some(RightDockTab::Terminal) {
+                    this.close_right_dock(cx);
+                } else {
+                    this.open_right_dock_terminal(window, cx);
+                }
+            }),
+        ))
+        .child(tool_icon_button(
+            "solo-dock-files",
+            IconName::FolderTree,
+            crate::ui::i18n::tr("文件", "Files"),
+            dock == Some(RightDockTab::Files),
+            cx,
+            Box::new(|this, _window, cx| {
+                if this.right_dock == Some(RightDockTab::Files) {
+                    this.close_right_dock(cx);
+                } else {
+                    this.open_right_dock_files(cx);
+                }
+            }),
+        ))
+        .child(tool_icon_button(
+            "solo-dock-git",
+            IconName::GitBranch,
+            crate::ui::i18n::tr("Git", "Git"),
+            dock == Some(RightDockTab::Git),
+            cx,
+            Box::new(|this, window, cx| {
+                if this.right_dock == Some(RightDockTab::Git) {
+                    this.close_right_dock(cx);
+                } else {
+                    this.open_right_dock_git(window, cx);
+                }
+            }),
+        ))
+        .child(tool_icon_button(
+            "solo-artifacts",
+            IconName::Package,
+            crate::ui::i18n::tr("产物", "Artifacts"),
+            artifacts_active,
+            cx,
+            Box::new(|this, window, cx| {
+                let path = this.active_project.clone();
+                if !path.is_empty() {
+                    this.open_project_artifacts(&path, window, cx);
+                }
+            }),
+        ))
+        .into_any_element()
+}
 
 fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
     let mut bar = ui::h_flex()
@@ -1481,29 +2809,12 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
         .border_b_1()
         .border_color(c(theme::LINE));
 
-    // Top-left titled mode switcher (same client, can return to normal mode).
-    bar = bar.child(crate::views::mode_switch::dev_trigger(
-        app.mode_menu_open,
-        cx,
-    ));
+    // The mode switcher sits in the sidebar header (top-left of the window), so
+    // the top bar starts with the workspace title / branch.
 
     match app.dev_tab {
         DevTab::Workbench => {
-            let branch = app
-                .git
-                .status
-                .branch
-                .clone()
-                .unwrap_or_else(|| app.prefs.default_branch.clone());
-            let mut branch_text = branch.clone();
-            if app.git.status.ahead > 0 {
-                branch_text.push_str(&crate::trf!(
-                    " · ↑{} 待推送",
-                    " · ↑{} to push",
-                    app.git.status.ahead
-                ));
-            }
-            let preview_attached = app.preview_attached_open && App::preview_open(cx);
+            // 分支只在代码编辑区底部的状态栏里显示（那是切换分支的入口）。
             bar = bar
                 .child(ui::tb(
                     app.ws.title.clone(),
@@ -1511,79 +2822,64 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
                     theme::INK,
                     ui::ui_semibold(),
                 ))
-                .child(
-                    div()
-                        .h(px(22.))
-                        .px(px(8.))
-                        .rounded(px(999.))
-                        .bg(c(theme::AMBER_50))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(ui::icon(IconName::GitBranch, 11., theme::AMBER_INK))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(c(theme::AMBER_INK))
-                                .child(branch_text),
-                        ),
-                )
                 .child(div().flex_1());
-            if app.activity == Activity::Chat {
-                bar = bar.child(
-                    ui::btn_soft(
-                        "top-open-dir",
-                        crate::i18n::tr("打开工作目录", "Open working directory"),
-                    )
-                    .h(px(26.))
-                    .px(px(9.))
-                    .child(ui::icon(IconName::FolderPlus, 11., theme::BRAND_600))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_dir_modal(window, cx);
-                    })),
-                );
-            }
-            if preview_attached {
-                bar = bar.child(
-                    ui::h_flex()
-                        .gap(px(5.))
-                        .items_center()
-                        .h(px(24.))
-                        .px(px(9.))
-                        .rounded(px(999.))
-                        .bg(c(theme::GREEN_50))
-                        .child(ui::dot(theme::GREEN))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(c(theme::GREEN_INK))
-                                .child(crate::i18n::tr("预览已贴边", "Preview attached")),
-                        ),
-                );
-            } else {
-                bar = bar.child(
-                    ui::btn_soft("top-start-preview", crate::i18n::tr("启动预览", "Start preview"))
-                        .h(px(26.))
-                        .px(px(9.))
-                        .child(ui::icon(IconName::Play, 11., theme::BRAND_600))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_preview(window, cx);
-                        })),
-                );
+            // 右上角的「启动预览」统一成「运行」：点开列出自动检测出的运行目标
+            // （Rust / Node / Java / 小程序预览），跑起来的显示运行中胶囊。
+            if let Some(chip) = crate::views::run_panel::running_chip(app, cx) {
+                bar = bar.child(chip);
             }
             bar = bar
+                .child(crate::views::run_panel::top_button(
+                    app.run_menu_open,
+                    cx,
+                ))
+                // 运行旁边的「预览」图标按钮：点一下把预览开进右侧面板，再点收起。
+                .child(preview_top_button(app.preview_dock_active(), cx));
+            // 顶栏「对话」按钮：开关 IDE 右侧的对话列（隐藏后编辑区占满整窗宽）。
+            let chat_col_open = app.ide_chat_col_open;
+            bar = bar
                 .child(
-                    ui::icon_btn(
-                        "top-open-window",
-                        IconName::ExternalLink,
-                        theme::INK_3,
-                        theme::SURFACE_SOFT,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_detached_preview(window, cx);
-                    })),
+                    ui::h_flex()
+                        .id("top-chat-col")
+                        .h(px(26.))
+                        .px(px(9.))
+                        .gap(px(5.))
+                        .items_center()
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(c(if chat_col_open {
+                            theme::BRAND_600
+                        } else {
+                            theme::LINE
+                        }))
+                        .bg(c(if chat_col_open {
+                            theme::BRAND_50
+                        } else {
+                            theme::SURFACE
+                        }))
+                        .text_size(px(12.))
+                        .font_weight(ui::ui_medium())
+                        .text_color(c(if chat_col_open {
+                            theme::BRAND_600
+                        } else {
+                            theme::INK_3
+                        }))
+                        .hover(|h| h.bg(c(theme::SURFACE_SOFT)))
+                        .child(ui::icon(
+                            IconName::MessageSquare,
+                            12.,
+                            if chat_col_open {
+                                theme::BRAND_600
+                            } else {
+                                theme::INK_3
+                            },
+                        ))
+                        .child(crate::ui::i18n::tr("对话", "Chat"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ide_chat_col_open = !this.ide_chat_col_open;
+                            cx.notify();
+                        })),
                 )
                 .child(
                     ui::icon_btn(
@@ -1594,8 +2890,10 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.more_menu_open = !this.more_menu_open;
-                        this.avatar_menu_open = false;
+                        this.chat_more_menu_open = false;
                         this.project_menu = None;
+                        this.branch_menu_open = false;
+                        this.theme_menu_open = false;
                         cx.notify();
                     })),
                 );
@@ -1617,7 +2915,7 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
                 .unwrap_or_default();
             bar = bar
                 .child(ui::tb(
-                    crate::i18n::tr("源代码管理", "Source Control"),
+                    crate::ui::i18n::tr("源代码管理", "Source Control"),
                     13.,
                     theme::INK,
                     ui::ui_semibold(),
@@ -1638,12 +2936,12 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
                 })
                 .child(div().flex_1())
                 .child(
-                    ui::btn_outline("git-top-pull", crate::i18n::tr("拉取", "Pull")).on_click(
+                    ui::btn_outline("git-top-pull", crate::ui::i18n::tr("拉取", "Pull")).on_click(
                         cx.listener(|this, _, window, cx| this.git_pull(window, cx)),
                     ),
                 )
                 .child(
-                    ui::btn_outline("git-top-push", crate::i18n::tr("推送", "Push")).on_click(
+                    ui::btn_outline("git-top-push", crate::ui::i18n::tr("推送", "Push")).on_click(
                         cx.listener(|this, _, window, cx| this.git_push(window, cx)),
                     ),
                 )
@@ -1656,7 +2954,9 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.more_menu_open = !this.more_menu_open;
+                        this.chat_more_menu_open = false;
                         this.project_menu = None;
+                        this.theme_menu_open = false;
                         cx.notify();
                     })),
                 );
@@ -1688,7 +2988,7 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(c(theme::GREEN_INK))
-                                    .child(crate::i18n::tr("SSH 已连接", "SSH connected")),
+                                    .child(crate::ui::i18n::tr("SSH 已连接", "SSH connected")),
                             ),
                     )
                     .child(ui::tb(name, 13., theme::INK, ui::ui_semibold()))
@@ -1697,20 +2997,20 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
                     .child(
                         ui::btn_outline(
                             "remote-disconnect-top",
-                            crate::i18n::tr("断开", "Disconnect"),
+                            crate::ui::i18n::tr("断开", "Disconnect"),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.remote_disconnect(cx))),
                     );
             } else {
                 bar = bar
                     .child(ui::tb(
-                        crate::i18n::tr("SSH 主机与远程工作区", "SSH hosts & remote workspaces"),
+                        crate::ui::i18n::tr("SSH 主机与远程工作区", "SSH hosts & remote workspaces"),
                         13.,
                         theme::INK,
                         ui::ui_semibold(),
                     ))
                     .child(ui::pill(
-                        crate::i18n::tr("SSH 已就绪", "SSH ready"),
+                        crate::ui::i18n::tr("SSH 已就绪", "SSH ready"),
                         theme::GREEN_50,
                         theme::GREEN_INK,
                     ))
@@ -1725,13 +3025,13 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
                 .unwrap_or_default();
             bar = bar
                 .child(ui::tb(
-                    crate::i18n::tr("项目详情", "Project details"),
+                    crate::ui::i18n::tr("项目详情", "Project details"),
                     13.,
                     theme::INK,
                     ui::ui_semibold(),
                 ))
                 .child(ui::pill(
-                    crate::i18n::tr("AI 团队 / 记忆 / 文件 / 产物", "AI team / memory / files / artifacts"),
+                    crate::ui::i18n::tr("AI 团队 / 记忆 / 文件 / 产物", "AI team / memory / files / artifacts"),
                     theme::BRAND_50,
                     theme::BRAND_600,
                 ))
@@ -1747,7 +3047,7 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
         DevTab::Settings => {
             bar = bar
                 .child(ui::tb(
-                    crate::i18n::tr("设置", "Settings"),
+                    crate::ui::i18n::tr("设置", "Settings"),
                     13.,
                     theme::INK,
                     ui::ui_semibold(),
@@ -1756,24 +3056,31 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
                 .child(
                     ui::btn_outline(
                         "settings-back-normal",
-                        crate::i18n::tr("切回普通模式", "Switch to Normal mode"),
+                        crate::ui::i18n::tr("返回对话", "Back to chat"),
                     )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_mode(UiMode::Normal, window, cx);
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dev_tab = DevTab::Workbench;
+                        this.activity = Activity::Chat;
+                        cx.notify();
                     })),
                 );
         }
     }
 
+    // 右上角固定一个「AI↗」：任何代码页子页都能一步回 AI 页。
     let _ = window;
-    bar.into_any_element()
+    // 外观切换按钮放在「AI↗」左边：任何代码页子页都能直接切主题。
+    bar.child(crate::views::theme_menu::top_button(app, cx))
+        .child(ai_jump_button(cx))
+        .into_any_element()
 }
 
 // -------------------------------------------------------------------------
 // Status bar
 // -------------------------------------------------------------------------
 
-fn status_bar(app: &mut App, cx: &gpui_kit::App) -> AnyElement {
+/// 状态栏（只有 IDE 的代码编辑区底部有）：dev 分支（点开可切换分支）+ 语言服务。
+pub(crate) fn status_bar(app: &mut App, cx: &mut Context<App>) -> AnyElement {
     let mut bar = ui::h_flex()
         .h(px(STATUSBAR_H))
         .w_full()
@@ -1796,18 +3103,69 @@ fn status_bar(app: &mut App, cx: &gpui_kit::App) -> AnyElement {
 
     match app.dev_tab {
         DevTab::Workbench => {
-            let preview = if app.preview_attached_open && App::preview_open(cx) {
-                crate::i18n::tr("预览 · 贴边窗口", "Preview · attached window")
+            // 有目标在跑时优先显示运行状态（它是更重要的信息），否则沿用预览状态。
+            let live_run = app.live_run_summaries();
+            let preview = if let Some(chip) = live_run.first() {
+                crate::trf!("运行中 · {}", "Running · {}", chip.label)
+            } else if app.preview_detached_open() {
+                crate::ui::i18n::tr("预览 · 独立窗口", "Preview · detached window").to_string()
+            } else if app.preview_open() {
+                crate::ui::i18n::tr("预览 · 已停靠", "Preview · docked").to_string()
             } else {
-                crate::i18n::tr("预览 · 未启动", "Preview · not started")
+                crate::ui::i18n::tr("预览 · 未启动", "Preview · not started").to_string()
             };
+            let branch_open = app.branch_menu_open;
             bar = bar
                 .child(
                     ui::h_flex()
-                        .gap(px(4.))
+                        .id("status-branch")
+                        .h(px(21.))
+                        .px(px(8.))
+                        .gap(px(5.))
                         .items_center()
-                        .child(ui::icon(IconName::GitBranch, 11., theme::INK_4))
-                        .child(branch),
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(branch_open, |s| {
+                            s.bg(c(theme::BRAND_50))
+                                .border_1()
+                                .border_color(c(theme::BRAND_600))
+                        })
+                        .when(!branch_open, |s| {
+                            s.border_1()
+                                .border_color(c(theme::LINE))
+                                .bg(c(theme::SURFACE_SOFT))
+                                .hover(|h| h.bg(c(theme::SURFACE)))
+                        })
+                        .text_color(c(if branch_open {
+                            theme::BRAND_600
+                        } else {
+                            theme::INK_2
+                        }))
+                        .font_weight(ui::ui_medium())
+                        .child(ui::icon(
+                            IconName::GitBranch,
+                            11.,
+                            if branch_open {
+                                theme::BRAND_600
+                            } else {
+                                theme::INK_3
+                            },
+                        ))
+                        .child(branch.clone())
+                        .child(ui::icon(
+                            if branch_open {
+                                IconName::ChevronUp
+                            } else {
+                                IconName::ChevronDown
+                            },
+                            10.,
+                            if branch_open {
+                                theme::BRAND_600
+                            } else {
+                                theme::INK_3
+                            },
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_branch_menu(cx))),
                 )
                 .when(app.git.status.ahead > 0, |this| {
                     this.child(
@@ -1821,29 +3179,38 @@ fn status_bar(app: &mut App, cx: &gpui_kit::App) -> AnyElement {
                         .items_center()
                         .child(ui::icon(IconName::Check, 11., theme::GREEN_INK))
                         .child(ui::t(
-                            crate::i18n::tr("无错误", "No errors"),
+                            crate::ui::i18n::tr("无错误", "No errors"),
                             11.,
                             theme::GREEN_INK,
                         )),
                 )
-                .child(ui::t(crate::i18n::tr("本地", "Local"), 11., theme::INK_3))
+                .child(ui::t(crate::ui::i18n::tr("本地", "Local"), 11., theme::INK_3))
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h(px(12.))
+                        .bg(c(theme::LINE))
+                        .flex_shrink_0(),
+                )
+                // 语言服务：窗口最底部的工具区（原来是编辑器底下单独一条）。
+                .child(crate::views::workbench::language_service_segment(app, cx))
                 .child(div().flex_1())
                 .child(ui::t(preview, 11., theme::INK_3))
                 .child(ui::t("UTF-8", 11., theme::INK_3))
                 .child(ui::t(
-                    crate::i18n::tr("空格: 2", "Spaces: 2"),
+                    crate::ui::i18n::tr("空格: 2", "Spaces: 2"),
                     11.,
                     theme::INK_3,
                 ));
         }
         DevTab::Git => {
             let remote = app.git.remote.clone().unwrap_or_else(|| {
-                crate::i18n::tr("未配置远程仓库", "Remote not configured").to_string()
+                crate::ui::i18n::tr("未配置远程仓库", "Remote not configured").to_string()
             });
             let secrets = if app.prefs.check_secrets {
-                crate::i18n::tr("未发现敏感信息", "No sensitive data found")
+                crate::ui::i18n::tr("未发现敏感信息", "No sensitive data found")
             } else {
-                crate::i18n::tr("提交前检查已关闭", "Pre-commit check disabled")
+                crate::ui::i18n::tr("提交前检查已关闭", "Pre-commit check disabled")
             };
             bar = bar
                 .child(
@@ -1865,7 +3232,7 @@ fn status_bar(app: &mut App, cx: &gpui_kit::App) -> AnyElement {
                         .items_center()
                         .child(ui::icon(IconName::Check, 11., theme::GREEN_INK))
                         .child(ui::t(
-                            crate::i18n::tr("检查通过", "Checks passed"),
+                            crate::ui::i18n::tr("检查通过", "Checks passed"),
                             11.,
                             theme::GREEN_INK,
                         )),
@@ -1882,7 +3249,7 @@ fn status_bar(app: &mut App, cx: &gpui_kit::App) -> AnyElement {
                 .session_host
                 .as_ref()
                 .map(|h| h.remote_dir.clone())
-                .unwrap_or_else(|| crate::i18n::tr("未连接", "Not connected").to_string());
+                .unwrap_or_else(|| crate::ui::i18n::tr("未连接", "Not connected").to_string());
             bar = bar
                 .when(connected, |this| {
                     this.child(ui::dot(theme::GREEN)).child(ui::t(
@@ -1893,7 +3260,7 @@ fn status_bar(app: &mut App, cx: &gpui_kit::App) -> AnyElement {
                 })
                 .when(!connected, |this| {
                     this.child(ui::t(
-                        crate::i18n::tr("远程 · 未连接", "Remote · disconnected"),
+                        crate::ui::i18n::tr("远程 · 未连接", "Remote · disconnected"),
                         11.,
                         theme::INK_3,
                     ))
@@ -1902,7 +3269,7 @@ fn status_bar(app: &mut App, cx: &gpui_kit::App) -> AnyElement {
                 .child(div().flex_1())
                 .child(ui::t("SSH config: ~/.ssh/config", 11., theme::INK_3))
                 .child(ui::t(
-                    crate::i18n::tr("远程：Linux", "Remote: Linux"),
+                    crate::ui::i18n::tr("远程：Linux", "Remote: Linux"),
                     11.,
                     theme::INK_3,
                 ));
@@ -1914,10 +3281,12 @@ fn status_bar(app: &mut App, cx: &gpui_kit::App) -> AnyElement {
                 .map(|detail| (detail.tab, detail.path.clone()))
                 .unwrap_or((ProjectTab::Team, String::new()));
             let tab_label = match tab {
-                ProjectTab::Team => crate::i18n::tr("AI 团队", "AI team"),
-                ProjectTab::Memory => crate::i18n::tr("项目记忆", "Memory"),
-                ProjectTab::Files => crate::i18n::tr("文件配置", "Files"),
-                ProjectTab::Artifacts => crate::i18n::tr("产物", "Artifacts"),
+                ProjectTab::Team => crate::ui::i18n::tr("AI 团队", "AI team"),
+                ProjectTab::Memory => crate::ui::i18n::tr("项目记忆", "Memory"),
+                ProjectTab::Items => crate::ui::i18n::tr("需求与待办", "Requirements & to-dos"),
+                ProjectTab::Capabilities => crate::ui::i18n::tr("能力", "Capabilities"),
+                ProjectTab::Files => crate::ui::i18n::tr("文件配置", "Files"),
+                ProjectTab::Artifacts => crate::ui::i18n::tr("产物", "Artifacts"),
             };
             bar = bar
                 .child(ui::t(tab_label, 11., theme::INK_3))
@@ -1931,7 +3300,7 @@ fn status_bar(app: &mut App, cx: &gpui_kit::App) -> AnyElement {
         DevTab::Settings => {
             bar = bar
                 .child(ui::t(
-                    crate::i18n::tr("v1.1.0 · 桌面端", "v1.1.0 · Desktop"),
+                    crate::ui::i18n::tr("v1.1.0 · 桌面端", "v1.1.0 · Desktop"),
                     11.,
                     theme::INK_3,
                 ))
@@ -1954,6 +3323,18 @@ fn menu_item(
     cx: &mut Context<App>,
     action: Box<dyn Fn(&mut App, &mut Window, &mut Context<App>)>,
 ) -> Stateful<Div> {
+    menu_item_with_badge(id, icon, label, None, cx, action)
+}
+
+/// 与 [`menu_item`] 同一行样式，右边多一个数字标记（Git 项用它显示更改数）。
+fn menu_item_with_badge(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    badge: Option<usize>,
+    cx: &mut Context<App>,
+    action: Box<dyn Fn(&mut App, &mut Window, &mut Context<App>)>,
+) -> Stateful<Div> {
     ui::h_flex()
         .id(id)
         .h(px(32.))
@@ -1967,27 +3348,105 @@ fn menu_item(
         .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
         .child(ui::icon(icon, 14., theme::INK_3))
         .child(label)
+        .when_some(badge, |s, count| {
+            s.child(div().flex_1())
+                .child(ui::pill(count.to_string(), theme::AMBER_50, theme::AMBER_INK))
+        })
         .on_click(cx.listener(move |this, _, window, cx| {
-            this.avatar_menu_open = false;
             this.more_menu_open = false;
+            this.chat_more_menu_open = false;
             action(this, window, cx);
             cx.notify();
         }))
+}
+
+/// 对话页头右上角的下拉菜单：终端 / 文件浏览 / Git / 产物。前三项都停靠到右侧面板，
+/// 不离开对话页；`git_changed` 是「Git」项右边那个更改数标记（0 不显示）。
+///
+/// 挂在页头里（`relative` + 绝对定位），锚在页头右上角正下方；`deferred` 由调用方
+/// 处理，这样菜单浮在消息列表之上。
+fn chat_actions_menu(git_changed: usize, cx: &mut Context<App>) -> AnyElement {
+    v_flex()
+        .id("chat-actions-menu")
+        .absolute()
+        .top(px(40.))
+        .right(px(14.))
+        .w(px(198.))
+        .p(px(6.))
+        .rounded(px(10.))
+        .bg(c(theme::SURFACE))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .shadow_md()
+        .gap(px(2.))
+        .occlude()
+        .child(menu_item(
+            "chat-more-terminal",
+            IconName::SquareTerminal,
+            crate::ui::i18n::tr("终端", "Terminal"),
+            cx,
+            Box::new(|this, window, cx| {
+                this.open_right_dock_terminal(window, cx);
+            }),
+        ))
+        .child(menu_item(
+            "chat-more-files",
+            IconName::FolderTree,
+            crate::ui::i18n::tr("文件浏览", "Browse files"),
+            cx,
+            Box::new(|this, _window, cx| {
+                this.open_right_dock_files(cx);
+            }),
+        ))
+        .child(menu_item_with_badge(
+            "chat-more-git",
+            IconName::GitBranch,
+            crate::ui::i18n::tr("Git", "Git"),
+            (git_changed > 0).then_some(git_changed),
+            cx,
+            Box::new(|this, window, cx| {
+                this.open_right_dock_git(window, cx);
+            }),
+        ))
+        .child(menu_item(
+            "chat-more-artifacts",
+            IconName::Package,
+            crate::ui::i18n::tr("产物", "Artifacts"),
+            cx,
+            Box::new(|this, window, cx| {
+                let path = this.active_project.clone();
+                if !path.is_empty() {
+                    this.open_project_artifacts(&path, window, cx);
+                }
+            }),
+        ))
+        .into_any_element()
 }
 
 // -------------------------------------------------------------------------
 // Project menu (sidebar "⋮")
 // -------------------------------------------------------------------------
 
-/// Dropdown of one project, anchored below its sidebar row.
-fn project_menu_card(path: &str, cx: &mut Context<App>) -> AnyElement {
+/// Dropdown of one project, anchored below its sidebar row. 总项目（`nested ==
+/// false`）在它下面多一项「打开子项目…」，子项目则把「删除项目」换成「关闭子项目」。
+fn project_menu_card(
+    app: &App,
+    project: &ProjectSnapshot,
+    nested: bool,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let path = project.path.as_str();
+    let unopened_repos = project.unopened_repos;
     let path_detail = path.to_string();
+    let path_group = path.to_string();
     let path_browse = path.to_string();
     let path_term = path.to_string();
     let path_artifacts = path.to_string();
     let path_delete = path.to_string();
+    let path_subproject = path.to_string();
+    let path_close = path.to_string();
 
-    v_flex()
+    let mut menu = v_flex()
         .id(SharedString::from(format!("project-menu-{path}")))
         .absolute()
         .top(px(28.))
@@ -2004,19 +3463,64 @@ fn project_menu_card(path: &str, cx: &mut Context<App>) -> AnyElement {
         .child(project_menu_row(
             SharedString::from(format!("project-menu-detail-{path}")),
             IconName::Settings2,
-            crate::i18n::tr("项目详情", "Project details"),
+            crate::ui::i18n::tr("项目详情", "Project details"),
             theme::INK_2,
+            None,
             cx,
             Box::new(move |this, window, cx| {
                 this.open_project_detail(&path_detail, ProjectTab::Team, window, cx);
             }),
         ))
+        // 拉群协作：把几位 AI 员工拉进一个群聊，直接在这个项目里开聊。
+        .child(project_menu_row(
+            SharedString::from(format!("project-menu-group-{path}")),
+            IconName::Users,
+            crate::ui::i18n::tr("发起协作", "Start collaboration"),
+            theme::INK_2,
+            None,
+            cx,
+            Box::new(move |this, _window, cx| {
+                let enabled: Vec<String> = this
+                    .chat
+                    .project_index(&path_group)
+                    .and_then(|index| this.chat.projects.get(index))
+                    .map(|project| {
+                        project
+                            .team
+                            .active_members()
+                            .into_iter()
+                            .map(|member| member.id.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                this.open_group_modal(&path_group, &enabled, cx);
+            }),
+        ));
+
+    // 多仓库工作区：工作区里还有没挂上来的仓库时，给一个「打开子项目…」入口。
+    // 已经全打开了（或者这个工作区只有一个仓库）就不占位置。
+    if !nested && unopened_repos > 0 {
+        menu = menu.child(project_menu_row(
+            SharedString::from(format!("project-menu-subproject-{path}")),
+            IconName::FolderPlus,
+            crate::ui::i18n::tr("打开子项目…", "Open a sub-project…"),
+            theme::INK_2,
+            Some(unopened_repos.to_string()),
+            cx,
+            Box::new(move |this, _window, cx| {
+                this.open_subproject_dialog(&path_subproject, cx);
+            }),
+        ));
+    }
+
+    menu = menu
         .child(div().my(px(3.)).child(ui::hline(theme::LINE_SOFT)))
         .child(project_menu_row(
             SharedString::from(format!("project-menu-browse-{path}")),
             IconName::FolderTree,
-            crate::i18n::tr("浏览文件", "Browse files"),
+            crate::ui::i18n::tr("浏览文件", "Browse files"),
             theme::INK_2,
+            None,
             cx,
             Box::new(move |this, window, cx| {
                 this.browse_project_files(&path_browse, window, cx);
@@ -2025,8 +3529,9 @@ fn project_menu_card(path: &str, cx: &mut Context<App>) -> AnyElement {
         .child(project_menu_row(
             SharedString::from(format!("project-menu-term-{path}")),
             IconName::SquareTerminal,
-            crate::i18n::tr("打开终端", "Open terminal"),
+            crate::ui::i18n::tr("打开终端", "Open terminal"),
             theme::INK_2,
+            None,
             cx,
             Box::new(move |this, window, cx| {
                 this.open_project_terminal(&path_term, window, cx);
@@ -2035,32 +3540,218 @@ fn project_menu_card(path: &str, cx: &mut Context<App>) -> AnyElement {
         .child(project_menu_row(
             SharedString::from(format!("project-menu-artifacts-{path}")),
             IconName::Package,
-            crate::i18n::tr("查看产物", "View artifacts"),
+            crate::ui::i18n::tr("查看产物", "View artifacts"),
             theme::INK_2,
+            None,
             cx,
             Box::new(move |this, window, cx| {
                 this.open_project_artifacts(&path_artifacts, window, cx);
             }),
         ))
         .child(div().my(px(3.)).child(ui::hline(theme::LINE_SOFT)))
-        .child(project_menu_row(
+        // 项目名称颜色：一排色点 + 「自定义颜色…」，直接在菜单里改（见下）。
+        .child(project_color_section(app, project, cx))
+        .child(div().my(px(3.)).child(ui::hline(theme::LINE_SOFT)));
+
+    // 已归档：侧栏的对话列表里不再给已归档的对话留位置，入口收在这里 —— 点一下
+    // 就在菜单里列出这个项目已归档的对话。
+    if !project.archived.is_empty() {
+        menu = menu
+            .child(project_menu_archived_section(project, cx))
+            .child(div().my(px(3.)).child(ui::hline(theme::LINE_SOFT)));
+    }
+
+    if nested {
+        // 子项目：只收起侧栏入口，对话留在总项目下，不删任何东西。
+        menu = menu.child(project_menu_row(
+            SharedString::from(format!("project-menu-close-{path}")),
+            IconName::FolderX,
+            crate::ui::i18n::tr("关闭子项目", "Close sub-project"),
+            theme::INK_2,
+            None,
+            cx,
+            Box::new(move |this, window, cx| {
+                this.close_sub_project(&path_close, window, cx);
+            }),
+        ));
+    } else {
+        menu = menu.child(project_menu_row(
             SharedString::from(format!("project-menu-delete-{path}")),
             IconName::Trash,
-            crate::i18n::tr("删除项目", "Delete project"),
+            crate::ui::i18n::tr("删除项目", "Delete project"),
             theme::RED_INK,
+            None,
             cx,
             Box::new(move |this, _window, cx| {
                 this.request_delete_project(&path_delete, cx);
             }),
-        ))
-        .into_any_element()
+        ));
+    }
+
+    menu.into_any_element()
 }
 
+/// 下拉菜单里的「项目名称颜色」：标题 + 恢复自动配色的小字、一排色点，以及
+/// 展开后的自定义输入框（`#RRGGBB` 回车应用）。改完菜单不收起，好接着试色。
+fn project_color_section(
+    app: &App,
+    project: &ProjectSnapshot,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let path = project.path.clone();
+    let current = project.color;
+    let custom = project.custom_color;
+    let editing = app.project_color_editing.as_deref() == Some(project.path.as_str());
+    let error = if editing {
+        app.project_color_error.clone()
+    } else {
+        None
+    };
+
+    let mut block = v_flex().w_full().gap(px(4.)).px(px(8.)).py(px(4.));
+
+    // 标题行：左边「项目名称颜色」，右边「自动」（自定义过颜色时点一下恢复）。
+    let path_auto = path.clone();
+    let auto_label_color = if custom {
+        theme::BRAND_600
+    } else {
+        theme::INK_4
+    };
+    let mut head = ui::h_flex().w_full().items_center().gap(px(6.)).child(ui::t(
+        crate::ui::i18n::tr("项目名称颜色", "Name color"),
+        10.5,
+        theme::INK_4,
+    ));
+    let auto_chip = div()
+        .id(SharedString::from(format!("project-color-auto-{path}")))
+        .block_mouse_except_scroll()
+        .ml_auto()
+        .text_size(px(10.5))
+        .line_height(relative(1.))
+        .text_color(c(auto_label_color))
+        .when(custom, |s| {
+            s.cursor_pointer()
+                .hover(|h| h.text_color(c(theme::BRAND_600)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.set_project_color(&path_auto, None, cx);
+                }))
+        })
+        .child(crate::ui::i18n::tr("自动", "Auto"));
+    head = head.child(auto_chip);
+    block = block.child(head);
+
+    // 一排色点：当前用的那个套一圈描边。就算没自定义过，也把自动配出来的
+    // 那个色点标出来，用户知道现在是哪个颜色。
+    let mut swatches = ui::h_flex().w_full().gap(px(6.)).items_center();
+    for (index, hex) in chat::PROJECT_COLORS.iter().enumerate() {
+        let hex = *hex;
+        let selected = current == hex;
+        let path_swatch = path.clone();
+        swatches = swatches.child(
+            div()
+                .id(SharedString::from(format!("project-color-{path}-{index}")))
+                .block_mouse_except_scroll()
+                .size(px(16.))
+                .rounded(px(999.))
+                .flex_shrink_0()
+                .cursor_pointer()
+                // 深色下提亮一档，色点在深色菜单里也认得出是什么颜色。
+                .bg(theme::project_ink(hex))
+                .when(selected, |s| {
+                    s.border_2().border_color(c(theme::INK))
+                })
+                .when(!selected, |s| {
+                    s.border_1().border_color(c(theme::LINE)).hover(|h| {
+                        h.border_color(c(theme::INK_3))
+                    })
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.set_project_color(&path_swatch, Some(hex), cx);
+                })),
+        );
+    }
+    block = block.child(swatches);
+
+    // 自定义颜色：收起时是一行「自定义颜色…」，展开后是输入框 + 应用。
+    if editing {
+        let input = div()
+            .flex_1()
+            .min_w_0()
+            .h(px(26.))
+            .px(px(6.))
+            .rounded(px(6.))
+            .bg(c(theme::SURFACE_SOFT))
+            .border_1()
+            .border_color(c(theme::LINE))
+            .flex()
+            .items_center()
+            .child(
+                Input::new(&app.project_color_input)
+                    .id("project-color-input")
+                    .appearance(false)
+                    .bordered(false)
+                    .h(px(24.))
+                    .w_full()
+                    .px(px(2.))
+                    .text_size(px(11.5))
+                    .text_color(c(theme::INK)),
+            );
+        block = block.child(
+            ui::h_flex().w_full().gap(px(6.)).items_center().child(input).child(
+                ui::btn_outline(
+                    "project-color-apply",
+                    crate::ui::i18n::tr("应用", "Apply"),
+                )
+                .h(px(26.))
+                .px(px(8.))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.apply_project_color_input(window, cx);
+                })),
+            ),
+        );
+        if let Some(error) = error {
+            block = block.child(ui::t(error, 10.5, theme::RED_INK));
+        }
+    } else {
+        let path_edit = path.clone();
+        block = block.child(
+            ui::h_flex()
+                .id(SharedString::from(format!("project-color-custom-{path}")))
+                .block_mouse_except_scroll()
+                .w_full()
+                .h(px(26.))
+                .px(px(4.))
+                .rounded(px(6.))
+                .gap(px(6.))
+                .items_center()
+                .cursor_pointer()
+                .hover(|h| h.bg(c(theme::SURFACE_SOFT)))
+                .child(ui::icon(IconName::Palette, 12., theme::INK_3))
+                .child(ui::t(
+                    crate::ui::i18n::tr("自定义颜色…", "Custom color…"),
+                    11.5,
+                    theme::INK_2,
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_project_color_editor(&path_edit, window, cx);
+                })),
+        );
+    }
+
+    block.into_any_element()
+}
+
+/// 下拉菜单里的一行。`hint` 是跟在右边的小字（比如还能打开几个子项目）。
 fn project_menu_row(
     id: SharedString,
     icon: IconName,
     label: &'static str,
     color: u32,
+    hint: Option<String>,
     cx: &mut Context<App>,
     action: Box<dyn Fn(&mut App, &mut Window, &mut Context<App>)>,
 ) -> Stateful<Div> {
@@ -2078,6 +3769,9 @@ fn project_menu_row(
         .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
         .child(ui::icon(icon, 13., color))
         .child(label)
+        .when_some(hint, |s, hint| {
+            s.child(div().flex_1()).child(ui::t(hint, 10.5, theme::INK_4))
+        })
         .on_click(cx.listener(move |this, _, window, cx| {
             this.project_menu = None;
             action(this, window, cx);
@@ -2085,11 +3779,124 @@ fn project_menu_row(
         }))
 }
 
+/// 项目名称菜单里的「已归档 N 条」入口：侧栏的对话列表不再显示已归档的对话，
+/// 要看它们得在菜单里点开这一区。展开 / 收起只动这一区，菜单本身保持展开。
+fn project_menu_archived_section(project: &ProjectSnapshot, cx: &mut Context<App>) -> AnyElement {
+    let path_for_toggle = project.path.clone();
+    let list_id = SharedString::from(format!("project-menu-archived-list-{}", project.path));
+    let expanded = project.menu_archived_expanded;
+    let label = crate::trf!(
+        "已归档 {count} 条",
+        "{count} archived",
+        count = project.archived.len()
+    );
+    let mut section = v_flex().w_full().gap(px(2.)).child(
+        ui::h_flex()
+            .id(SharedString::from(format!(
+                "project-menu-archived-{}",
+                project.path
+            )))
+            .h(px(30.))
+            .px(px(8.))
+            .rounded(px(7.))
+            .gap(px(8.))
+            .items_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
+            .child(ui::icon(IconName::Archive, 13., theme::INK_2))
+            .child(ui::t(label, 12., theme::INK_2))
+            .child(div().flex_1())
+            .child(ui::icon(
+                if expanded {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                },
+                12.,
+                theme::INK_4,
+            ))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.set_menu_archived_expanded(&path_for_toggle, !expanded, cx);
+            })),
+    );
+    if expanded {
+        let now = chat::now_ms();
+        let mut rows = v_flex().w_full().gap(px(2.));
+        for conv in &project.archived {
+            rows = rows.child(project_menu_archived_row(conv, now, cx));
+        }
+        // 归档的条数可能不少：列表封顶后自己滚，免得把菜单顶出侧栏。
+        section = section.child(
+            div()
+                .id(list_id)
+                .w_full()
+                .max_h(px(196.))
+                .overflow_y_scroll()
+                .child(rows),
+        );
+    }
+    section.into_any_element()
+}
+
+/// 菜单里的一条已归档对话：点开它（菜单收起），右键只有「取消归档」。整区都是
+/// 已归档的对话，所以这里不再挂头像与「已归档」胶囊。
+fn project_menu_archived_row(conv: &ConvSnapshot, now: u64, cx: &mut Context<App>) -> AnyElement {
+    let conv_id = conv.id.clone();
+    let time = chat::format_relative(conv.updated_at, now);
+    ui::h_flex()
+        .id(SharedString::from(format!(
+            "project-menu-conv-{}",
+            conv.id
+        )))
+        .block_mouse_except_scroll()
+        .flex_shrink_0()
+        .h(px(28.))
+        .pl(px(22.))
+        .pr(px(8.))
+        .rounded(px(7.))
+        .gap(px(6.))
+        .items_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(11.5))
+                .line_height(relative(1.))
+                .text_color(c(theme::INK_2))
+                .child(conv.title.clone()),
+        )
+        .when(conv.responding || conv.unread, |s| {
+            s.child(conv_status_indicator(conv.responding, conv.unread))
+        })
+        .child(ui::t(time, 10., theme::INK_4))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.project_menu = None;
+            this.dev_tab = DevTab::Workbench;
+            this.activity = Activity::Chat;
+            this.select_conversation(&conv_id, window, cx);
+        }))
+        .context_menu(conversation_context_menu(
+            cx.entity(),
+            conv.id.clone(),
+            conv.pinned,
+            conv.todo,
+            true,
+        ))
+        .into_any_element()
+}
+
 /// Confirmation dialog of "删除对话": only this conversation record is
 /// dropped; the project and the files on disk stay.
 fn conversation_delete_dialog(
     conversation_id: &str,
     title: &str,
+    archived: bool,
     cx: &mut Context<App>,
 ) -> AnyElement {
     let conv_for_confirm = conversation_id.to_string();
@@ -2119,13 +3926,24 @@ fn conversation_delete_dialog(
             ui::ui_semibold(),
         ))
         .child(ui::t(
-            crate::i18n::tr(
+            crate::ui::i18n::tr(
                 "只删除这条对话记录，项目和工作目录里的文件都不会被删除。",
                 "Only this chat record is removed; the project and the files in the working directory are kept.",
             ),
             12.,
             theme::INK_3,
         ))
+        // 已归档的对话本来就不在主列表里，删掉之后没有别的地方能找回来。
+        .when(archived, |s| {
+            s.child(ui::t(
+                crate::ui::i18n::tr(
+                    "已归档的对话删除后不可恢复。",
+                    "An archived chat cannot be restored once deleted.",
+                ),
+                12.,
+                theme::INK_3,
+            ))
+        })
         .child(
             ui::h_flex()
                 .w_full()
@@ -2134,7 +3952,7 @@ fn conversation_delete_dialog(
                 .child(
                     ui::btn_outline(
                         "conversation-delete-cancel",
-                        crate::i18n::tr("取消", "Cancel"),
+                        crate::ui::i18n::tr("取消", "Cancel"),
                     )
                     .h(px(32.))
                     .px(px(14.))
@@ -2157,7 +3975,7 @@ fn conversation_delete_dialog(
                         .font_weight(ui::ui_medium())
                         .text_color(c(theme::SURFACE))
                         .hover(|s| s.bg(c(theme::RED_INK)))
-                        .child(crate::i18n::tr("删除", "Delete"))
+                        .child(crate::ui::i18n::tr("删除", "Delete"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.delete_conversation(&conv_for_confirm, window, cx);
                         })),
@@ -2247,7 +4065,7 @@ pub fn render_quit_confirm_modal(app: &mut App, cx: &mut Context<App>) -> AnyEle
                 .child(ui::icon(IconName::TriangleAlert, 16., theme::AMBER_INK)),
         )
         .child(ui::tb(
-            crate::i18n::tr(
+            crate::ui::i18n::tr(
                 "还有对话正在执行，确定关闭客户端？",
                 "A conversation is still running. Close the app anyway?",
             ),
@@ -2256,7 +4074,7 @@ pub fn render_quit_confirm_modal(app: &mut App, cx: &mut Context<App>) -> AnyEle
             ui::ui_semibold(),
         ))
         .child(ui::t(
-            crate::i18n::tr(
+            crate::ui::i18n::tr(
                 "关闭后正在执行的任务会被立即中断，未完成的修改不会保存。",
                 "Closing interrupts the running task right away; unfinished changes are not saved.",
             ),
@@ -2270,7 +4088,7 @@ pub fn render_quit_confirm_modal(app: &mut App, cx: &mut Context<App>) -> AnyEle
                 .gap(px(8.))
                 .justify_end()
                 .child(
-                    ui::btn_outline("quit-confirm-cancel", crate::i18n::tr("取消", "Cancel"))
+                    ui::btn_outline("quit-confirm-cancel", crate::ui::i18n::tr("取消", "Cancel"))
                         .h(px(32.))
                         .px(px(14.))
                         .on_click(cx.listener(|this, _, window, cx| this.cancel_quit(window, cx))),
@@ -2292,7 +4110,7 @@ pub fn render_quit_confirm_modal(app: &mut App, cx: &mut Context<App>) -> AnyEle
                         .font_weight(ui::ui_medium())
                         .text_color(c(theme::SURFACE))
                         .hover(|s| s.bg(c(theme::RED_INK)))
-                        .child(crate::i18n::tr("关闭客户端", "Close app"))
+                        .child(crate::ui::i18n::tr("关闭客户端", "Close app"))
                         .on_click(cx.listener(|this, _, _, cx| this.confirm_quit(cx))),
                 ),
         );
@@ -2320,6 +4138,268 @@ pub fn render_quit_confirm_modal(app: &mut App, cx: &mut Context<App>) -> AnyEle
 
 /// Confirmation dialog of "删除项目": the files stay on disk, only the chat
 /// history and the related caches are dropped.
+/// 「打开子项目」弹窗：列出总项目工作区里找到的仓库，点「打开」把它作为子项目
+/// 挂到总项目下并切过去开聊；已打开的标「已打开」。
+/// 远程总项目（`remote_host` 有值）的仓库要连 SSH 才扫得到：扫描中 / 扫描失败
+/// 都在列表区域里说明，不出「没有可打开的仓库」的假空态。
+fn subproject_dialog(
+    parent_name: &str,
+    remote_host: Option<&str>,
+    loading: bool,
+    error: Option<&str>,
+    candidates: &[crate::app::SubprojectCandidate],
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let mut list = v_flex()
+        .w_full()
+        .rounded(px(10.))
+        .bg(c(theme::SURFACE_SOFT))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .overflow_hidden();
+
+    if loading {
+        list = list.child(
+            div().px(px(12.)).py(px(12.)).child(ui::t(
+                crate::trf!(
+                    "正在扫描远程主机 {} 上的仓库…",
+                    "Scanning repositories on {}…",
+                    remote_host.unwrap_or_default()
+                ),
+                11.5,
+                theme::INK_3,
+            )),
+        );
+    } else if let Some(error) = error {
+        list = list.child(
+            div().px(px(12.)).py(px(12.)).child(ui::t(error.to_string(), 11.5, theme::RED_INK)),
+        );
+    } else if candidates.is_empty() {
+        list = list.child(
+            div().px(px(12.)).py(px(12.)).child(ui::t(
+                crate::ui::i18n::tr(
+                    "这个工作区里没有找到可打开的仓库（每个子文件夹可以是一个仓库）。",
+                    "No repository to open was found in this workspace (each sub folder may be its own repository).",
+                ),
+                11.5,
+                theme::INK_4,
+            )),
+        );
+    }
+
+    for (index, candidate) in candidates.iter().enumerate() {
+        let path = candidate.path.clone();
+        let last = index + 1 == candidates.len();
+        // 分支名 + 已有对话数：重开已关闭的子项目时能看到记录都还在。
+        let mut facts: Vec<String> = Vec::new();
+        if !candidate.branch.is_empty() {
+            facts.push(candidate.branch.clone());
+        }
+        facts.push(if candidate.conversations == 0 {
+            crate::ui::i18n::tr("暂无对话", "No chats").to_string()
+        } else {
+            crate::trf!("{} 条对话", "{} chats", candidate.conversations)
+        });
+        let facts = facts.join(" · ");
+
+        let mut row = ui::h_flex()
+            .id(("subproject-row", index))
+            .w_full()
+            .px(px(10.))
+            .py(px(9.))
+            .gap(px(9.))
+            .items_center()
+            .when(!last, |s| {
+                s.border_b_1().border_color(c(theme::LINE_SOFT))
+            })
+            .when(!candidate.opened, |s| s.hover(|h| h.bg(c(theme::SURFACE))))
+            .child(
+                div()
+                    .size(px(26.))
+                    .rounded(px(7.))
+                    .bg(c(if candidate.opened {
+                        theme::BRAND_50
+                    } else {
+                        theme::SURFACE
+                    }))
+                    .border_1()
+                    .border_color(c(if candidate.opened {
+                        theme::BRAND_50
+                    } else {
+                        theme::LINE
+                    }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(ui::icon(
+                        IconName::GitBranch,
+                        12.,
+                        if candidate.opened {
+                            theme::BRAND_600
+                        } else {
+                            theme::INK_3
+                        },
+                    )),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(ui::tb(
+                                candidate.rel.clone(),
+                                12.5,
+                                theme::INK,
+                                ui::ui_medium(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(ui::t(facts, 10.5, theme::INK_3)),
+                    ),
+            );
+
+        row = if candidate.opened {
+            row.child(ui::pill(
+                crate::ui::i18n::tr("已打开", "Open"),
+                theme::BRAND_50,
+                theme::BRAND_600,
+            ))
+        } else {
+            row.child(
+                ui::btn_primary("subproject-open", crate::ui::i18n::tr("打开", "Open"))
+                    .h(px(26.))
+                    .px(px(10.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_subproject(&path, window, cx);
+                    })),
+            )
+        };
+        list = list.child(row);
+    }
+
+    let dialog = v_flex()
+        .w(px(540.))
+        .p(px(22.))
+        .rounded(px(16.))
+        .bg(c(theme::SURFACE))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .shadow_lg()
+        .gap(px(12.))
+        .child(
+            div()
+                .size(px(38.))
+                .rounded(px(10.))
+                .bg(c(theme::BRAND_50))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(ui::icon(IconName::FolderPlus, 18., theme::BRAND_600)),
+        )
+        .child(
+            v_flex()
+                .gap(px(4.))
+                .child(ui::tb(
+                    crate::ui::i18n::tr("打开子项目", "Open a sub-project"),
+                    16.,
+                    theme::INK,
+                    ui::ui_semibold(),
+                ))
+                .child(ui::t(
+                    match remote_host {
+                        Some(host) => crate::trf!(
+                            "{parent_name} 是远程主机 {host} 上的多仓库工作区。下面的每个仓库都可以作为子项目单独开聊，它的对话记在 {parent_name} 下面。",
+                            "{parent_name} is a multi-repository workspace on the remote host {host}. Each repository below can be opened as a sub-project of its own; its chats are kept under {parent_name}.",
+                            parent_name = parent_name,
+                            host = host
+                        ),
+                        None => crate::trf!(
+                            "{parent_name} 是多仓库工作区。下面的每个仓库都可以作为子项目单独开聊，它的对话记在 {parent_name} 下面。",
+                            "{parent_name} is a multi-repository workspace. Each repository below can be opened as a sub-project of its own; its chats are kept under {parent_name}.",
+                            parent_name = parent_name
+                        ),
+                    },
+                    12.,
+                    theme::INK_3,
+                )),
+        )
+        .child(list)
+        .child(
+            ui::h_flex()
+                .w_full()
+                .gap(px(5.))
+                .items_center()
+                .child(ui::icon(IconName::Info, 11., theme::INK_4))
+                .child(
+                    div().flex_1().min_w_0().child(ui::t(
+                        crate::ui::i18n::tr(
+                            "打开后可在子项目的 ⋮ 菜单里「关闭子项目」，对话会留在总项目下。",
+                            "A sub-project can later be closed from its own ⋮ menu; its chats stay under the parent project.",
+                        ),
+                        10.5,
+                        theme::INK_4,
+                    )),
+                ),
+        )
+        .child(
+            ui::h_flex()
+                .w_full()
+                .gap(px(8.))
+                .items_center()
+                .child(
+                    ui::h_flex()
+                        .id("subproject-other-dir")
+                        .gap(px(5.))
+                        .items_center()
+                        .cursor_pointer()
+                        .child(ui::icon(IconName::FolderOpen, 12., theme::INK_3))
+                        .child(ui::t(
+                            crate::ui::i18n::tr("打开其他目录…", "Open another directory…"),
+                            11.5,
+                            theme::INK_3,
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_subproject_dialog(cx);
+                            this.open_dir_modal(window, cx);
+                        })),
+                )
+                .child(div().flex_1())
+                .child(
+                    ui::btn_outline(
+                        "subproject-cancel",
+                        crate::ui::i18n::tr("取消", "Cancel"),
+                    )
+                    .h(px(32.))
+                    .px(px(14.))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_subproject_dialog(cx))),
+                ),
+        );
+
+    div()
+        .id("subproject-overlay")
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .bg(hsla(0.6, 0.3, 0.12, 0.38))
+        .flex()
+        .items_center()
+        .justify_center()
+        .occlude()
+        .child(dialog)
+        .into_any_element()
+}
+
 fn project_delete_dialog(path: &str, name: &str, cx: &mut Context<App>) -> AnyElement {
     let path_for_confirm = path.to_string();
     let dialog = v_flex()
@@ -2348,7 +4428,7 @@ fn project_delete_dialog(path: &str, name: &str, cx: &mut Context<App>) -> AnyEl
             ui::ui_semibold(),
         ))
         .child(ui::t(
-            crate::i18n::tr(
+            crate::ui::i18n::tr(
                 "只删除这个项目的对话历史与相关缓存，工作目录里的文件不会被删除。",
                 "Only the chat history and related caches of this project are removed; the files in the working directory are kept.",
             ),
@@ -2372,7 +4452,7 @@ fn project_delete_dialog(path: &str, name: &str, cx: &mut Context<App>) -> AnyEl
                 .child(
                     ui::btn_outline(
                         "project-delete-cancel",
-                        crate::i18n::tr("取消", "Cancel"),
+                        crate::ui::i18n::tr("取消", "Cancel"),
                     )
                     .h(px(32.))
                     .px(px(14.))
@@ -2395,7 +4475,7 @@ fn project_delete_dialog(path: &str, name: &str, cx: &mut Context<App>) -> AnyEl
                         .font_weight(ui::ui_medium())
                         .text_color(c(theme::SURFACE))
                         .hover(|s| s.bg(c(theme::RED_INK)))
-                        .child(crate::i18n::tr("删除", "Delete"))
+                        .child(crate::ui::i18n::tr("删除", "Delete"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.delete_project(&path_for_confirm, window, cx);
                         })),
@@ -2417,71 +4497,12 @@ fn project_delete_dialog(path: &str, name: &str, cx: &mut Context<App>) -> AnyEl
         .into_any_element()
 }
 
-fn avatar_menu(app: &mut App, _window: &mut Window, cx: &mut Context<App>) -> AnyElement {
-    let _ = app;
-    v_flex()
-        .id("avatar-menu")
-        .absolute()
-        .right(px(70.))
-        .bottom(px(36.))
-        .w(px(208.))
-        .p(px(6.))
-        .rounded(px(10.))
-        .bg(c(theme::SURFACE))
-        .border_1()
-        .border_color(c(theme::LINE))
-        .shadow_md()
-        .gap(px(2.))
-        .occlude()
-        .child(
-            v_flex()
-                .px(px(9.))
-                .py(px(6.))
-                .gap(px(1.))
-                .child(ui::tb(
-                    crate::i18n::tr("陈默", "Chen Mo"),
-                    12.,
-                    theme::INK,
-                    ui::ui_medium(),
-                ))
-                .child(ui::t(
-                    crate::i18n::tr(
-                        "当前：开发者模式 · 本地数据",
-                        "Current: Developer mode · local data",
-                    ),
-                    11.,
-                    theme::INK_4,
-                )),
-        )
-        .child(ui::hline(theme::LINE_SOFT))
-        .child(menu_item(
-            "dev-avatar-normal",
-            IconName::LayoutDashboard,
-            crate::i18n::tr("切换回普通模式", "Switch back to Normal mode"),
-            cx,
-            Box::new(|this, window, cx| {
-                this.set_mode(UiMode::Normal, window, cx);
-            }),
-        ))
-        .child(menu_item(
-            "dev-avatar-settings",
-            IconName::Settings,
-            crate::i18n::tr("设置", "Settings"),
-            cx,
-            Box::new(|this, _window, cx| {
-                this.dev_tab = DevTab::Settings;
-                cx.notify();
-            }),
-        ))
-        .into_any_element()
-}
-
 fn more_menu(app: &mut App, _window: &mut Window, cx: &mut Context<App>) -> AnyElement {
     let _ = app;
     v_flex()
         .id("more-menu")
         .absolute()
-        .right(px(RAIL_W + 12.))
+        .right(px(12.))
         .top(px(TOPBAR_H + 4.))
         .w(px(208.))
         .p(px(6.))
@@ -2495,7 +4516,7 @@ fn more_menu(app: &mut App, _window: &mut Window, cx: &mut Context<App>) -> AnyE
         .child(menu_item(
             "dev-more-open-dir",
             IconName::FolderPlus,
-            crate::i18n::tr("打开工作目录", "Open working directory"),
+            crate::ui::i18n::tr("打开工作目录", "Open working directory"),
             cx,
             Box::new(|this, window, cx| {
                 this.open_dir_modal(window, cx);
@@ -2504,7 +4525,7 @@ fn more_menu(app: &mut App, _window: &mut Window, cx: &mut Context<App>) -> AnyE
         .child(menu_item(
             "dev-more-settings",
             IconName::Settings,
-            crate::i18n::tr("开发者设置", "Developer settings"),
+            crate::ui::i18n::tr("开发者设置", "Developer settings"),
             cx,
             Box::new(|this, _window, cx| {
                 this.dev_tab = DevTab::Settings;
@@ -2514,16 +4535,16 @@ fn more_menu(app: &mut App, _window: &mut Window, cx: &mut Context<App>) -> AnyE
         .child(menu_item(
             "dev-more-normal",
             IconName::LayoutDashboard,
-            crate::i18n::tr("切换回普通模式", "Switch back to Normal mode"),
+            crate::ui::i18n::tr("返回 AI 页", "Back to AI page"),
             cx,
             Box::new(|this, window, cx| {
-                this.set_mode(UiMode::Normal, window, cx);
+                this.go_ai_page(window, cx);
             }),
         ))
         .child(menu_item(
             "dev-more-logs",
             IconName::FolderOpen,
-            crate::i18n::tr("打开日志文件夹", "Open logs folder"),
+            crate::ui::i18n::tr("打开日志文件夹", "Open logs folder"),
             cx,
             Box::new(|this, _window, cx| {
                 this.open_logs_folder(cx);

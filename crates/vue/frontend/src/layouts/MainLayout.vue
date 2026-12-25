@@ -27,14 +27,26 @@ import {
   ElRadio,
   ElRadioGroup,
   ElSelect,
+  ElSwitch,
   ElTag,
 } from 'element-plus';
 import 'element-plus/dist/index.css';
-import { useAppStore, type ChatDraft, type SortMode, type TabKey } from '../stores/app';
+import {
+  CAPABILITIES,
+  CONNECTOR_IDS,
+  SKILL_IDS,
+  useAppStore,
+  type Capability,
+  type ChatDraft,
+  type SortMode,
+  type TabKey,
+} from '../stores/app';
 import { AiappApi, type GenJob, type MarketApp } from '../shared/api';
 import type { Lang } from '../i18n';
 import { openLocalPath, resetAppDockIcon } from '../shared/desktop';
 import ModelSettings from '../components/ModelSettings.vue';
+import CopyChip from '../components/CopyChip.vue';
+import { errorToast } from '../shared/copy';
 import { useRunnerHost } from './runnerHost';
 
 // PC / Web layout — Element Plus. Mobile is native (`mobile/ios`, `mobile/android`).
@@ -548,7 +560,7 @@ async function confirmDelete(app: MarketApp) {
   }
   const ok = await store.deleteApp(app.id);
   if (ok) ElMessage.success(t('app_deleted'));
-  else ElMessage.error(t('delete_app_failed', { msg: store.error || '' }));
+  else errorToast(t('delete_app_failed', { msg: store.error || '' }));
 }
 
 // ---- chat (also the create surface) ----
@@ -557,6 +569,9 @@ function submitChat() {
   const text = chatText.value.trim();
   if (!text) return;
   chatText.value = '';
+  skillPicker.value = null;
+  // 正文里用 `/技能名` 引用的技能：随这条消息记下来，并由服务端写进提示。
+  const referenced = extractSkillRefs(text);
 
   const operate = looksLikeOperateIntent(text);
   if (operate) cancelCreate();
@@ -564,7 +579,7 @@ function submitChat() {
   // Already refining an app idea: every further message extends the description.
   if (!operate && createStage.value === 'options') {
     createIdea.value = [createIdea.value, text].filter(Boolean).join('\n');
-    store.pushChatMessage({ role: 'user', content: text });
+    store.pushChatMessage({ role: 'user', content: text, skills: referenced });
     store.pushChatMessage({ role: 'assistant', content: t('create_refine_ack') });
     scrollChat();
     return;
@@ -575,7 +590,7 @@ function submitChat() {
     createStage.value = 'options';
     createCategory.value = '';
     createFeatures.value = [];
-    store.pushChatMessage({ role: 'user', content: text });
+    store.pushChatMessage({ role: 'user', content: text, skills: referenced });
     store.pushChatMessage({
       role: 'assistant',
       content: t('create_recognized', { idea: text }),
@@ -584,7 +599,7 @@ function submitChat() {
     return;
   }
 
-  void store.sendChat(text).then(() => {
+  void store.sendChat(text, referenced).then(() => {
     if (store.chatError === 'login_required') {
       store.pushChatMessage({ role: 'assistant', content: t('login_to_use') });
     }
@@ -661,7 +676,245 @@ function openAction(action: { type: string; app_id?: string }) {
   if (action.type === 'open_app' && action.app_id) void store.run(action.app_id);
 }
 function skillLabel(id: string) {
-  return t(`skill_${id}`);
+  // 技能 id 用 `-` 连接（design-draft），i18n 文案键用 `_`（skill_design_draft）。
+  return t(`skill_${id.replace(/-/g, '_')}`);
+}
+
+/** 连接器标签（connector_<id>）：连接器只放外部服务（企微、飞书、GitLab…）。 */
+function connectorLabel(id: string) {
+  return t(`connector_${id.replace(/-/g, '_')}`);
+}
+
+/** 选择这条对话的能力：自动捆绑该能力的技能（连接器不跟能力走）。 */
+function pickCapability(capability: Capability) {
+  store.setChatCapability(capability);
+}
+
+/** 连接器下拉是否展开。 */
+const connectorOpen = ref(false);
+
+/** 连接器下拉折叠态的文案：开 1 个 / 开多个 / 全关。 */
+const connectorSummary = computed(() => {
+  const active = store.activeConnectors;
+  if (!active.length) return t('connectors_off');
+  const first = connectorLabel(active[0]);
+  if (active.length === 1) return t('connectors_one', { name: first });
+  return t('connectors_many', { name: first, n: active.length });
+});
+
+function connectorOn(id: string): boolean {
+  return store.activeConnectors.includes(id);
+}
+
+function connectorDesc(id: string): string {
+  return t(`connector_${id.replace(/-/g, '_')}_desc`);
+}
+
+/** 这个外部服务是不是已经在本机连上了（没连上的在面板里是「去连接」）。 */
+function connectorConnected(id: string): boolean {
+  return store.connectorConnected(id);
+}
+
+/** 已连接的连接器连到哪（地址 / 群 / 实例）。 */
+function connectorAccount(id: string): string {
+  return store.connectorLink(id)?.target || '';
+}
+
+/** 设置 → 连接器：正在填连接表单的连接器 id（空 = 没在填）。 */
+const connectorDraft = ref('');
+const connectorTarget = ref('');
+const connectorSecret = ref('');
+const connectorError = ref('');
+
+function connectorTargetLabel(id: string): string {
+  return t(`connector_${id.replace(/-/g, '_')}_target_label`);
+}
+function connectorTargetPlaceholder(id: string): string {
+  return t(`connector_${id.replace(/-/g, '_')}_target_ph`);
+}
+function connectorSecretLabel(id: string): string {
+  return t(`connector_${id.replace(/-/g, '_')}_secret_label`);
+}
+function connectorSecretPlaceholder(id: string): string {
+  return t(`connector_${id.replace(/-/g, '_')}_secret_ph`);
+}
+
+/** 展开一个连接器的连接表单：填回已连上的目标，清空凭据框。 */
+function startConnectorDraft(id: string) {
+  connectorDraft.value = id;
+  connectorTarget.value = store.connectorLink(id)?.target || '';
+  connectorSecret.value = '';
+  connectorError.value = '';
+}
+
+function cancelConnectorDraft() {
+  connectorDraft.value = '';
+  connectorError.value = '';
+}
+
+/** 提交连接表单：成功收起表单，失败把错误留在表单下面。 */
+async function submitConnectorDraft() {
+  const error = await store.connectConnector(
+    connectorDraft.value,
+    connectorTarget.value,
+    connectorSecret.value,
+  );
+  connectorError.value = error ? t(error) : '';
+  if (!error) {
+    connectorDraft.value = '';
+    connectorSecret.value = '';
+  }
+}
+
+async function disconnectConnector(id: string) {
+  await store.disconnectConnector(id);
+  if (connectorDraft.value === id) connectorDraft.value = '';
+}
+
+/** 对话面板里未连接那一行的「去连接」：跳到设置 → 连接器并展开它的连接表单。 */
+function goConnect(id: string) {
+  connectorOpen.value = false;
+  startConnectorDraft(id);
+  tab.value = 'settings';
+  nextTick(() => {
+    document.getElementById('connector-settings')?.scrollIntoView({ behavior: 'smooth' });
+  });
+}
+
+/** 技能说明（`/` 候选的副行）。 */
+function skillDesc(id: string): string {
+  return t(`skill_${id.replace(/-/g, '_')}_desc`);
+}
+
+/** 正在敲的 `/技能`（输入框以 `/<查询>` 结尾时弹出技能候选）。 */
+const skillPicker = ref<{ trigger: number; query: string } | null>(null);
+const skillCursor = ref(0);
+
+/** `/` 出现在开头或空白 / 括号 / 逗号之后才算技能触发（`https://…` 不算）。 */
+function slashStartsAt(chars: string[], index: number): boolean {
+  if (index === 0) return true;
+  const prev = chars[index - 1];
+  return /\s/.test(prev) || '([（【，,：:、'.includes(prev);
+}
+
+/** 输入框里正在敲的那个 `/`：返回触发位置与查询串。 */
+function skillRefQuery(text: string): { trigger: number; query: string } | null {
+  const chars = [...text];
+  let index = chars.length;
+  while (index > 0) {
+    const ch = chars[index - 1];
+    if (ch === '/') {
+      const start = index - 1;
+      if (!slashStartsAt(chars, start)) return null;
+      const query = chars.slice(start + 1).join('');
+      if (/\s/.test(query)) return null;
+      return { trigger: start, query };
+    }
+    if (/\s/.test(ch)) return null;
+    index -= 1;
+  }
+  return null;
+}
+
+/** `/` 技能候选：按名字 / 说明过滤内置技能列表。 */
+const skillCandidates = computed(() => {
+  const query = (skillPicker.value?.query || '').trim().toLowerCase();
+  const items = SKILL_IDS.map((id) => ({
+    id,
+    name: skillLabel(id),
+    desc: skillDesc(id),
+  }));
+  if (!query) return items;
+  return items.filter(
+    (item) =>
+      item.name.toLowerCase().includes(query) ||
+      item.id.toLowerCase().includes(query) ||
+      item.desc.toLowerCase().includes(query),
+  );
+});
+
+watch(chatText, (text) => {
+  const next = skillRefQuery(text);
+  if (!next) {
+    skillPicker.value = null;
+    return;
+  }
+  const current = skillPicker.value;
+  if (!current || current.trigger !== next.trigger || current.query !== next.query) {
+    skillPicker.value = next;
+    skillCursor.value = 0;
+  }
+});
+
+/** Enter / 点击候选：把 `/技能名 ` 插进正文（不发送）。 */
+function acceptSkill(id: string) {
+  const state = skillPicker.value;
+  if (!state) return;
+  const chars = [...chatText.value];
+  const before = chars.slice(0, state.trigger).join('');
+  const after = chars.slice(state.trigger + 1 + [...state.query].length).join('');
+  chatText.value = `${before}/${skillLabel(id)} ${after}`;
+  skillPicker.value = null;
+  skillCursor.value = 0;
+}
+
+/** 输入框按键：技能候选开着时接管上下键 / Enter / Esc。 */
+function onComposerKeydown(event: KeyboardEvent) {
+  if (!skillPicker.value) return;
+  const items = skillCandidates.value;
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    if (items.length) skillCursor.value = (skillCursor.value + 1) % items.length;
+    return;
+  }
+  if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    if (items.length) skillCursor.value = (skillCursor.value + items.length - 1) % items.length;
+    return;
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    skillPicker.value = null;
+    return;
+  }
+  if (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.ctrlKey) {
+    event.preventDefault();
+    const item = items[skillCursor.value];
+    if (item) acceptSkill(item.id);
+  }
+}
+
+/** 从正文里解析 `/技能名` 引用到的技能 id（去重、按出现顺序）。 */
+function extractSkillRefs(text: string): string[] {
+  const chars = [...text];
+  const out: string[] = [];
+  let index = 0;
+  while (index < chars.length) {
+    if (chars[index] !== '/' || !slashStartsAt(chars, index)) {
+      index += 1;
+      continue;
+    }
+    const rest = chars.slice(index + 1).join('');
+    let matched = '';
+    for (const id of SKILL_IDS) {
+      const name = skillLabel(id);
+      if (!name || !rest.startsWith(name)) continue;
+      const after = rest.slice(name.length).charAt(0);
+      // 名字后面得是空白 / 标点 / 结尾，不能是 `代码规则X` 这种半截。
+      if (after && /[\p{L}\p{N}_-]/u.test(after)) continue;
+      if (name.length > matched.length) matched = name;
+    }
+    if (matched) {
+      const id = SKILL_IDS.find((candidate) => skillLabel(candidate) === matched);
+      if (id && !out.includes(id)) out.push(id);
+      index += 1 + [...matched].length;
+      continue;
+    }
+    let end = index + 1;
+    while (end < chars.length && !/\s/.test(chars[end])) end += 1;
+    index = end;
+  }
+  return out;
 }
 
 /** Start button: runs here when supported, otherwise asks for the native client. */
@@ -697,7 +950,7 @@ async function switchWorkspace(id: string) {
   if (id === store.activeOrg) return;
   const ok = await store.switchOrg(id);
   if (!ok) {
-    ElMessage.error(t('org_switch_failed'));
+    errorToast(t('org_switch_failed'));
     return;
   }
   const name = id ? store.orgs.find((o) => o.id === id)?.name || id : t('personal_space');
@@ -714,7 +967,7 @@ async function createOrg() {
   if (!name) return;
   const err = await store.createOrganization(name);
   if (err) {
-    ElMessage.error(t('org_create_failed', { msg: err }));
+    errorToast(t('org_create_failed', { msg: err }));
     return;
   }
   orgName.value = '';
@@ -726,7 +979,7 @@ async function joinOrg() {
   if (!code) return;
   const err = await store.joinOrganization(code);
   if (err) {
-    ElMessage.error(t('org_join_failed', { msg: err }));
+    errorToast(t('org_join_failed', { msg: err }));
     return;
   }
   orgCode.value = '';
@@ -796,7 +1049,7 @@ async function submitPublish() {
   try {
     const ok = await store.publishApp(publishTarget.value, publishShare.value);
     if (!ok) {
-      ElMessage.error(t('publish_failed', { msg: store.error || '' }));
+      errorToast(t('publish_failed', { msg: store.error || '' }));
       return;
     }
     ElMessage.success(t('publish_submitted'));
@@ -819,7 +1072,7 @@ const ssoErrorText = computed(() => {
 watch(
   () => store.ssoError,
   (code) => {
-    if (code) ElMessage.error(ssoErrorText.value);
+    if (code) errorToast(ssoErrorText.value);
   },
 );
 
@@ -1025,7 +1278,7 @@ async function saveConfigFile() {
       configPath.value = res.path || configPath.value;
       ElMessage.success(t('config_saved'));
     } else {
-      ElMessage.error(res.error || t('save_failed'));
+      errorToast(res.error || t('save_failed'));
     }
   } finally {
     configSaving.value = false;
@@ -1314,6 +1567,26 @@ onBeforeUnmount(() => {
               >
                 <h3>{{ t('chat_intro_title') }}</h3>
                 <p>{{ t('chat_intro_sub') }}</p>
+                <div class="capability-group">
+                  <div class="example-title">{{ t('capability_title') }}</div>
+                  <div class="capability-cards">
+                    <button
+                      v-for="cap in CAPABILITIES"
+                      :key="cap.id"
+                      type="button"
+                      class="capability-card"
+                      :class="{ active: store.activeCapability === cap.id }"
+                      @click="pickCapability(cap.id)"
+                    >
+                      <b>{{ t(cap.labelKey) }}</b>
+                      <span class="capability-desc">{{ t(cap.descKey) }}</span>
+                      <span v-for="key in cap.bulletKeys" :key="key" class="capability-bullet">
+                        ✓ {{ t(key) }}
+                      </span>
+                    </button>
+                  </div>
+                  <div class="capability-hint">{{ t('capability_hint') }}</div>
+                </div>
                 <div class="example-group">
                   <div class="example-title">{{ t('example_group_create') }}</div>
                   <div class="chat-examples">
@@ -1351,7 +1624,9 @@ onBeforeUnmount(() => {
               >
                 <div class="bubble">{{ msg.content }}</div>
                 <div v-if="msg.skills && msg.skills.length" class="skill-row">
-                  <span class="skill-hint">{{ t('skills_enabled') }}</span>
+                  <span class="skill-hint">
+                    {{ msg.role === 'user' ? t('skills_referenced') : t('skills_enabled') }}
+                  </span>
                   <el-tag v-for="s in msg.skills" :key="s" size="small" type="success" effect="plain">
                     {{ skillLabel(s) }}
                   </el-tag>
@@ -1478,7 +1753,9 @@ onBeforeUnmount(() => {
                 type="error"
                 :closable="false"
                 show-icon
-              />
+              >
+                <CopyChip :text="chatErrorText" />
+              </el-alert>
               <el-alert
                 v-if="generateHint"
                 :title="generateHint"
@@ -1486,22 +1763,106 @@ onBeforeUnmount(() => {
                 :closable="false"
                 show-icon
                 class="create-alert"
-              />
+              >
+                <CopyChip :text="generateHint" />
+              </el-alert>
             </div>
 
-            <div class="chat-input">
-              <el-input
-                v-model="chatText"
-                type="textarea"
-                :rows="2"
-                resize="vertical"
-                :placeholder="t('chat_placeholder')"
-                @keydown.meta.enter="submitChat"
-                @keydown.ctrl.enter="submitChat"
-              />
-              <el-button type="primary" :loading="store.chatBusy" @click="submitChat">
-                {{ t('send') }}
-              </el-button>
+            <div class="chat-composer">
+              <div v-if="skillPicker" class="skill-picker">
+                <div class="skill-picker-title">
+                  {{
+                    skillPicker.query
+                      ? t('skills_picker_title_query', { query: skillPicker.query })
+                      : t('skills_picker_title')
+                  }}
+                </div>
+                <div v-if="!skillCandidates.length" class="skill-picker-empty">
+                  {{ t('skills_picker_empty') }}
+                </div>
+                <div
+                  v-for="(item, index) in skillCandidates"
+                  :key="item.id"
+                  class="skill-picker-row"
+                  :class="{ active: index === skillCursor }"
+                  @mouseenter="skillCursor = index"
+                  @click="acceptSkill(item.id)"
+                >
+                  <div class="skill-picker-text">
+                    <span class="skill-picker-name">{{ item.name }}</span>
+                    <span class="skill-picker-desc">{{ item.desc }}</span>
+                  </div>
+                  <span v-if="index === skillCursor" class="skill-picker-hint">
+                    {{ t('skills_picker_hint') }}
+                  </span>
+                </div>
+              </div>
+
+              <div class="chat-input">
+                <el-input
+                  v-model="chatText"
+                  type="textarea"
+                  :rows="2"
+                  resize="vertical"
+                  :placeholder="t('chat_placeholder')"
+                  @keydown="onComposerKeydown"
+                  @keydown.meta.enter="submitChat"
+                  @keydown.ctrl.enter="submitChat"
+                />
+                <el-button type="primary" :loading="store.chatBusy" @click="submitChat">
+                  {{ t('send') }}
+                </el-button>
+              </div>
+
+              <!-- 连接器在输入框下面那一行：写消息时顺手开关。 -->
+              <div class="composer-bar">
+                <button
+                  type="button"
+                  class="connector-trigger"
+                  :class="{ open: connectorOpen, off: !store.activeConnectors.length }"
+                  @click="connectorOpen = !connectorOpen"
+                >
+                  <span>{{ connectorSummary }}</span>
+                  <span class="connector-caret">▾</span>
+                </button>
+                <span class="composer-hint">{{ t('chat_placeholder') }}</span>
+              </div>
+
+              <div v-if="connectorOpen" class="connector-panel">
+                <div class="connector-panel-title">{{ t('connectors_panel_title') }}</div>
+                <div
+                  v-for="id in CONNECTOR_IDS"
+                  :key="id"
+                  class="connector-row"
+                  :class="{ on: connectorOn(id), off: !connectorConnected(id) }"
+                  @click="connectorConnected(id) ? store.toggleChatConnector(id) : goConnect(id)"
+                >
+                  <div class="connector-text">
+                    <span class="connector-name">
+                      {{ connectorLabel(id) }}
+                      <span v-if="connectorConnected(id)" class="connector-badge">
+                        {{ t('connector_connected') }}
+                      </span>
+                      <span v-else class="connector-badge off">{{ t('connector_not_connected') }}</span>
+                    </span>
+                    <span class="connector-desc">{{ connectorDesc(id) }}</span>
+                    <span v-if="connectorConnected(id)" class="connector-account">
+                      {{ connectorAccount(id) }}
+                    </span>
+                  </div>
+                  <el-switch
+                    v-if="connectorConnected(id)"
+                    :model-value="connectorOn(id)"
+                    size="small"
+                    @click.stop
+                    @change="store.toggleChatConnector(id)"
+                  />
+                  <el-button v-else size="small" text type="primary" @click.stop="goConnect(id)">
+                    {{ t('connector_go_connect') }}
+                  </el-button>
+                </div>
+                <div class="connector-note">{{ t('connectors_panel_note') }}</div>
+              </div>
             </div>
           </div>
         </template>
@@ -1592,7 +1953,9 @@ onBeforeUnmount(() => {
                       :closable="false"
                       show-icon
                       class="review-note"
-                    />
+                    >
+                      <CopyChip :text="t(`app_note_${app.status}`, { note: app.review_note })" />
+                    </el-alert>
                     <div class="actions">
                       <el-button size="small" type="primary" @click="start(app)">
                         {{ store.canRunHere(app) ? t('run') : t('open_on_desktop') }}
@@ -1772,7 +2135,14 @@ onBeforeUnmount(() => {
           <el-empty
             v-else-if="store.error"
             :description="t('store_failed', { msg: store.error })"
-          />
+          >
+            <template #description>
+              <div class="error-copy-row">
+                <span>{{ t('store_failed', { msg: store.error }) }}</span>
+                <CopyChip :text="t('store_failed', { msg: store.error })" />
+              </div>
+            </template>
+          </el-empty>
           <el-empty
             v-else-if="store.sortedStore.length === 0"
             :description="
@@ -1874,6 +2244,79 @@ onBeforeUnmount(() => {
               <ModelSettings />
             </section>
 
+            <section id="connector-settings" class="settings-section">
+              <h3>{{ t('connectors_settings_title') }}</h3>
+              <p class="section-desc">{{ t('connectors_settings_desc') }}</p>
+              <div class="connector-settings">
+                <div v-for="id in CONNECTOR_IDS" :key="id" class="connector-setting">
+                  <div class="connector-setting-row">
+                    <div class="connector-text">
+                      <span class="connector-name">
+                        {{ connectorLabel(id) }}
+                        <span v-if="connectorConnected(id)" class="connector-badge">
+                          {{ t('connector_connected') }}
+                        </span>
+                        <span v-else class="connector-badge off">
+                          {{ t('connector_not_connected') }}
+                        </span>
+                      </span>
+                      <span class="connector-desc">
+                        {{ connectorDesc(id) }}
+                        <template v-if="connectorConnected(id)">
+                          · {{ connectorAccount(id) }}
+                        </template>
+                      </span>
+                    </div>
+                    <el-button
+                      v-if="connectorConnected(id)"
+                      size="small"
+                      @click="disconnectConnector(id)"
+                    >
+                      {{ t('connector_disconnect') }}
+                    </el-button>
+                    <el-button
+                      v-else
+                      size="small"
+                      type="primary"
+                      @click="startConnectorDraft(id)"
+                    >
+                      {{ t('connector_connecting') }}
+                    </el-button>
+                  </div>
+                  <div v-if="connectorDraft === id" class="connector-form">
+                    <el-form label-position="top">
+                      <el-form-item :label="connectorTargetLabel(id)">
+                        <el-input
+                          v-model="connectorTarget"
+                          :placeholder="connectorTargetPlaceholder(id)"
+                          size="small"
+                        />
+                      </el-form-item>
+                      <el-form-item :label="connectorSecretLabel(id)">
+                        <el-input
+                          v-model="connectorSecret"
+                          type="password"
+                          show-password
+                          :placeholder="connectorSecretPlaceholder(id)"
+                          size="small"
+                        />
+                      </el-form-item>
+                    </el-form>
+                    <p v-if="connectorError" class="connector-error">{{ connectorError }}</p>
+                    <div class="connector-form-actions">
+                      <el-button size="small" type="primary" @click="submitConnectorDraft">
+                        {{ t('connector_connecting') }}
+                      </el-button>
+                      <el-button size="small" @click="cancelConnectorDraft">
+                        {{ t('connector_cancel') }}
+                      </el-button>
+                      <span class="connector-form-hint">{{ t('connectors_settings_hint') }}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
             <section class="settings-section">
               <h3>{{ t('config_file') }}</h3>
               <p class="section-desc">{{ t('settings_config_desc') }}</p>
@@ -1916,7 +2359,10 @@ onBeforeUnmount(() => {
                   @change="importMigration"
                 />
               </div>
-              <p v-if="migrationResult" class="migration-result">{{ migrationResult }}</p>
+              <div v-if="migrationResult" class="error-copy-row">
+                <p class="migration-result">{{ migrationResult }}</p>
+                <CopyChip :text="migrationResult" />
+              </div>
             </section>
 
             <section class="settings-section">
@@ -2047,7 +2493,9 @@ onBeforeUnmount(() => {
           type="error"
           :closable="false"
           show-icon
-        />
+        >
+          <CopyChip :text="t('auth_failed', { msg: store.authError })" />
+        </el-alert>
       </el-form>
       <el-alert
         v-if="ssoErrorText"
@@ -2056,7 +2504,9 @@ onBeforeUnmount(() => {
         :closable="false"
         show-icon
         class="sso-alert"
-      />
+      >
+        <CopyChip :text="ssoErrorText" />
+      </el-alert>
       <div v-if="store.sso.enabled" class="sso-block">
         <el-divider>{{ t('or') }}</el-divider>
         <el-button v-if="!store.isDesktopShell" class="sso-btn" @click="store.loginWithSso()">
@@ -2117,7 +2567,14 @@ onBeforeUnmount(() => {
       </div>
       <div v-else-if="store.runnerError" class="runner-state">
         <div>
-          <el-empty :description="runnerErrorText" />
+          <el-empty :description="runnerErrorText">
+            <template #description>
+              <div class="error-copy-row">
+                <span>{{ runnerErrorText }}</span>
+                <CopyChip :text="runnerErrorText" />
+              </div>
+            </template>
+          </el-empty>
           <el-button
             v-if="store.runnerAppId"
             type="primary"
@@ -2160,7 +2617,9 @@ onBeforeUnmount(() => {
         :closable="false"
         show-icon
         class="create-alert"
-      />
+      >
+        <CopyChip :text="generateHint" />
+      </el-alert>
       <template #footer>
         <el-button @click="editOpen = false">{{ t('close') }}</el-button>
         <el-button type="primary" :loading="store.generating" @click="submitEdit">
@@ -2393,6 +2852,306 @@ onBeforeUnmount(() => {
 .session-del:hover {
   background: #fee2e2;
   color: #dc2626;
+}
+
+.capability-group {
+  width: 100%;
+  margin: 14px 0 4px;
+}
+
+.capability-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.capability-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 12px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 12px;
+  background: var(--el-bg-color);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.capability-card:hover {
+  border-color: var(--el-color-primary);
+}
+
+.capability-card.active {
+  border-color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+}
+
+.capability-desc {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.capability-bullet {
+  font-size: 11px;
+  color: var(--el-text-color-regular);
+}
+
+.capability-hint {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+
+.chat-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 12px;
+  border-top: 1px solid #e5e7eb;
+}
+
+.composer-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 6px;
+}
+
+.connector-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  color: #334155;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.connector-trigger:hover {
+  border-color: #2563eb;
+}
+
+.connector-trigger.open {
+  border-color: #2563eb;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.connector-trigger.off {
+  color: #94a3b8;
+}
+
+.connector-caret {
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.composer-hint {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.connector-panel {
+  padding: 6px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
+}
+
+.connector-panel-title {
+  padding: 2px 6px 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #94a3b8;
+}
+
+.connector-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.connector-row:hover,
+.connector-row.on {
+  background: #f8fafc;
+}
+
+.connector-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.connector-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: #0f172a;
+}
+
+.connector-desc {
+  font-size: 11px;
+  color: #64748b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.connector-note {
+  padding: 6px 6px 2px;
+  font-size: 11px;
+  color: #94a3b8;
+  border-top: 1px solid #eef2f7;
+  margin-top: 4px;
+}
+
+/* 连接器 = 外部服务：已连接 / 未连接两态的标记与连到的目标 */
+.connector-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  margin-left: 4px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 500;
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.connector-badge.off {
+  background: transparent;
+  color: #94a3b8;
+  padding: 0;
+}
+
+.connector-account {
+  font-size: 10px;
+  color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.connector-row.off .connector-name {
+  color: #334155;
+}
+
+/* 设置 → 连接器 */
+.connector-settings {
+  border: 1px solid #eef2f7;
+  border-radius: 12px;
+  background: #fff;
+  padding: 4px 6px;
+}
+
+.connector-setting + .connector-setting {
+  border-top: 1px solid #eef2f7;
+}
+
+.connector-setting-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 8px;
+}
+
+.connector-form {
+  padding: 0 8px 12px 8px;
+}
+
+.connector-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.connector-form-hint {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.connector-error {
+  margin: 0 0 8px;
+  font-size: 11px;
+  color: #b91c1c;
+}
+
+.skill-picker {
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #fff;
+}
+
+.skill-picker-title {
+  padding: 2px 6px 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #94a3b8;
+}
+
+.skill-picker-empty {
+  padding: 6px 7px;
+  font-size: 12px;
+  color: #64748b;
+}
+
+.skill-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.skill-picker-row.active {
+  background: #eff6ff;
+}
+
+.skill-picker-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.skill-picker-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.skill-picker-row.active .skill-picker-name {
+  color: #1d4ed8;
+}
+
+.skill-picker-desc {
+  font-size: 11px;
+  color: #64748b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.skill-picker-hint {
+  font-size: 10px;
+  color: #94a3b8;
+  white-space: nowrap;
 }
 
 .chat-intro {
@@ -2995,8 +3754,6 @@ onBeforeUnmount(() => {
   display: flex;
   gap: 12px;
   align-items: flex-end;
-  padding-top: 12px;
-  border-top: 1px solid #e5e7eb;
 }
 
 .chat-input .el-textarea {

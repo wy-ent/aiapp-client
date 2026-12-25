@@ -5,23 +5,40 @@
 //! Model replies are streamed: visible text and reasoning fragments are pushed
 //! to the UI through [`Progress`] so the chat can render them while the turn is
 //! still running.
+//!
+//! 目录结构：
+//! * 本文件：对话循环（模型请求 → 工具调用 → 结果回填）
+//! * [`file_tools`]：`list_files` / `read_file` / `edit_file` / `write_file`
+//! * [`command_tools`]：`run_command`（工作区根目录执行 shell，带权限门控）
+//! * [`capture`]：`remember_project_capability`（项目能力沉淀的校验与落盘）
+//! * [`items`]：`project_items`（AI 把一条需求 / 待办记进项目）
+
+pub mod capture;
+pub mod cli;
+pub mod items;
+pub mod command_tools;
+pub mod file_tools;
+pub mod team;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{json, Value};
 
 use crate::chat::{ChatMode, LivePermission, PermissionMode};
-use crate::command_tools;
-use crate::file_tools;
-pub use crate::file_tools::can_write;
-use crate::model_api::{self, StreamDelta, ToolCall};
-use crate::prefs::ModelConfig;
-use crate::target::WorkspaceTarget;
+use crate::core::prefs::ModelConfig;
+use crate::model::api::{self, StreamDelta, ToolCall};
+use crate::workspace::target::WorkspaceTarget;
+
+pub use self::file_tools::can_write;
 
 const MAX_UNKNOWN_TOOL_CALLS: usize = 4;
 const MAX_PREVIEW_LINES: usize = 6;
 const MAX_PREVIEW_CHARS: usize = 320;
+/// How much of a `run_command` command text the status line and the live tool
+/// card carry (`正在执行 run_command：…`).
+const MAX_COMMAND_DETAIL_CHARS: usize = 120;
 
 /// Progress events emitted by the agent loop so the UI can show what the
 /// assistant is currently doing instead of a generic "thinking" placeholder.
@@ -32,13 +49,42 @@ pub enum Progress {
     ContentDelta { text: String },
     /// Streamed fragment of the model's thinking / reasoning.
     ReasoningDelta { text: String },
-    RunningTool { name: String, detail: String },
+    RunningTool {
+        name: String,
+        detail: String,
+        /// 这条命令的分类（写死在 [`command_tools::verification_category`]）：
+        /// `run_command` 跑的是编译 / 测试 / 类型检查 / lint 时是 `Some("编译验证")`，
+        /// 状态行据此显示「正在执行-编译验证：cargo build --offline…」而不是
+        /// 「正在执行 run_command：整条流水线…」。其他工具是 `None`。
+        category: Option<String>,
+    },
     /// Streamed chunk of a running command's output, so the chat can show the
     /// output while the command is still executing.
     ToolOutput { text: String },
+    /// Liveness tick of a running command (`run_command`): how long it has been
+    /// running and how long since it printed anything, so the status line can
+    /// show a silent command is still alive instead of looking frozen.
+    /// `waiting` means the command is not running at all: it is waiting for
+    /// another conversation to release the build lock.
+    ToolHeartbeat {
+        elapsed_secs: u64,
+        silent_secs: u64,
+        waiting: bool,
+    },
     /// A tool call finished; the trace carries the structured metadata used by
     /// the compact summary line (`已读取 file.rs L55-124`).
     ToolDone { trace: crate::chat::ToolTrace },
+    /// 当前这一轮是谁在说话：`name` 是「姓名 · 角色」，`id` 是员工 id（状态行
+    /// 的头像据此换成这位员工）。`detail` 是这一步在做什么，为空表示「正在思考」。
+    ///
+    /// 声明之后就一直是这位员工在说，直到下一条 `Speaking` 换人：群聊里成员依次
+    /// 发言后组长落地执行前会再声明一次自己，于是「正在调用模型（第 N 轮）…」这类
+    /// 状态行也带着发言人的名字。只更新状态行，不往时间线里插卡片。
+    Speaking {
+        id: String,
+        name: String,
+        detail: String,
+    },
     /// The model published or updated the execution plan (plan mode).
     PlanUpdated { steps: Vec<crate::chat::PlanStep> },
     /// The client switched the conversation mode mid-turn (e.g. the model
@@ -47,7 +93,7 @@ pub enum Progress {
     /// One model call finished: token usage reported by the provider (zero
     /// when it sent none). Emitted once per call so the UI can accumulate the
     /// real usage without double counting across confirmation continuations.
-    ModelUsage { round: usize, usage: model_api::Usage },
+    ModelUsage { round: usize, usage: api::Usage },
     /// Estimated token split of the request about to be sent (system prompt,
     /// tool definitions, history, tool results and framing overhead).
     ContextEstimate {
@@ -61,11 +107,14 @@ pub enum Progress {
         summarized: usize,
         dropped: usize,
     },
+    /// 这一轮在项目产物目录写出了新的（或更新过）HTML 预览页。立刻报给 UI，
+    /// 让设计稿在模型下一轮弹出确认弹窗之前就已经打开给用户看。
+    DraftPublished { name: String },
 }
 
 /// Build a compact preview snippet for a tool result (at most
 /// `MAX_PREVIEW_LINES` lines / `MAX_PREVIEW_CHARS` chars).
-fn make_preview(text: &str) -> String {
+pub(crate) fn make_preview(text: &str) -> String {
     let mut out = String::new();
     let mut chars = 0usize;
     for (index, line) in text.lines().enumerate() {
@@ -86,7 +135,7 @@ fn make_preview(text: &str) -> String {
         }
     }
     if out.trim().is_empty() {
-        crate::i18n::tr("（空）", "(empty)").to_string()
+        crate::ui::i18n::tr("（空）", "(empty)").to_string()
     } else {
         out
     }
@@ -99,7 +148,7 @@ fn is_cancelled(cancel: &AtomicBool) -> bool {
 }
 
 fn cancelled_err() -> String {
-    model_api::REQUEST_CANCELLED.to_string()
+    api::REQUEST_CANCELLED.to_string()
 }
 
 /// Normalize arguments for duplicate-call detection (ignore whitespace/key
@@ -125,6 +174,18 @@ fn tool_signature(calls: &[ToolCall]) -> String {
         .join("|")
 }
 
+/// `run_command` 的原始命令文本（其他工具返回 `None`）。
+fn command_text(call: &ToolCall) -> Option<String> {
+    if call.name != "run_command" {
+        return None;
+    }
+    serde_json::from_str::<Value>(&call.arguments)
+        .ok()?
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 fn tool_detail(call: &ToolCall) -> String {
     let parsed = serde_json::from_str::<Value>(&call.arguments).ok();
     if let Some(path) = parsed
@@ -134,7 +195,59 @@ fn tool_detail(call: &ToolCall) -> String {
     {
         return path.to_string();
     }
+    // `run_command` has no `path`: show the command itself, so the status line
+    // and the live tool card say what is actually running instead of a bare
+    // tool name (`正在执行 run_command：cargo build --offline…`).
+    if call.name == "run_command" {
+        if let Some(command) = command_text(call) {
+            // 验证命令（编译 / 测试 / 类型检查 / lint）：只留真正做验证的那一段
+            // （`cargo build --offline`）。`cd … && sleep 90 && cargo build … |
+            // grep …` 整条流水线贴到状态行上既长又看不出这是在编译，状态行会另外
+            // 带上分类「编译验证」。
+            if let Some(label) = command_tools::verification_label(&command) {
+                return label;
+            }
+            return short_command(&command, MAX_COMMAND_DETAIL_CHARS);
+        }
+    }
     String::new()
+}
+
+/// 状态行上的分类标签：只有验证命令（编译 / 测试 / 类型检查 / lint）才有。
+fn tool_category(call: &ToolCall) -> Option<String> {
+    let command = command_text(call)?;
+    command_tools::verification_label(&command)?;
+    Some(command_tools::verification_category())
+}
+
+/// Map a live command event onto the progress event the UI understands.
+fn command_event_progress(event: command_tools::CommandEvent) -> Progress {
+    match event {
+        command_tools::CommandEvent::Output(text) => Progress::ToolOutput { text },
+        command_tools::CommandEvent::Heartbeat {
+            elapsed_secs,
+            silent_secs,
+            waiting,
+        } => Progress::ToolHeartbeat {
+            elapsed_secs,
+            silent_secs,
+            waiting,
+        },
+    }
+}
+
+/// One-line, length-bounded rendering of a shell command for the status line
+/// and the live tool card: whitespace runs (newlines included) collapse to a
+/// single space and anything past `max_chars` is dropped. No ellipsis is
+/// appended — the status line (`正在执行 run_command：…`) and the card header
+/// add their own.
+fn short_command(command: &str, max_chars: usize) -> String {
+    let collapsed = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        collapsed.chars().take(max_chars).collect()
+    }
 }
 
 fn summarize_calls(calls: &[ToolCall]) -> String {
@@ -150,7 +263,7 @@ fn summarize_calls(calls: &[ToolCall]) -> String {
         })
         .collect();
     if parts.is_empty() {
-        crate::i18n::tr("未知工具", "unknown tool").to_string()
+        crate::ui::i18n::tr("未知工具", "unknown tool").to_string()
     } else {
         parts.join("、")
     }
@@ -167,7 +280,7 @@ pub struct PendingWrite {
     /// so the round counter does not reset after a confirmation).
     pub model_calls: u64,
     /// Token usage accumulated so far for this request.
-    pub usage: model_api::Usage,
+    pub usage: api::Usage,
 }
 
 /// A requirement confirmation requested by the model itself through the
@@ -182,7 +295,7 @@ pub struct PendingQuestion {
     /// Model calls made so far for this request.
     pub model_calls: u64,
     /// Token usage accumulated so far for this request.
-    pub usage: model_api::Usage,
+    pub usage: api::Usage,
 }
 
 pub struct AgentResult {
@@ -199,7 +312,19 @@ pub struct AgentResult {
     /// confirmation continuations).
     pub model_calls: u64,
     /// Token usage of this request so far.
-    pub usage: model_api::Usage,
+    pub usage: api::Usage,
+    /// 这条回复是哪位 AI 员工说的（员工 id）。单聊 / 群聊才有；普通对话为 `None`。
+    pub speaker: Option<String>,
+    /// 群聊里其他成员在本轮的发言（按发言顺序）：调用方在落这条回复之前先把它们
+    /// 依次写进对话记录，群聊才真的能看到每个人说了什么。
+    pub group_messages: Vec<team::GroupMessage>,
+    /// 本轮沉淀下来的项目能力（技能 / 规则 / 记忆）与提示条，最多
+    /// [`crate::chat::MAX_CAPTURE_NOTICES`] 条：调用方把它们挂到这条回复上，并把
+    /// `AutoApplied` 的规则 / 记忆条目写进 chat store。
+    pub captures: Vec<crate::chat::CaptureNotice>,
+    /// 本轮由 AI 记入项目的需求 / 待办提示条，最多 [`crate::chat::MAX_ITEM_NOTICES`] 条：
+    /// 调用方把它们挂到这条回复上，并把条目写进 chat store（`app/items.rs`）。
+    pub item_notices: Vec<crate::chat::ItemNotice>,
 }
 
 fn tool_message(call: &ToolCall, content: String) -> Value {
@@ -272,7 +397,7 @@ fn parse_plan_args(arguments: &str) -> Result<Vec<crate::chat::PlanStep>, String
         .get("steps")
         .and_then(Value::as_array)
         .ok_or_else(|| {
-            crate::i18n::tr("缺少 steps 参数", "Missing steps parameter").to_string()
+            crate::ui::i18n::tr("缺少 steps 参数", "Missing steps parameter").to_string()
         })?;
     let mut steps: Vec<PlanStep> = Vec::new();
     for item in items {
@@ -302,7 +427,7 @@ fn parse_plan_args(arguments: &str) -> Result<Vec<crate::chat::PlanStep>, String
         steps.push(PlanStep::new(title, status));
     }
     if steps.is_empty() {
-        return Err(crate::i18n::tr(
+        return Err(crate::ui::i18n::tr(
             "计划至少需要 1 个步骤",
             "A plan needs at least 1 step",
         )
@@ -352,7 +477,7 @@ fn parse_confirmation_args(arguments: &str) -> Result<(String, Vec<String>), Str
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .ok_or_else(|| {
-            crate::i18n::tr(
+            crate::ui::i18n::tr(
                 "缺少 question 参数",
                 "Missing question parameter",
             )
@@ -373,14 +498,14 @@ fn parse_confirmation_args(arguments: &str) -> Result<(String, Vec<String>), Str
         })
         .unwrap_or_default();
     if options.len() < 2 {
-        return Err(crate::i18n::tr(
+        return Err(crate::ui::i18n::tr(
             "需求确认至少需要 2 个选项",
             "A requirement confirmation needs at least 2 options",
         )
         .to_string());
     }
     if options.len() > 5 {
-        return Err(crate::i18n::tr(
+        return Err(crate::ui::i18n::tr(
             "需求确认最多支持 5 个选项",
             "A requirement confirmation supports at most 5 options",
         )
@@ -399,6 +524,12 @@ pub fn plan_tool_available(mode: ChatMode) -> bool {
 pub fn agent_tool_definitions(permission: PermissionMode, mode: ChatMode) -> Vec<Value> {
     let mut tools = file_tools::tool_definitions(permission, mode);
     tools.push(confirmation_tool_definition());
+    // 项目能力沉淀：任何模式都可用（它只往项目自己的 store / `.aiapp/skills/` 写，
+    // 不动工作区代码，所以不受权限模式限制；只读模式也照着「高置信度自动落盘」走）。
+    tools.push(capture::tool_definition());
+    // 项目需求与待办：同样只往项目自己的 store 里记条目（不动工作区代码），任何
+    // 权限模式都可用。
+    tools.push(items::tool_definition());
     if plan_tool_available(mode) {
         tools.push(plan_tool_definition());
     }
@@ -406,6 +537,90 @@ pub fn agent_tool_definitions(permission: PermissionMode, mode: ChatMode) -> Vec
         tools.push(command_tools::tool_definition());
     }
     tools
+}
+
+/// 按工具白名单过滤后的 [`agent_tool_definitions`]（自定义智能体档案的「可用工具」）。
+/// `allowed` 为 `None` 或空时就是默认工具集。
+pub fn agent_tool_definitions_filtered(
+    permission: PermissionMode,
+    mode: ChatMode,
+    allowed: Option<&[String]>,
+) -> Vec<Value> {
+    filter_tools(agent_tool_definitions(permission, mode), allowed)
+}
+
+/// Tools of a 团队协作 member: read-only, plus its own plan.
+///
+/// A member is a sub-agent of the lead agent (see [`team`]): it only inspects
+/// the workspace and reports back. It never gets write tools, command
+/// execution or the requirement-confirmation tool, so the parallel phase cannot
+/// touch a file (and therefore cannot race with anything). `update_plan` is
+/// offered because a plan is read-only metadata — it only tells the UI what
+/// this member intends to do, and it is shown above the composer under that
+/// member's name.
+pub fn sub_agent_tool_definitions() -> Vec<Value> {
+    let mut tools = file_tools::tool_definitions(PermissionMode::ReadOnly, ChatMode::Ask);
+    tools.push(plan_tool_definition());
+    tools
+}
+
+/// 本轮新写出的设计稿预览页：本轮开始前项目产物目录里 HTML 预览页的快照，以及
+/// 本轮已经报给 UI 的那张稿子（`-vN.html`）。
+///
+/// 这里只做「发现并报给 UI」：产物目录里多出一张新的（或更新过的）预览页，就立刻
+/// 通知 App 打开预览，让用户在模型弹出确认弹窗之前先看到稿子。「先出界面稿、等用户
+/// 说『开始实现』再改实现代码」这条固定规则写在系统提示里（见
+/// `app::prompt::design_draft_rule`），代码层面不再拦写工具的调用。
+struct DraftWatch {
+    /// 项目产物目录（远程工作区、只读的团队成员为 `None`：不参与这条规则）。
+    dir: Option<PathBuf>,
+    /// 本轮开始前已有的 HTML 预览页快照。
+    slots: Vec<crate::preview::drafts::PreviewSlot>,
+    /// 本轮新写出（或更新过）的设计稿预览页（相对产物目录的路径）。
+    published: Option<String>,
+}
+
+impl DraftWatch {
+    /// 主 agent 的一轮：记下项目产物目录与开始前的预览页快照。
+    fn start(target: &WorkspaceTarget) -> Self {
+        let dir = crate::preview::drafts::draft_dir(target);
+        let slots = dir
+            .as_deref()
+            .map(crate::preview::drafts::preview_slots)
+            .unwrap_or_default();
+        Self {
+            dir,
+            slots,
+            published: None,
+        }
+    }
+
+    /// 不参与这条规则（只读的团队成员）。
+    fn off() -> Self {
+        Self {
+            dir: None,
+            slots: Vec::new(),
+            published: None,
+        }
+    }
+
+    /// 跑完 `run_command` 后看一眼产物目录：这一轮新写出（或更新过）HTML 预览页，
+    /// 就算「这一轮出完设计稿」。（写工具进不了产物目录：它只认工作区相对路径。）
+    ///
+    /// 返回刚发布的那张预览页的相对路径（这一轮第一次判定出稿时），调用方据此
+    /// 立刻通知 UI 打开预览，而不是等到整轮结束。
+    fn note_command(&mut self) -> Option<String> {
+        let dir = self.dir.as_deref()?;
+        let after = crate::preview::drafts::preview_slots(dir);
+        let name = crate::preview::drafts::fresh_preview(&self.slots, &after)?;
+        // 同一张稿子只报一次（之后的 `run_command` 不再重复通知 UI）；又出了新
+        // 的一版（v2）才再报一次。
+        if self.published.as_deref() == Some(name.as_str()) {
+            return None;
+        }
+        self.published = Some(name.clone());
+        Some(name)
+    }
 }
 
 struct LoopState {
@@ -421,28 +636,59 @@ struct LoopState {
     /// confirmation so the round counter keeps going instead of resetting).
     model_calls: u64,
     /// Token usage accumulated so far for this request.
-    usage: model_api::Usage,
+    usage: api::Usage,
+    /// True for a 团队协作 member: the loop then uses the read-only tool set
+    /// and never pauses for a requirement confirmation.
+    sub_agent: bool,
+    /// 本轮新写出的设计稿预览页：产物目录快照 + 已经报给 UI 的稿子名。
+    drafts: DraftWatch,
+    /// 项目能力沉淀：这一轮可用的项目快照（项目根、自动开关、已有条目）。落盘后
+    /// 新条目会追加进去，让同一轮里重复的沉淀也判为 `duplicate`。
+    capture: capture::CaptureContext,
+    /// 本轮已经产出的沉淀提示条（最多 [`crate::chat::MAX_CAPTURE_NOTICES`] 条）。
+    captures: Vec<crate::chat::CaptureNotice>,
+    /// 本轮由 AI 记入项目的需求 / 待办提示条（最多 [`crate::chat::MAX_ITEM_NOTICES`] 条）。
+    item_notices: Vec<crate::chat::ItemNotice>,
+    /// 工具白名单：`Some(list)` 时只把 list 里列出的工具交给模型（自定义智能体档案的
+    /// 「可用工具」）；`None` = 默认工具集（按权限 / 模式生成）。
+    allowed_tools: Option<Vec<String>>,
 }
 
-/// Ask the model for the next turn. Streaming is preferred; providers that
-/// reject `"stream": true` (or a broken SSE stream) fall back to a single
-/// non-streaming request.
+/// 按白名单过滤工具定义：只留名字在 `allowed` 里的工具。`None` / 空 = 不过滤。
+fn filter_tools(tools: Vec<Value>, allowed: Option<&[String]>) -> Vec<Value> {
+    let Some(allowed) = allowed.filter(|list| !list.is_empty()) else {
+        return tools;
+    };
+    tools
+        .into_iter()
+        .filter(|tool| {
+            tool.get("function")
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(|name| allowed.iter().any(|item| item == name))
+        })
+        .collect()
+}
+
+/// Ask the model for the next turn.
+///
+/// Streaming is preferred. The fallback to a plain non-streaming request lives
+/// inside [`api::chat_completion_stream`] and only fires when the server
+/// rejects `stream` outright or answers with an unusable stream — never for
+/// 429 / 5xx / network failures: re-sending those would turn one rate-limited
+/// request into two and burn the quota twice.
 fn request_reply(
     config: &ModelConfig,
     messages: &[Value],
     tools: Option<&[Value]>,
     cancel: &AtomicBool,
     progress: &ProgressSink,
-) -> Result<model_api::ChatReply, String> {
+) -> Result<api::ChatReply, String> {
     let sink = |delta: StreamDelta| match delta {
         StreamDelta::Content(text) => progress(Progress::ContentDelta { text }),
         StreamDelta::Reasoning(text) => progress(Progress::ReasoningDelta { text }),
     };
-    match model_api::chat_completion_stream(config, messages, tools, Some(cancel), &sink) {
-        Ok(reply) => Ok(reply),
-        Err(err) if err == model_api::REQUEST_CANCELLED => Err(err),
-        Err(_) => model_api::chat_completion_cancellable(config, messages, tools, Some(cancel)),
-    }
+    api::chat_completion_stream(config, messages, tools, Some(cancel), &sink)
 }
 
 fn run_loop(
@@ -466,8 +712,13 @@ fn run_loop(
         }
         // The permission mode may have been switched in the UI while this turn
         // is still running: rebuild the tool list so the change applies to the
-        // very next model call.
-        state.tools = agent_tool_definitions(state.permission.get(), state.mode);
+        // very next model call. A 团队协作 member keeps its fixed read-only set.
+        state.tools = if state.sub_agent {
+            sub_agent_tool_definitions()
+        } else {
+            let tools = agent_tool_definitions(state.permission.get(), state.mode);
+            filter_tools(tools, state.allowed_tools.as_deref())
+        };
         // Keep the single-turn context inside the model window: truncate old
         // tool results before the next request, then report the split.
         prune_tool_results(&mut state.messages, &state.tools, config.context_size);
@@ -523,7 +774,7 @@ fn run_loop(
 
         if reply.tool_calls.is_empty() {
             let text = if reply.content.trim().is_empty() {
-                crate::i18n::tr("模型未返回文本内容", "The model returned no text").to_string()
+                crate::ui::i18n::tr("模型未返回文本内容", "The model returned no text").to_string()
             } else {
                 reply.content
             };
@@ -536,6 +787,10 @@ fn run_loop(
                 wrote_files: state.wrote_files,
                 model_calls: state.model_calls,
                 usage: state.usage.clone(),
+                speaker: None,
+                group_messages: Vec::new(),
+                captures: state.captures.clone(),
+                item_notices: state.item_notices.clone(),
             });
         }
 
@@ -563,6 +818,10 @@ fn run_loop(
                 wrote_files: state.wrote_files,
                 model_calls: state.model_calls,
                 usage: state.usage.clone(),
+                speaker: None,
+                group_messages: Vec::new(),
+                captures: state.captures.clone(),
+                item_notices: state.item_notices.clone(),
             });
         }
         last_signature = Some(signature);
@@ -591,7 +850,7 @@ fn run_loop(
                 round_repeats += 1;
                 state.messages.push(tool_message(
                     call,
-                    crate::i18n::tr(
+                    crate::ui::i18n::tr(
                         "Error: 该操作已经执行过，结果在上方，请勿重复调用；请基于已有结果继续或直接给出最终回复。",
                         "Error: this operation was already executed and its result is above; do not repeat it—continue based on the existing result or give a final answer.",
                     )
@@ -603,6 +862,7 @@ fn run_loop(
             progress(Progress::RunningTool {
                 name: call.name.clone(),
                 detail: detail.clone(),
+                category: tool_category(call),
             });
             let mut preview = String::new();
             let mut is_unknown = false;
@@ -615,7 +875,7 @@ fn run_loop(
                     match target.list_files(400) {
                         Ok(files) => {
                             let body = if files.is_empty() {
-                                crate::i18n::tr("（工作区没有文件）", "(no files in workspace)").to_string()
+                                crate::ui::i18n::tr("（工作区没有文件）", "(no files in workspace)").to_string()
                             } else {
                                 files.join("\n")
                             };
@@ -654,7 +914,7 @@ fn run_loop(
                 "write_file" => {
                     trace.kind = crate::chat::ToolKind::Write;
                     if !can_write(permission, state.mode) {
-                        let result = crate::i18n::tr(
+                        let result = crate::ui::i18n::tr(
                             "Error: 当前权限或模式不允许修改文件",
                             "Error: current permission or mode does not allow modifying files",
                         )
@@ -699,46 +959,21 @@ fn run_loop(
                             }
                         }
                     } else {
-                        let result = match file_tools::parse_write_args(&call.arguments) {
-                            Ok((path, content)) => {
-                                if let Some(reason) = file_tools::write_block_reason(
-                                    target,
-                                    &path,
-                                    &content,
-                                    &state.tool_state,
-                                ) {
-                                    preview = make_preview(&reason);
-                                    trace.failed = true;
-                                    reason
-                                } else {
-                                    let existing = target.read_text_file(&path)
-                                        .map(|file| file.content)
-                                        .unwrap_or_default();
-                                    let (added, removed) =
-                                        file_tools::line_diff_stats(&existing, &content);
-                                    match target.write_text_file(&path, &content) {
-                                        Ok(()) => {
-                                            state.wrote_files = true;
-                                            state.tool_state.mark_written(&path);
-                                            let note = crate::trf!(
-                                                "已写入 {path}（{} 字符）",
-                                                "Wrote {path} ({} chars)",
-                                                content.chars().count()
-                                            );
-                                            preview = make_preview(&format!("{note}\n{content}"));
-                                            trace.target = path.clone();
-                                            trace.added = added;
-                                            trace.removed = removed;
-                                            note
-                                        }
-                                        Err(err) => {
-                                            let result = format!("Error: {err}");
-                                            preview = make_preview(&result);
-                                            trace.failed = true;
-                                            result
-                                        }
-                                    }
-                                }
+                        let result = match file_tools::write_file_tool(
+                            target,
+                            &call.arguments,
+                            &mut state.tool_state,
+                        ) {
+                            Ok(outcome) => {
+                                state.wrote_files = true;
+                                preview = make_preview(&format!(
+                                    "{}\n{}",
+                                    outcome.note, outcome.content
+                                ));
+                                trace.target = outcome.path.clone();
+                                trace.added = outcome.added;
+                                trace.removed = outcome.removed;
+                                outcome.note
                             }
                             Err(err) => {
                                 let result = format!("Error: {err}");
@@ -753,7 +988,7 @@ fn run_loop(
                 "edit_file" => {
                     trace.kind = crate::chat::ToolKind::Edit;
                     if !can_write(permission, state.mode) {
-                        let result = crate::i18n::tr(
+                        let result = crate::ui::i18n::tr(
                             "Error: 当前权限或模式不允许修改文件",
                             "Error: current permission or mode does not allow modifying files",
                         )
@@ -780,10 +1015,13 @@ fn run_loop(
                             }
                         }
                     } else {
-                        match file_tools::edit_file_detailed(target, &call.arguments) {
+                        match file_tools::edit_file_detailed_in(
+                            target,
+                            &call.arguments,
+                            &mut state.tool_state,
+                        ) {
                             Ok(outcome) => {
                                 state.wrote_files = true;
-                                state.tool_state.invalidate(&outcome.path);
                                 // Show the actual change (unified-diff style)
                                 // rather than a character-count summary.
                                 preview = if outcome.diff.is_empty() {
@@ -811,7 +1049,7 @@ fn run_loop(
                         trace.target = args.command.clone();
                     }
                     if !command_tools::can_run_commands(permission, state.mode) {
-                        let result = crate::i18n::tr(
+                        let result = crate::ui::i18n::tr(
                             "Error: 当前权限或模式不允许执行命令",
                             "Error: current permission or mode does not allow running commands",
                         )
@@ -842,23 +1080,28 @@ fn run_loop(
                                 state.messages.push(tool_message(call, result));
                             }
                             Ok(_) => {
-                                let mut stream = |chunk: &str| {
-                                    progress(Progress::ToolOutput {
-                                        text: chunk.to_string(),
-                                    });
+                                let mut stream = |event: command_tools::CommandEvent| {
+                                    progress(command_event_progress(event));
                                 };
                                 match command_tools::run_command_streaming(
                                     target,
                                     &call.arguments,
                                     cancel,
                                     Some(&mut stream),
+                                    state.tool_state.scope(),
                                 ) {
                                     Ok(result) => {
                                         state.wrote_files = true;
+                                        // 设计稿：命令跑完看一眼产物目录，这一轮写出
+                                        // 设计稿预览页的话就记下来，并立刻告诉 UI ——
+                                        // 用户要在模型弹出确认弹窗之前就看到这张稿子。
+                                        if let Some(name) = state.drafts.note_command() {
+                                            progress(Progress::DraftPublished { name });
+                                        }
                                         preview = make_preview(&result);
                                         state.messages.push(tool_message(call, result));
                                     }
-                                    Err(err) if err == model_api::REQUEST_CANCELLED => {
+                                    Err(err) if err == api::REQUEST_CANCELLED => {
                                         return Err(cancelled_err());
                                     }
                                     Err(err) => {
@@ -876,8 +1119,10 @@ fn run_loop(
                     trace.kind = crate::chat::ToolKind::Plan;
                     // Publishing a plan is what defines plan mode: when the
                     // model decides to plan in edit / debug mode, the turn
-                    // continues in plan mode (and the UI shows it).
-                    let switched = !matches!(state.mode, ChatMode::Plan);
+                    // continues in plan mode (and the UI shows it). A team
+                    // member (sub-agent) stays in its read-only mode: its plan
+                    // is just recorded under its own name.
+                    let switched = !state.sub_agent && !matches!(state.mode, ChatMode::Plan);
                     if switched {
                         state.mode = ChatMode::Plan;
                         progress(Progress::ModeChanged {
@@ -911,7 +1156,12 @@ fn run_loop(
                                 "{done}/{total} 步",
                                 "{done}/{total} steps"
                             );
-                            let result = if switched {
+                            let result = if state.sub_agent {
+                                crate::trf!(
+                                    "计划已记录（{done}/{total} 已完成），会显示在输入框上方、标着你的名字；有新进展就再调用 update_plan 更新。\n{body}",
+                                    "Plan recorded ({done}/{total} done) and shown above the composer under your name; call update_plan again as the work progresses.\n{body}"
+                                )
+                            } else if switched {
                                 crate::trf!(
                                     "已切换到规划模式。计划已更新（{done}/{total} 已完成），已显示在输入框上方。请按计划继续执行，并在每步开始/结束时再次调用 update_plan 更新状态。\n{body}",
                                     "Switched to Plan mode. Plan updated ({done}/{total} done) and shown above the composer. Continue with the plan and call update_plan again as each step starts and finishes.\n{body}"
@@ -935,8 +1185,25 @@ fn run_loop(
                 }
                 "request_confirmation" => {
                     trace.kind = crate::chat::ToolKind::Confirm;
+                    // A 团队协作 member has no confirmation tool and nobody to
+                    // ask: tell it to just report what it found.
+                    if state.sub_agent {
+                        let result = crate::ui::i18n::tr(
+                            "Error: 你是团队成员，不能向用户提问；请直接给出结论与建议。",
+                            "Error: you are a team member and cannot ask the user; report your findings and recommendations directly.",
+                        )
+                        .to_string();
+                        preview = make_preview(&result);
+                        trace.failed = true;
+                        state.messages.push(tool_message(call, result));
+                        trace.preview = preview;
+                        executed.insert(call_sig);
+                        round_work += 1;
+                        progress(Progress::ToolDone { trace });
+                        continue;
+                    }
                     if reply.tool_calls.len() > 1 {
-                        let result = crate::i18n::tr(
+                        let result = crate::ui::i18n::tr(
                             "Error: request_confirmation 必须单独调用，不能和其它工具放在同一轮；请先确认需求，收到答复后再调用其它工具",
                             "Error: request_confirmation must be called alone, not in the same round as other tools; confirm requirements first and call other tools after the answer",
                         )
@@ -966,6 +1233,10 @@ fn run_loop(
                                     wrote_files: state.wrote_files,
                                     model_calls: state.model_calls,
                                     usage: state.usage.clone(),
+                                    speaker: None,
+                                    group_messages: Vec::new(),
+                                    captures: state.captures.clone(),
+                                    item_notices: state.item_notices.clone(),
                                 });
                             }
                             Err(err) => {
@@ -977,16 +1248,83 @@ fn run_loop(
                         }
                     }
                 }
+                capture::CAPTURE_TOOL => {
+                    trace.kind = crate::chat::ToolKind::Capture;
+                    // 只读的团队成员没有沉淀工具，也不该给项目留东西。
+                    if state.sub_agent {
+                        let result = crate::ui::i18n::tr(
+                            "Error: 你是团队成员，不能沉淀项目能力；请把结论汇报给组长。",
+                            "Error: you are a team member and cannot capture project capabilities; report your findings to the lead.",
+                        )
+                        .to_string();
+                        preview = make_preview(&result);
+                        trace.failed = true;
+                        state.messages.push(tool_message(call, result));
+                    } else {
+                        let (content, notice) =
+                            capture::remember(&mut state.capture, &call.arguments);
+                        if let Some(notice) = notice {
+                            trace.target = notice.title.clone();
+                            if notice.status == crate::chat::CaptureStatus::Failed {
+                                trace.failed = true;
+                            }
+                            // 一条回复最多挂 MAX_CAPTURE_NOTICES 条：多出来的提示条
+                            // 丢掉（工具结果照常回给模型，它知道已经存下了）。
+                            if state.captures.len() < crate::chat::MAX_CAPTURE_NOTICES {
+                                state.captures.push(notice);
+                            }
+                        } else if content.contains("\"rejected\"") {
+                            trace.failed = true;
+                        }
+                        preview = make_preview(&content);
+                        state.messages.push(tool_message(call, content));
+                    }
+                }
+                items::ITEMS_TOOL => {
+                    trace.kind = crate::chat::ToolKind::ProjectItem;
+                    // 只读的团队成员没有这个工具，也不该给项目里记东西。
+                    if state.sub_agent {
+                        let result = crate::ui::i18n::tr(
+                            "Error: 你是团队成员，不能往项目里记需求 / 待办；请把结论汇报给组长。",
+                            "Error: you are a team member and cannot add requirements / to-dos to the project; report your findings to the lead.",
+                        )
+                        .to_string();
+                        preview = make_preview(&result);
+                        trace.failed = true;
+                        state.messages.push(tool_message(call, result));
+                    } else {
+                        let (content, notice) = items::handle(&call.arguments);
+                        if let Some(notice) = notice {
+                            trace.target = notice.title.clone();
+                            // 一条回复最多挂 MAX_ITEM_NOTICES 条（多出来的提示条丢掉，
+                            // 工具结果照常回给模型，它知道已经要求记下了）。
+                            if state.item_notices.len() < crate::chat::MAX_ITEM_NOTICES {
+                                state.item_notices.push(notice);
+                            }
+                        } else if content.contains("\"rejected\"") {
+                            trace.failed = true;
+                        }
+                        preview = make_preview(&content);
+                        state.messages.push(tool_message(call, content));
+                    }
+                }
                 other => {
                     is_unknown = true;
                     unknown_tool_calls += 1;
                     unknown_names.push(other.to_string());
-                    let mut available = String::from("list_files, read_file, request_confirmation");
+                    let mut available = if state.sub_agent {
+                        String::from("list_files, read_file, update_plan")
+                    } else {
+                        String::from("list_files, read_file, request_confirmation")
+                    };
                     if can_write(permission, state.mode) {
                         available.push_str(", edit_file, write_file");
                     }
-                    if plan_tool_available(state.mode) {
+                    if plan_tool_available(state.mode) && !state.sub_agent {
                         available.push_str(", update_plan");
+                    }
+                    if !state.sub_agent {
+                        available.push_str(", remember_project_capability");
                     }
                     if command_tools::can_run_commands(permission, state.mode) {
                         available.push_str(", run_command");
@@ -1025,6 +1363,10 @@ fn run_loop(
                 wrote_files: state.wrote_files,
                 model_calls: state.model_calls,
                 usage: state.usage.clone(),
+                speaker: None,
+                group_messages: Vec::new(),
+                captures: state.captures.clone(),
+                item_notices: state.item_notices.clone(),
             });
         }
         if !pending_calls.is_empty() {
@@ -1042,6 +1384,10 @@ fn run_loop(
                 wrote_files: state.wrote_files,
                 model_calls: state.model_calls,
                 usage: state.usage.clone(),
+                speaker: None,
+                group_messages: Vec::new(),
+                captures: state.captures.clone(),
+                item_notices: state.item_notices.clone(),
             });
         }
         if round_work == 0 && round_repeats > 0 {
@@ -1061,6 +1407,10 @@ fn run_loop(
                     wrote_files: state.wrote_files,
                     model_calls: state.model_calls,
                     usage: state.usage.clone(),
+                    speaker: None,
+                    group_messages: Vec::new(),
+                    captures: state.captures.clone(),
+                    item_notices: state.item_notices.clone(),
                 });
             }
         } else {
@@ -1214,7 +1564,7 @@ pub fn compact_messages_if_needed(
         json!({ "role": "user", "content": transcript }),
     ];
     let mut summary = String::new();
-    if let Ok(reply) = model_api::chat_completion_cancellable(
+    if let Ok(reply) = api::chat_completion_cancellable(
         config,
         &summary_messages,
         None,
@@ -1260,23 +1610,23 @@ pub fn generate_title(config: &ModelConfig, user_text: &str) -> Result<String, S
     let excerpt: String = user_text.trim().chars().take(1200).collect();
     if excerpt.is_empty() {
         return Err(
-            crate::i18n::tr("没有可用的需求内容", "No request text to summarize").to_string(),
+            crate::ui::i18n::tr("没有可用的需求内容", "No request text to summarize").to_string(),
         );
     }
     let messages = vec![
         json!({
             "role": "system",
-            "content": crate::i18n::tr(
+            "content": crate::ui::i18n::tr(
                 "你负责为编程对话生成标题。根据用户的第一条需求，用不超过 12 个字概括主题（动宾短语，不要引号、书名号、句号或任何解释），只输出标题本身。",
                 "You name coding conversations. Summarize the user's first request as a short title (at most 6 words, no quotes, punctuation or explanation); output the title only."
             ),
         }),
         json!({ "role": "user", "content": excerpt }),
     ];
-    let reply = model_api::chat_completion(config, &messages, None)?;
+    let reply = api::chat_completion(config, &messages, None)?;
     let title = crate::chat::sanitize_generated_title(&reply.content);
     if title.is_empty() {
-        Err(crate::i18n::tr(
+        Err(crate::ui::i18n::tr(
             "模型没有返回可用的标题",
             "The model returned no usable title",
         )
@@ -1338,16 +1688,94 @@ pub fn run_with_live_permission(
     cancel: &AtomicBool,
     progress: &ProgressSink,
 ) -> Result<AgentResult, String> {
-    let tools = agent_tool_definitions(permission.get(), mode);
+    run_with_live_permission_scoped(
+        "",
+        config,
+        target,
+        permission,
+        mode,
+        messages,
+        capture::CaptureContext::off(),
+        None,
+        cancel,
+        progress,
+    )
+}
+
+/// Like [`run_with_live_permission`], but keyed by a `scope` (the conversation
+/// id) so file fingerprints recorded by earlier turns of the same conversation
+/// still apply: an edit is refused when another conversation changed the file.
+///
+/// `allowed_tools` 是这条对话选的智能体档案的工具白名单（`None` / 空 = 默认工具集）：
+/// 每一轮重建工具定义后按它过滤，模型看不到白名单以外的工具。
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_live_permission_scoped(
+    scope: &str,
+    config: &ModelConfig,
+    target: &WorkspaceTarget,
+    permission: LivePermission,
+    mode: ChatMode,
+    messages: Vec<Value>,
+    capture: capture::CaptureContext,
+    allowed_tools: Option<Vec<String>>,
+    cancel: &AtomicBool,
+    progress: &ProgressSink,
+) -> Result<AgentResult, String> {
+    let tools = filter_tools(
+        agent_tool_definitions(permission.get(), mode),
+        allowed_tools.as_deref(),
+    );
     let mut state = LoopState {
         messages,
         wrote_files: false,
         tools,
         permission,
         mode,
-        tool_state: file_tools::ToolState::default(),
+        tool_state: file_tools::ToolState::with_scope(scope),
         model_calls: 0,
-        usage: model_api::Usage::default(),
+        usage: api::Usage::default(),
+        sub_agent: false,
+        drafts: DraftWatch::start(target),
+        capture,
+        captures: Vec::new(),
+        item_notices: Vec::new(),
+        allowed_tools,
+    };
+    run_loop(config, target, &mut state, cancel, progress)
+}
+
+/// Run one 团队协作 member: a read-only sub-agent loop of its own, keyed by its
+/// own scope so its reads never stand in for the lead agent's read-before-write
+/// discipline. Used by [`team::run_members`], which calls it on a thread per
+/// member.
+pub(crate) fn run_sub_agent(
+    scope: &str,
+    config: &ModelConfig,
+    target: &WorkspaceTarget,
+    messages: Vec<Value>,
+    cancel: &AtomicBool,
+    progress: &ProgressSink,
+) -> Result<AgentResult, String> {
+    let tools = sub_agent_tool_definitions();
+    let mut state = LoopState {
+        messages,
+        wrote_files: false,
+        tools,
+        // ReadOnly + Ask: even if the model asks for a write tool it is refused
+        // by the loop, and no write tool is offered in the first place.
+        permission: LivePermission::new(PermissionMode::ReadOnly),
+        mode: ChatMode::Ask,
+        tool_state: file_tools::ToolState::with_scope(scope),
+        model_calls: 0,
+        usage: api::Usage::default(),
+        sub_agent: true,
+        // 只读成员不参与设计稿规则（也写不了东西）。
+        drafts: DraftWatch::off(),
+        // 只读成员也不沉淀项目能力（它没有沉淀工具）。
+        capture: capture::CaptureContext::off(),
+        captures: Vec::new(),
+        item_notices: Vec::new(),
+        allowed_tools: None,
     };
     run_loop(config, target, &mut state, cancel, progress)
 }
@@ -1393,13 +1821,13 @@ fn pending_action(call: &ToolCall, permission: PermissionMode, target: &Workspac
         }
         PermissionMode::Ask => PendingAction::KeepPending,
         PermissionMode::ReadOnly => PendingAction::Forbid(if is_command {
-            crate::i18n::tr(
+            crate::ui::i18n::tr(
                 "Error: 当前权限或模式不允许执行命令",
                 "Error: current permission or mode does not allow running commands",
             )
             .to_string()
         } else {
-            crate::i18n::tr(
+            crate::ui::i18n::tr(
                 "Error: 当前权限或模式不允许修改文件",
                 "Error: current permission or mode does not allow modifying files",
             )
@@ -1415,6 +1843,7 @@ fn run_pending_call(
     cancel: &AtomicBool,
     wrote_files: &mut bool,
     progress: &ProgressSink,
+    scope: &str,
 ) -> Result<String, String> {
     // A queued call runs the same way as a direct one, so it also shows up in
     // the live timeline (with streamed output for `run_command`).
@@ -1422,12 +1851,16 @@ fn run_pending_call(
     progress(Progress::RunningTool {
         name: call.name.clone(),
         detail: detail.clone(),
+        category: tool_category(call),
     });
     let mut trace = crate::chat::ToolTrace::new(call.name.clone(), detail)
         .with_kind(crate::chat::ToolTrace::kind_for_tool(&call.name));
     let mut preview_override: Option<String> = None;
+    // Same conversation scope as the turn that queued the call, so the
+    // fingerprints recorded before the confirmation still apply.
+    let mut tool_state = file_tools::ToolState::with_scope(scope);
     let outcome = if call.name == "edit_file" {
-        match file_tools::edit_file_detailed(target, &call.arguments) {
+        match file_tools::edit_file_detailed_in(target, &call.arguments, &mut tool_state) {
             Ok(edit) => {
                 *wrote_files = true;
                 trace.target = edit.path.clone();
@@ -1448,44 +1881,35 @@ fn run_pending_call(
         if let Ok(args) = command_tools::parse_command_args(&call.arguments) {
             trace.target = args.command;
         }
-        let mut stream = |chunk: &str| {
-            progress(Progress::ToolOutput {
-                text: chunk.to_string(),
-            });
+        let mut stream = |event: command_tools::CommandEvent| {
+            progress(command_event_progress(event));
         };
         match command_tools::run_command_streaming(
             target,
             &call.arguments,
             cancel,
             Some(&mut stream),
+            scope,
         ) {
             Ok(command_result) => {
                 *wrote_files = true;
                 Ok(command_result)
             }
-            Err(err) if err == model_api::REQUEST_CANCELLED => return Err(cancelled_err()),
+            Err(err) if err == api::REQUEST_CANCELLED => return Err(cancelled_err()),
             Err(err) => {
                 trace.failed = true;
                 Ok(format!("Error: {err}"))
             }
         }
     } else {
-        Ok(match file_tools::parse_write_args(&call.arguments) {
-            Ok((path, content)) => match target.write_text_file(&path, &content) {
-                Ok(()) => {
-                    *wrote_files = true;
-                    trace.target = path.clone();
-                    crate::trf!(
-                        "已写入 {path}（{} 字符）",
-                        "Wrote {path} ({} chars)",
-                        content.chars().count()
-                    )
-                }
-                Err(err) => {
-                    trace.failed = true;
-                    format!("Error: {err}")
-                }
-            },
+        Ok(match file_tools::write_file_tool(target, &call.arguments, &mut tool_state) {
+            Ok(write) => {
+                *wrote_files = true;
+                trace.target = write.path.clone();
+                trace.added = write.added;
+                trace.removed = write.removed;
+                write.note
+            }
             Err(err) => {
                 trace.failed = true;
                 format!("Error: {err}")
@@ -1513,13 +1937,13 @@ fn denial_message(name: &str, note: Option<&str>) -> String {
             )
         }
     } else if name == "run_command" {
-        crate::i18n::tr(
+        crate::ui::i18n::tr(
             "用户拒绝执行该命令",
             "The user denied running this command",
         )
         .to_string()
     } else {
-        crate::i18n::tr(
+        crate::ui::i18n::tr(
             "用户拒绝了本次文件修改",
             "The user denied this file modification",
         )
@@ -1603,6 +2027,38 @@ pub fn continue_after_write_with_live_permission(
     cancel: &AtomicBool,
     progress: &ProgressSink,
 ) -> Result<AgentResult, String> {
+    continue_after_write_with_live_permission_scoped(
+        "",
+        config,
+        target,
+        permission,
+        mode,
+        pending,
+        decision,
+        capture::CaptureContext::off(),
+        None,
+        cancel,
+        progress,
+    )
+}
+
+/// Like [`continue_after_write_with_live_permission`], keyed by the
+/// conversation `scope` so the fingerprints recorded before the confirmation
+/// still guard the writes applied now.
+#[allow(clippy::too_many_arguments)]
+pub fn continue_after_write_with_live_permission_scoped(
+    scope: &str,
+    config: &ModelConfig,
+    target: &WorkspaceTarget,
+    permission: LivePermission,
+    mode: ChatMode,
+    pending: PendingWrite,
+    decision: PendingDecision,
+    capture: capture::CaptureContext,
+    allowed_tools: Option<Vec<String>>,
+    cancel: &AtomicBool,
+    progress: &ProgressSink,
+) -> Result<AgentResult, String> {
     if is_cancelled(cancel) {
         return Err(cancelled_err());
     }
@@ -1618,12 +2074,12 @@ pub fn continue_after_write_with_live_permission(
     for call in &calls {
         let result = match &decision {
             PendingDecision::Allow => {
-                run_pending_call(target, call, cancel, &mut wrote_files, progress)?
+                run_pending_call(target, call, cancel, &mut wrote_files, progress, scope)?
             }
             PendingDecision::Deny(note) => denial_message(&call.name, note.as_deref()),
             PendingDecision::Recheck => match pending_action(call, permission.get(), target) {
                 PendingAction::Execute => {
-                    run_pending_call(target, call, cancel, &mut wrote_files, progress)?
+                    run_pending_call(target, call, cancel, &mut wrote_files, progress, scope)?
                 }
                 PendingAction::Forbid(reason) => reason,
                 PendingAction::KeepPending => {
@@ -1649,18 +2105,31 @@ pub fn continue_after_write_with_live_permission(
             wrote_files,
             model_calls,
             usage,
+            speaker: None,
+            group_messages: Vec::new(),
+            captures: Vec::new(),
+            item_notices: Vec::new(),
         });
     }
-    let tools = agent_tool_definitions(permission.get(), mode);
+    let tools = filter_tools(
+        agent_tool_definitions(permission.get(), mode),
+        allowed_tools.as_deref(),
+    );
     let mut state = LoopState {
         messages,
         wrote_files,
         tools,
         permission,
         mode,
-        tool_state: file_tools::ToolState::default(),
+        tool_state: file_tools::ToolState::with_scope(scope),
         model_calls,
         usage,
+        sub_agent: false,
+        drafts: DraftWatch::start(target),
+        capture,
+        captures: Vec::new(),
+        item_notices: Vec::new(),
+        allowed_tools,
     };
     run_loop(config, target, &mut state, cancel, progress)
 }
@@ -1676,6 +2145,37 @@ pub fn continue_after_question_with_live_permission(
     mode: ChatMode,
     pending: PendingQuestion,
     answer: &str,
+    cancel: &AtomicBool,
+    progress: &ProgressSink,
+) -> Result<AgentResult, String> {
+    continue_after_question_with_live_permission_scoped(
+        "",
+        config,
+        target,
+        permission,
+        mode,
+        pending,
+        answer,
+        capture::CaptureContext::off(),
+        None,
+        cancel,
+        progress,
+    )
+}
+
+/// Like [`continue_after_question_with_live_permission`], keyed by the
+/// conversation `scope` so file fingerprints survive the confirmation pause.
+#[allow(clippy::too_many_arguments)]
+pub fn continue_after_question_with_live_permission_scoped(
+    scope: &str,
+    config: &ModelConfig,
+    target: &WorkspaceTarget,
+    permission: LivePermission,
+    mode: ChatMode,
+    pending: PendingQuestion,
+    answer: &str,
+    capture: capture::CaptureContext,
+    allowed_tools: Option<Vec<String>>,
     cancel: &AtomicBool,
     progress: &ProgressSink,
 ) -> Result<AgentResult, String> {
@@ -1696,16 +2196,25 @@ pub fn continue_after_question_with_live_permission(
         answer = answer.trim()
     );
     messages.push(tool_message(&call, content));
-    let tools = agent_tool_definitions(permission.get(), mode);
+    let tools = filter_tools(
+        agent_tool_definitions(permission.get(), mode),
+        allowed_tools.as_deref(),
+    );
     let mut state = LoopState {
         messages,
         wrote_files: false,
         tools,
         permission,
         mode,
-        tool_state: file_tools::ToolState::default(),
+        tool_state: file_tools::ToolState::with_scope(scope),
         model_calls,
         usage,
+        sub_agent: false,
+        drafts: DraftWatch::start(target),
+        capture,
+        captures: Vec::new(),
+        item_notices: Vec::new(),
+        allowed_tools,
     };
     run_loop(config, target, &mut state, cancel, progress)
 }
@@ -2164,7 +2673,7 @@ mod tests {
         cancel.store(true, Ordering::SeqCst);
         let result = handle.join().unwrap();
         match result {
-            Err(err) => assert_eq!(err, crate::model_api::REQUEST_CANCELLED),
+            Err(err) => assert_eq!(err, crate::model::api::REQUEST_CANCELLED),
             Ok(_) => panic!("request should have been cancelled"),
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
@@ -3068,5 +3577,164 @@ mod tests {
         let sink = |_: Progress| {};
         let out = compact_messages_if_needed(&config, messages.clone(), &[], &cancel, &sink);
         assert_eq!(out, messages);
+    }
+
+    /// `run_command` carries no `path`, so the status line and the live tool
+    /// card used to show a bare `正在执行 run_command…`; they now name the
+    /// command itself.
+    #[test]
+    fn command_detail_is_the_command_on_one_line() {
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "run_command".into(),
+            arguments: json!({"command": "cargo build --offline"}).to_string(),
+        };
+        assert_eq!(tool_detail(&call), "cargo build --offline");
+
+        // Newlines and runs of spaces collapse, so the status line stays one line.
+        let multi = ToolCall {
+            id: "call_2".into(),
+            name: "run_command".into(),
+            arguments: json!({"command": "cd /tmp\n  && ls   -la"}).to_string(),
+        };
+        assert_eq!(tool_detail(&multi), "cd /tmp && ls -la");
+
+        // 验证命令只留真正做验证的那一段：整条流水线（`cd … && sleep 90 &&
+        // cargo build … | grep …`）贴到状态行上又长又看不出是在编译。
+        let verify = ToolCall {
+            id: "call_5".into(),
+            name: "run_command".into(),
+            arguments: json!({
+                "command": "cd /tmp && sleep 90 && cargo test   --offline\n  && echo done"
+            })
+            .to_string(),
+        };
+        assert_eq!(tool_detail(&verify), "cargo test --offline");
+        // 并且带上分类，状态行据此写死成「正在执行-编译验证」。
+        assert_eq!(
+            tool_category(&verify),
+            Some(command_tools::verification_category())
+        );
+        assert_eq!(tool_category(&call), Some(command_tools::verification_category()));
+        // 普通命令没有分类，状态行照旧写「正在执行 run_command：…」。
+        assert_eq!(tool_category(&multi), None);
+
+        // A very long command is cut, so it cannot crowd out the status line.
+        let long = ToolCall {
+            id: "call_3".into(),
+            name: "run_command".into(),
+            arguments: json!({"command": "x".repeat(400)}).to_string(),
+        };
+        let detail = tool_detail(&long);
+        assert_eq!(detail.chars().count(), MAX_COMMAND_DETAIL_CHARS);
+
+        // File tools keep reporting their path.
+        let read = ToolCall {
+            id: "call_4".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "src/app.rs", "command": "ignored"}).to_string(),
+        };
+        assert_eq!(tool_detail(&read), "src/app.rs");
+
+        // Unparseable / other tools stay empty instead of panicking.
+        let broken = ToolCall {
+            id: "call_5".into(),
+            name: "run_command".into(),
+            arguments: "not json".into(),
+        };
+        assert!(tool_detail(&broken).is_empty());
+    }
+
+    /// 设计稿：这一轮写出设计稿预览页之后，第一次扫到就报出稿名（UI 靠它立刻打开
+    /// 预览）；同一张稿子不重复报，出了新的一版（v2）才再报一次。
+    #[test]
+    fn a_published_design_draft_is_reported_once_to_the_ui() {
+        let dir = std::env::temp_dir().join(format!(
+            "aiapp-draft-watch-{}-{}",
+            std::process::id(),
+            crate::chat::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut watch = DraftWatch {
+            dir: Some(dir.clone()),
+            slots: crate::preview::drafts::preview_slots(&dir),
+            published: None,
+        };
+
+        // Nothing published yet: nothing to report.
+        assert_eq!(watch.note_command(), None);
+
+        // The model publishes the draft preview into the artifacts folder.
+        std::fs::write(dir.join("export-panel-v1.html"), "<html>draft</html>").unwrap();
+        // 写出来的那一刻就报出稿名：UI 靠它立刻打开预览（不等整轮结束）。
+        assert_eq!(
+            watch.note_command().as_deref(),
+            Some("export-panel-v1.html")
+        );
+        assert_eq!(watch.published.as_deref(), Some("export-panel-v1.html"));
+        // 同一张稿子再跑命令不会重复报。
+        assert_eq!(watch.note_command(), None);
+
+        // 再出一版就是新的稿子，再报一次。
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(dir.join("export-panel-v2.html"), "<html>draft v2</html>").unwrap();
+        assert_eq!(
+            watch.note_command().as_deref(),
+            Some("export-panel-v2.html")
+        );
+
+        // A read-only member never takes part in this.
+        let mut off = DraftWatch::off();
+        assert_eq!(off.note_command(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod agent_filter_tests {
+    use super::*;
+
+    #[test]
+    fn filter_tools_keeps_only_the_whitelisted_tools() {
+        let all = agent_tool_definitions(PermissionMode::AutoEdit, ChatMode::Edit);
+        let names = |tools: &[Value]| -> Vec<String> {
+            tools
+                .iter()
+                .filter_map(|tool| {
+                    tool.pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect()
+        };
+        let allowed = vec!["list_files".to_string(), "read_file".to_string()];
+        let filtered = agent_tool_definitions_filtered(
+            PermissionMode::AutoEdit,
+            ChatMode::Edit,
+            Some(&allowed),
+        );
+        assert_eq!(names(&filtered), allowed);
+        assert!(names(&all).len() > filtered.len());
+        // 不传白名单（或空名单）= 默认工具集，一个都不少。
+        assert_eq!(
+            names(&agent_tool_definitions_filtered(
+                PermissionMode::AutoEdit,
+                ChatMode::Edit,
+                None
+            ))
+            .len(),
+            all.len()
+        );
+        assert_eq!(
+            names(&agent_tool_definitions_filtered(
+                PermissionMode::AutoEdit,
+                ChatMode::Edit,
+                Some(&[])
+            ))
+            .len(),
+            all.len()
+        );
     }
 }

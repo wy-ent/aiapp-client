@@ -3,6 +3,8 @@ import { onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { ElButton, ElForm, ElFormItem, ElInput, ElMessage, ElOption, ElSelect } from 'element-plus';
 import { AiappApi } from '../shared/api';
+import CopyChip from './CopyChip.vue';
+import { errorToast } from '../shared/copy';
 
 const emit = defineEmits<{ saved: [] }>();
 const { t } = useI18n();
@@ -53,7 +55,7 @@ function pickPreset(preset: (typeof MODEL_PRESETS)[number]) {
 function requireKey(): boolean {
   if (aiApiKey.value.trim() || aiHasKey.value) return true;
   error.value = t('need_api_key');
-  ElMessage.error(t('need_api_key'));
+  errorToast(t('need_api_key'));
   return false;
 }
 
@@ -72,7 +74,7 @@ async function fetchModels() {
       ElMessage.success(t('models_fetched', { n: res.models.length }));
     } else {
       error.value = res.error || t('models_failed');
-      ElMessage.error(error.value);
+      errorToast(error.value);
     }
   } finally {
     loadingModels.value = false;
@@ -93,7 +95,7 @@ async function testConnection() {
       ElMessage.success(t('test_ok'));
     } else {
       error.value = res.error || t('test_failed');
-      ElMessage.error(error.value);
+      errorToast(error.value);
     }
   } finally {
     aiTesting.value = false;
@@ -163,7 +165,10 @@ defineExpose({ reload });
         </div>
       </el-form-item>
     </el-form>
-    <p v-if="error" class="err">{{ error }}</p>
+    <div v-if="error" class="err-row">
+      <p class="err">{{ error }}</p>
+      <CopyChip :text="error" />
+    </div>
     <div class="actions">
       <el-button :loading="aiTesting" @click="testConnection">{{ t('test_connection') }}</el-button>
       <el-button type="primary" :loading="aiSaving" @click="save">{{ t('save') }}</el-button>
@@ -193,7 +198,8 @@ defineExpose({ reload });
 .preset.on { border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15); }
 .model-row { display: flex; gap: 8px; width: 100%; }
 .model-row .el-select { flex: 1; }
-.err { margin: 0 0 12px; color: #d92d20; font-size: 13px; }
+.err-row { display: flex; align-items: flex-start; gap: 8px; margin: 0 0 12px; }
+.err-row .err { flex: 1; min-width: 0; margin: 0; color: #d92d20; font-size: 13px; word-break: break-word; }
 .actions { display: flex; gap: 10px; align-items: center; }
 @media (max-width: 720px) {
   .preset-grid { grid-template-columns: repeat(2, 1fr); }

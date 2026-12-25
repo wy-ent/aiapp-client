@@ -10,12 +10,25 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::app::{
-    Activity, App, ChatMode, ChatTray, DevTab, PermissionMode, RequirementConfirmation, Role,
-    ToolTrace,
+    Activity, App, ChatMode, ChatPicker, ChatTray, DevTab, PermissionMode, PickerKind,
+    RequirementConfirmation, Role, ToolTrace,
 };
 use crate::chat::{self, ConfirmationKind};
-use crate::theme;
+use crate::core::prefs::{self, ReasoningEffort};
+use crate::ui::theme;
 use crate::ui::{self, c};
+
+/// 输入框高度拖动：把手上按下时携带的拖拽载荷类型（GPUI 靠载荷类型区分一次拖拽）。
+struct ComposerGrip;
+
+/// 拖动时跟着指针的空预览：拖高度不需要额外画面。
+struct ComposerGripGhost;
+
+impl Render for ComposerGripGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
 
 pub(crate) fn permission_style(mode: PermissionMode) -> (u32, u32, IconName) {
     match mode {
@@ -115,15 +128,44 @@ const COMPACT_REPLY_MAX_W: f32 = 224.;
 /// and tool panels on every frame.
 const VISIBLE_ROUNDS: usize = 8;
 
-/// Geometry of the right-hand quick jump rail. The hover label is a sibling of
-/// the rail (see `render_messages`), so it needs these metrics to line up with
-/// the entry the pointer is on.
+/// Geometry of the right-hand quick jump rail. The 「我发过的消息」card is a
+/// sibling of the rail (see `render_messages`), so it needs these metrics to
+/// line up with the entries the pointer hovers.
 const JUMP_RAIL_TOP: f32 = 12.;
 const JUMP_RAIL_RIGHT: f32 = 14.;
 const JUMP_ENTRY: f32 = 18.;
 const JUMP_ENTRY_GAP: f32 = 4.;
 const JUMP_TOP_BTN_H: f32 = 20.;
 const JUMP_TOP_BTN_MB: f32 = 2.;
+
+/// 轨道最多画多少枚符号（最近的那些）。卡片列的是**全部**用户消息，所以它跟符号
+/// 对得上的那一段就是这么多行。
+const JUMP_RAIL_SLOTS: usize = 14;
+
+/// 一个符号 / 一行的竖排步长：行与符号同高（`JUMP_ENTRY`）、同间距（`JUMP_ENTRY_GAP`），
+/// 卡片里的第 i 行才正好压在第 i 枚符号上。
+const JUMP_PITCH: f32 = JUMP_ENTRY + JUMP_ENTRY_GAP;
+
+/// 「我发过的消息」卡片的宽度。
+const JUMP_CARD_W: f32 = 288.;
+
+/// 卡片自己的外框 / 内衬 / 抬头高度：卡片顶边到第一行顶边的那一段，用来把整张卡片
+/// 上移这么多，行 `i` 的顶边才等于 `jump_entry_top(i)`。
+const JUMP_CARD_PAD: f32 = 6.;
+const JUMP_CARD_BORDER: f32 = 1.;
+const JUMP_CARD_HEAD_H: f32 = 20.;
+const JUMP_CARD_HEAD_RULE: f32 = 1.;
+const JUMP_CARD_GAP: f32 = 1.;
+const JUMP_CARD_ROWS_OFFSET: f32 = JUMP_CARD_BORDER
+    + JUMP_CARD_PAD
+    + JUMP_CARD_HEAD_H
+    + JUMP_CARD_GAP
+    + JUMP_CARD_HEAD_RULE
+    + JUMP_CARD_GAP;
+
+/// 卡片列表的高度上限 = 与轨道同样多的行数，指针停在任意一枚符号上时它对应的
+/// 那一行都在可见范围内；更早的消息在卡片里往上翻。
+const JUMP_CARD_LIST_MAX_H: f32 = JUMP_RAIL_SLOTS as f32 * JUMP_PITCH - JUMP_ENTRY_GAP;
 
 /// Wrapper-relative top of the jump entry at `slot` (0-based, counted from the
 /// first entry actually drawn, i.e. after the rail's "top" button).
@@ -132,10 +174,18 @@ fn jump_entry_top(slot: usize) -> f32 {
         + JUMP_TOP_BTN_H
         + JUMP_TOP_BTN_MB
         + JUMP_ENTRY_GAP
-        + slot as f32 * (JUMP_ENTRY + JUMP_ENTRY_GAP)
+        + slot as f32 * JUMP_PITCH
 }
 
-/// One-line preview of a user message, used as the quick jump rail hover label.
+/// 卡片列表锚到第 `row` 行（与第一枚符号对得上的那一行）之后应有的滚动偏移。
+/// GPUI 的偏移是从内容顶边算起的负距离，一行一个 `JUMP_PITCH`，所以「第 `row`
+/// 行顶到可视区顶端」就是 `-row * JUMP_PITCH`。
+fn jump_card_anchor_offset(row: usize) -> f32 {
+    -(row as f32 * JUMP_PITCH)
+}
+
+/// 一行预览：一条用户消息在「我发过的消息」卡片里显示的样子（首个非空行，
+/// 超长截断）。
 fn jump_preview(text: &str) -> SharedString {
     const MAX_CHARS: usize = 20;
     let line = text
@@ -148,7 +198,7 @@ fn jump_preview(text: &str) -> SharedString {
         preview.push('…');
     }
     if preview.is_empty() {
-        crate::i18n::tr("（空消息）", "(empty message)").into()
+        crate::ui::i18n::tr("（空消息）", "(empty message)").into()
     } else {
         preview.into()
     }
@@ -171,12 +221,22 @@ pub fn render_messages(
         .active_conversation()
         .map(|conv| conv.messages.as_slice())
         .unwrap_or(&[]);
-    let applied_idx = messages
-        .iter()
-        .rposition(|m| m.role == Role::Ai && m.applied && !m.patches.is_empty());
+    // 新对话（还没有用户消息）：消息区顶部显示三张能力卡。
+    let fresh_capability = app
+        .active_conversation()
+        .filter(|conv| conv.is_fresh())
+        .map(|conv| conv.capability);
+    // 只显示最终输出：员工单聊 / 员工群聊，以及点名了团队成员协作的对话（普通 /
+    // 开发者模式的「拉群协作」）。这些对话里思考、工具调用、中间轮文本都不上屏，
+    // 聊天区只留大模型完成后的结论。
+    let final_only = app
+        .active_conversation()
+        .is_some_and(|conv| conv.shows_final_output_only());
     let prompt_idx = messages.iter().rposition(|m| m.commit_prompt);
     let other_target = app.chat_other_target.clone();
     let conv_id = app.chat.active_conversation.clone().unwrap_or_default();
+    // 这条对话所属项目的员工名单（员工是项目级的数据）。
+    let roster: Vec<chat::TeamMember> = app.roster_of_conversation(&conv_id).to_vec();
     let other_input = app.chat_other_input.clone();
     let edit_target = app.chat_edit.clone();
     let edit_input = app.chat_edit_input.clone();
@@ -239,8 +299,8 @@ pub fn render_messages(
     // grew. `user_positions.len()` bumps when a message is sent, which
     // re-enables following.
     let scroll_key = format!("{conv_id}:{}", if compact { "compact" } else { "page" });
-    let scroll = crate::chat_live::scroll_handle(&scroll_key);
-    crate::chat_live::sync_auto_scroll(&scroll_key, &scroll, user_positions.len());
+    let scroll = crate::chat::live::scroll_handle(&scroll_key);
+    crate::chat::live::sync_auto_scroll(&scroll_key, &scroll, user_positions.len());
 
     let mut chat = v_flex()
         .id(if compact {
@@ -258,6 +318,11 @@ pub fn render_messages(
         .py(px(if compact { 10. } else { 16. }))
         .gap(px(if compact { 10. } else { 14. }));
 
+    if let Some(capability) = fresh_capability {
+        // 新对话空态：先选能力（创意设计 / 代码编辑 / 普通），选完自动进入对应的
+        // 工作面并捆绑合适的技能。
+        chat = chat.child(capability_cards(capability, compact, cx));
+    }
     if messages.is_empty() {
         chat = chat.child(
             v_flex()
@@ -267,7 +332,7 @@ pub fn render_messages(
                 .gap(px(6.))
                 .child(ui::icon(IconName::Sparkles, 22., theme::INK_4))
                 .child(ui::t(
-                    crate::i18n::tr("描述你的需求，有歧义时我会先与你确认。", "Describe your request; I will ask to confirm when anything is ambiguous."),
+                    crate::ui::i18n::tr("描述你的需求，有歧义时我会先与你确认。", "Describe your request; I will ask to confirm when anything is ambiguous."),
                     12.,
                     theme::INK_3,
                 )),
@@ -323,7 +388,7 @@ pub fn render_messages(
                     },
                     index,
                 );
-                let edit_label = crate::i18n::tr("编辑", "Edit");
+                let edit_label = crate::ui::i18n::tr("编辑", "Edit");
                 if responding {
                     footer = footer.child(text_button_disabled(edit_id, edit_label));
                 } else if editable_index == Some(index) {
@@ -372,16 +437,53 @@ pub fn render_messages(
                                     )),
                             ),
                         )
+                        // 这条消息用 `/技能名` 引用的技能：气泡里按芯片列出来。
+                        .when(!msg.skills.is_empty(), |s| {
+                            s.child(user_skill_chips(
+                                &msg.skills,
+                                app.local_project_root().as_deref(),
+                                compact,
+                            ))
+                        })
                         .child(footer),
                 );
             }
             Role::Ai => {
                 let has_text = !msg.text.trim().is_empty();
+                // 员工发言（单聊 / 群聊 / 拉群协作）：正文上方标出「姓名 · 角色」，
+                // 谁说了什么一眼分得清，头像也用这位员工的；普通对话里 AI 回复
+                // 仍是默认助手样式。员工被删掉 / 老数据 / 远程项目还没读到名单时
+                // 走内置名单兜底（见 `chat::resolve_member`），不会退化成助手气泡。
+                let speaker = msg
+                    .speaker
+                    .as_deref()
+                    .and_then(|id| chat::resolve_member(&roster, id));
                 let mut body = v_flex()
                     .flex_1()
                     .min_w_0()
                     .when(compact, |s| s.max_w(px(COMPACT_REPLY_MAX_W)))
                     .gap(px(6.));
+                if let Some(member) = speaker.as_deref() {
+                    body = body.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(ui::tb(
+                                member.name().to_string(),
+                                12.,
+                                theme::INK,
+                                ui::ui_semibold(),
+                            ))
+                            .when(!member.role().trim().is_empty(), |s| {
+                                s.child(ui::pill(
+                                    member.role().to_string(),
+                                    theme::LINE_SOFT,
+                                    member.hue,
+                                ))
+                            }),
+                    );
+                }
 
                 // Timeline of this reply: each round's thinking, tool calls and
                 // confirmation card render in the order they happened, so a
@@ -392,32 +494,55 @@ pub fn render_messages(
                 // panel and a pile of tool cards), and laying all of them out
                 // on every frame was what made the message list cost megabytes
                 // of text shaping per frame. The rest collapse behind one
-                // clickable bar.
-                let skipped = msg.rounds.len().saturating_sub(VISIBLE_ROUNDS);
-                let rounds_open = if skipped == 0 {
-                    false
+                // clickable bar, which reveals them a page at a time for the
+                // same reason — one click must not put hundreds of rounds into
+                // a single frame.
+                let rounds_key = format!("rounds:{conv_id}:m{index}");
+                let extra = crate::chat::live::extra_rounds(&rounds_key);
+                let shown = VISIBLE_ROUNDS.saturating_add(extra);
+                // 员工单聊 / 群聊与点名的「拉群协作」不画过程（见 `final_only`），
+                // 普通编程对话照旧。
+                let timeline: &[chat::AgentRound] = if final_only {
+                    &[]
                 } else {
-                    crate::chat_live::panel_open_with_default(
-                        &format!("rounds:{conv_id}:m{index}"),
-                        false,
-                    )
+                    &msg.rounds
                 };
-                if skipped > 0 {
-                    body = body.child(earlier_rounds_bar(
-                        &format!("rounds:{conv_id}:m{index}"),
-                        skipped,
-                        rounds_open,
+                // 任务完成后整个过程（思考、工具调用、中间轮文本）收起，只留最终输出，
+                // 这条标题条是展开 / 收起它的开关。没有最终输出可留的回复（这一轮只有
+                // 过程）不收起，否则气泡里会什么都不剩；搜索时也不收起，否则命中在过程
+                // 里的关键字会被藏起来。
+                let process_key = format!("{conv_id}:m{index}:process");
+                let collapsible = has_text && !timeline.is_empty();
+                let process_open = !collapsible
+                    || !find_query.trim().is_empty()
+                    || crate::chat::live::panel_open_with_default(&process_key, false);
+                if collapsible {
+                    let steps: usize = timeline.iter().map(|round| round.tools.len()).sum();
+                    body = body.child(process_bar(
+                        &process_key,
+                        timeline.len(),
+                        steps,
+                        process_open,
                         cx,
                     ));
                 }
-                let first_round = if rounds_open { 0 } else { skipped };
-                for (round_index, round) in msg.rounds.iter().enumerate().skip(first_round) {
+                let hidden = timeline.len().saturating_sub(shown);
+                if process_open && (hidden > 0 || extra > 0) {
+                    body = body.child(earlier_rounds_bar(&rounds_key, hidden, extra, cx));
+                }
+                // 收起时把起点推到末尾，下面这一圈就一轮都不画。
+                let first_round = if process_open {
+                    timeline.len().saturating_sub(shown)
+                } else {
+                    timeline.len()
+                };
+                for (round_index, round) in timeline.iter().enumerate().skip(first_round) {
                     if !round.reasoning.trim().is_empty() {
-                        body = body.child(crate::chat_live::render_thinking_panel(
+                        body = body.child(crate::chat::live::render_thinking_panel(
                             format!("{conv_id}:m{index}:r{round_index}:think"),
                             &round.reasoning,
                             false,
-                            crate::chat_live::PANEL_DEFAULT_OPEN,
+                            crate::chat::live::PANEL_DEFAULT_OPEN,
                             cx,
                         ));
                     }
@@ -426,7 +551,7 @@ pub fn render_messages(
                     // instead of collapsing into the final answer.
                     if !round.content.trim().is_empty() {
                         let text_body: AnyElement = if find_query.trim().is_empty() {
-                            crate::md::render_markdown(
+                            crate::ui::md::render_markdown(
                                 SharedString::from(format!(
                                     "{}-round-md-{index}-{round_index}",
                                     if compact { "compact" } else { "chat" }
@@ -496,7 +621,7 @@ pub fn render_messages(
                 // 最终回答显示在最新处，也就是思考与工具输出之下。
                 if has_text {
                     let text_body: AnyElement = if find_query.trim().is_empty() {
-                        crate::md::render_markdown(
+                        crate::ui::md::render_markdown(
                             SharedString::from(format!(
                                 "{}-ai-md-{index}",
                                 if compact { "compact" } else { "chat" }
@@ -529,6 +654,14 @@ pub fn render_messages(
                             .into_any_element()
                     };
                     body = body.child(div().w_full().min_w_0().child(text_body));
+                    // 正文里提到的产物（设计稿预览页 / 设计稿 / 其它产物文件）在正文
+                    // 正下方列成一行可点的 chip，点一下直接开预览（附着或独立窗口由
+                    // 偏好决定，⌥ / Alt 点击反向）。没有命中就整行不出现。
+                    if let Some(links) = crate::views::artifact_links::render_artifact_links(
+                        app, &msg.text, compact, index, cx,
+                    ) {
+                        body = body.child(links);
+                    }
                     let copy_key = format!(
                         "{}-copy-ai-{index}",
                         if compact { "compact" } else { "chat" }
@@ -546,6 +679,41 @@ pub fn render_messages(
                         msg.text.clone(),
                         cx,
                     ));
+                } else if final_only {
+                    // 过程不上屏的对话里，这句占位让「这一轮没有文字输出」也不至于变成
+                    // 空气泡。
+                    body = body.child(ui::t(
+                        crate::ui::i18n::tr("（这一轮没有文字输出）", "(no text in this turn)"),
+                        11.,
+                        theme::INK_4,
+                    ));
+                }
+
+                // 这条回复沉到项目里的能力（技能 / 规则 / 记忆）：紧贴正文下方出提示条，
+                // 已落盘的给「撤销」、拿不准的给四个确认按钮，同一条最多 3 条。
+                if !msg.captures.is_empty() {
+                    if let Some(strips) = crate::views::capture::render_capture_strips(
+                        app,
+                        &msg.captures,
+                        index,
+                        compact,
+                        cx,
+                    ) {
+                        body = body.child(strips);
+                    }
+                }
+
+                // 这条回复由 AI 记入项目的需求 / 待办：同款提示条，已记入的给「撤销」。
+                if !msg.item_notices.is_empty() {
+                    if let Some(strips) = crate::views::items::render_item_strips(
+                        app,
+                        &msg.item_notices,
+                        index,
+                        compact,
+                        cx,
+                    ) {
+                        body = body.child(strips);
+                    }
                 }
 
                 let retry_here = retry_state
@@ -556,7 +724,9 @@ pub fn render_messages(
                     let state = retry_state
                         .as_ref()
                         .filter(|state| state.message_index == index);
-                    let max = crate::app::AUTO_RETRY_MAX;
+                    let max = state
+                        .map(|state| state.max_attempts)
+                        .unwrap_or(crate::app::AUTO_RETRY_MAX);
                     let (status_text, retry_label) = match state {
                         Some(state) => match state.seconds_left {
                             Some(secs) => {
@@ -569,25 +739,25 @@ pub fn render_messages(
                                         attempt = attempt,
                                         max = max
                                     ),
-                                    crate::i18n::tr("立即重试", "Retry now"),
+                                    crate::ui::i18n::tr("立即重试", "Retry now"),
                                 )
                             }
                             None => (
-                                crate::i18n::tr(
+                                crate::ui::i18n::tr(
                                     "自动重试仍未成功，请检查网络或 API Key 后重试。",
                                     "Automatic retries did not succeed. Check the network or API key and retry.",
                                 )
                                 .to_string(),
-                                crate::i18n::tr("重试", "Retry"),
+                                crate::ui::i18n::tr("重试", "Retry"),
                             ),
                         },
                         None => (
-                            crate::i18n::tr(
+                            crate::ui::i18n::tr(
                                 "上次模型调用失败，请检查网络或 API Key 后重试。",
                                 "The last model call failed. Check the network or API key and retry.",
                             )
                             .to_string(),
-                            crate::i18n::tr("重试", "Retry"),
+                            crate::ui::i18n::tr("重试", "Retry"),
                         ),
                     };
                     body = body.child(
@@ -622,143 +792,6 @@ pub fn render_messages(
                     );
                 }
 
-                if !msg.patches.is_empty() {
-                    // The change list starts collapsed so a finished turn only
-                    // shows how many files changed; a click on the header
-                    // reveals the per-file rows (viewing the actual diff comes
-                    // later).
-                    let patch_count = msg.patches.len();
-                    let panel_key = format!("patches:{conv_id}:m{index}");
-                    let open = crate::chat_live::panel_open_with_default(&panel_key, false);
-                    let toggle_key = panel_key.clone();
-                    let count_label = if patch_count == 1 {
-                        crate::i18n::tr("1 个文件变更", "1 file changed").to_string()
-                    } else {
-                        crate::trf!("{} 个文件变更", "{} files changed", patch_count)
-                    };
-
-                    let mut patch_card = v_flex()
-                        .w_full()
-                        .rounded(px(8.))
-                        .bg(c(theme::SURFACE_SOFT))
-                        .border_1()
-                        .border_color(c(theme::LINE_SOFT))
-                        .overflow_hidden();
-
-                    let header = h_flex()
-                        .id(SharedString::from(format!("patches-head-{panel_key}")))
-                        .w_full()
-                        .px(px(8.))
-                        .py(px(6.))
-                        .gap(px(6.))
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(c(theme::SURFACE)))
-                        .child(ui::icon(
-                            if open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            },
-                            11.,
-                            theme::INK_4,
-                        ))
-                        .child(ui::icon(IconName::FilePen, 11., theme::INK_4))
-                        .child(ui::tb(
-                            count_label,
-                            11.,
-                            theme::INK_2,
-                            ui::ui_medium(),
-                        ))
-                        .child(div().flex_1())
-                        .child(ui::t(
-                            if open {
-                                crate::i18n::tr("收起", "Collapse")
-                            } else {
-                                crate::i18n::tr("展开", "Expand")
-                            },
-                            10.,
-                            theme::INK_4,
-                        ))
-                        .on_click(cx.listener(move |_this, _, _, cx| {
-                            crate::chat_live::toggle_panel_with_default(&toggle_key, false);
-                            cx.notify();
-                        }));
-                    patch_card = patch_card.child(header);
-
-                    if open {
-                        let mut list = v_flex()
-                            .w_full()
-                            .px(px(8.))
-                            .pb(px(8.))
-                            .gap(px(4.));
-                        for patch in &msg.patches {
-                            list = list.child(
-                                h_flex()
-                                    .w_full()
-                                    .gap(px(6.))
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .child(ui::mono(
-                                                patch.rel.clone(),
-                                                11.,
-                                                theme::INK_2,
-                                            )),
-                                    )
-                                    .child(ui::t(
-                                        format!("+{}", patch.added),
-                                        11.,
-                                        theme::GREEN_INK,
-                                    ))
-                                    .child(ui::t(
-                                        format!("−{}", patch.removed),
-                                        11.,
-                                        theme::RED_INK,
-                                    )),
-                            );
-                        }
-                        patch_card = patch_card.child(list);
-                    }
-                    body = body.child(patch_card);
-
-                    if applied_idx == Some(index) {
-                        body = body.child(
-                            h_flex()
-                                .gap(px(12.))
-                                .items_center()
-                                .child(
-                                    div()
-                                        .id("ai-view-changes")
-                                        .cursor_pointer()
-                                        .text_size(px(11.5))
-                                        .font_weight(ui::ui_medium())
-                                        .text_color(c(theme::BRAND_600))
-                                        .hover(|s| s.text_color(c(theme::BRAND)))
-                                        .child(crate::i18n::tr("查看变更", "View changes"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.view_ai_changes(window, cx);
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("ai-revert-changes")
-                                        .cursor_pointer()
-                                        .text_size(px(11.5))
-                                        .text_color(c(theme::INK_3))
-                                        .hover(|s| s.text_color(c(theme::RED_INK)))
-                                        .child(crate::i18n::tr("撤销", "Revert"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.revert_ai_changes(window, cx);
-                                        })),
-                                ),
-                        );
-                    }
-                }
-
                 if msg.commit_prompt && prompt_idx == Some(index) {
                     body = body.child(
                         div()
@@ -766,14 +799,14 @@ pub fn render_messages(
                             .line_height(relative(1.45))
                             .text_color(c(theme::INK))
                             .font_weight(ui::ui_medium())
-                            .child(crate::i18n::tr("需要我把这次修改提交到 Git 吗？", "Should I commit these changes to Git?")),
+                            .child(crate::ui::i18n::tr("需要我把这次修改提交到 Git 吗？", "Should I commit these changes to Git?")),
                     );
                     body = body.child(
                         h_flex()
                             .gap(px(4.))
                             .items_center()
                             .child(
-                                ui::btn_soft("ai-commit-push", crate::i18n::tr("提交并推送", "Commit & push"))
+                                ui::btn_soft("ai-commit-push", crate::ui::i18n::tr("提交并推送", "Commit & push"))
                                     .h(px(28.))
                                     .px(px(10.))
                                     .child(ui::icon(IconName::GitMerge, 11., theme::BRAND_600))
@@ -782,7 +815,7 @@ pub fn render_messages(
                                     })),
                             )
                             .child(
-                                ui::btn_ghost("ai-skip-commit", crate::i18n::tr("先不提交", "Not now"))
+                                ui::btn_ghost("ai-skip-commit", crate::ui::i18n::tr("先不提交", "Not now"))
                                     .h(px(28.))
                                     .px(px(8.))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -792,12 +825,34 @@ pub fn render_messages(
                     );
                 }
 
+                // 员工发言用员工角色的头像（首字 + 角色配色），普通回复保持助手头像。
+                let avatar = match speaker.as_deref() {
+                    Some(member) => ui::avatar(member.initial(), 24., member.hue, theme::SURFACE),
+                    None => ui::avatar("a", 24., theme::BRAND, theme::SURFACE),
+                };
+                // 员工单聊 / 群聊 / 拉群协作里每条发言是一颗聊天气泡（飞书 / 企微
+                // 式），普通编程对话的回复仍是正文直排。
+                let body: AnyElement = if final_only {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(10.))
+                        .bg(c(theme::SURFACE_SOFT))
+                        .border_1()
+                        .border_color(c(theme::LINE_SOFT))
+                        .child(body)
+                        .into_any_element()
+                } else {
+                    body.into_any_element()
+                };
                 chat = chat.child(
                     h_flex()
                         .w_full()
                         .items_start()
                         .gap(px(7.))
-                        .child(ui::avatar("a", 22., theme::BRAND, theme::SURFACE))
+                        .child(avatar)
                         .child(body),
                 );
             }
@@ -809,7 +864,7 @@ pub fn render_messages(
             .chat_status
             .get(&conv_id)
             .cloned()
-            .unwrap_or_else(|| crate::i18n::tr("正在思考…", "Thinking…").to_string());
+            .unwrap_or_else(|| crate::ui::i18n::tr("正在思考…", "Thinking…").to_string());
         let mut live_body = v_flex()
             .flex_1()
             .min_w_0()
@@ -817,14 +872,21 @@ pub fn render_messages(
             .pt(px(2.))
             .gap(px(5.));
 
-        // Finished rounds of this turn keep their chronological timeline.
-        for (round_index, round) in live_output.rounds.iter().enumerate() {
+        // Finished rounds of this turn keep their chronological timeline. 过程
+        // 不上屏的对话（员工单聊 / 群聊、点名的「拉群协作」）只在底部留一行状态：
+        // 谁在想、谁在发言。
+        let live_rounds: &[chat::AgentRound] = if final_only {
+            &[]
+        } else {
+            live_output.rounds.as_slice()
+        };
+        for (round_index, round) in live_rounds.iter().enumerate() {
             if !round.reasoning.trim().is_empty() {
-                live_body = live_body.child(crate::chat_live::render_thinking_panel(
+                live_body = live_body.child(crate::chat::live::render_thinking_panel(
                     format!("{conv_id}:live{message_count}:r{round_index}:think"),
                     &round.reasoning,
                     false,
-                    crate::chat_live::PANEL_DEFAULT_OPEN,
+                    crate::chat::live::PANEL_DEFAULT_OPEN,
                     cx,
                 ));
             }
@@ -832,7 +894,7 @@ pub fn render_messages(
             // them, matching the order it was produced in.
             if !round.content.trim().is_empty() {
                 live_body = live_body.child(
-                    div().w_full().min_w_0().child(crate::md::render_markdown(
+                    div().w_full().min_w_0().child(crate::ui::md::render_markdown(
                         SharedString::from(format!(
                             "{conv_id}-live-round-md-{message_count}-{round_index}"
                         )),
@@ -859,10 +921,13 @@ pub fn render_messages(
         let current_round = live_output.rounds.len();
         // The typewriter reveal only narrows what is shown: the streamed
         // buffers stay shared with the agent task and are sliced, never copied.
-        let live_reasoning =
-            visible_prefix(&live_output.current_reasoning, live_view.reasoning_shown);
+        let live_reasoning = if final_only {
+            ""
+        } else {
+            visible_prefix(&live_output.current_reasoning, live_view.reasoning_shown)
+        };
         if !live_reasoning.trim().is_empty() {
-            live_body = live_body.child(crate::chat_live::render_thinking_panel(
+            live_body = live_body.child(crate::chat::live::render_thinking_panel(
                 format!("{conv_id}:live{message_count}:r{current_round}:think"),
                 live_reasoning,
                 true,
@@ -870,7 +935,7 @@ pub fn render_messages(
                 cx,
             ));
         }
-        if !live_output.current_traces.is_empty() {
+        if !final_only && !live_output.current_traces.is_empty() {
             live_body = live_body.child(render_tool_traces(
                 &live_output.current_traces,
                 compact,
@@ -883,11 +948,14 @@ pub fn render_messages(
         // Text streamed *after* the tool calls of the current round (rare):
         // text produced before them was already closed into a finished round
         // above, so it never shares a block with a running tool.
-        let live_content =
-            visible_prefix(&live_output.current_content, live_view.content_shown);
+        let live_content = if final_only {
+            ""
+        } else {
+            visible_prefix(&live_output.current_content, live_view.content_shown)
+        };
         if !live_content.trim().is_empty() {
             live_body = live_body.child(
-                div().w_full().min_w_0().child(crate::md::render_markdown(
+                div().w_full().min_w_0().child(crate::ui::md::render_markdown(
                     SharedString::from(format!("{conv_id}-live-md-{message_count}")),
                     live_content,
                 )),
@@ -943,12 +1011,29 @@ pub fn render_messages(
                     cx,
                 )),
         );
+        // 正在想 / 正在发言的那位员工：优先取这一轮声明的发言人（群聊里成员轮换、
+        // 组长接手时头像跟着换），还没声明时退回这一轮的发言人（单聊那位员工、
+        // 群聊与 AI 协作的组长），与状态行上的名字同一份解析。
+        let live_speaker = live_view
+            .speaker_id
+            .as_deref()
+            .and_then(|id| chat::resolve_member(&roster, id))
+            .map(|member| member.into_owned())
+            .or_else(|| {
+                app.opening_speaker_of(&conv_id)
+                    .and_then(|speaker| chat::resolve_member(&roster, &speaker.id))
+                    .map(|member| member.into_owned())
+            });
+        let live_avatar = match live_speaker {
+            Some(member) => ui::avatar(member.initial(), 22., member.hue, theme::SURFACE),
+            None => ui::avatar("a", 22., theme::BRAND, theme::SURFACE),
+        };
         chat = chat.child(
             h_flex()
                 .w_full()
                 .items_start()
                 .gap(px(7.))
-                .child(ui::avatar("a", 22., theme::BRAND, theme::SURFACE))
+                .child(live_avatar)
                 .child(live_body),
         );
     }
@@ -961,7 +1046,7 @@ pub fn render_messages(
         .child(chat)
         // Always-visible scrollbar so the message list can be dragged instead
         // of wheel-only.
-        .child(crate::chat_live::render_scrollbar(&scroll, &scroll_key));
+        .child(crate::chat::live::render_scrollbar(&scroll, &scroll_key));
 
     // 右侧快捷跳转：每个条目对应一条用户消息（悬停显示消息名称，点击滚动到该条），
     // 另有“顶部/最新”按钮快速滚动。
@@ -991,17 +1076,17 @@ pub fn render_messages(
                 .hover(|s| s.bg(c(theme::LINE_SOFT)))
                 .child(ui::icon(IconName::ArrowUp, 10., theme::INK_3))
                 .child(ui::t(
-                    crate::i18n::tr("顶部", "Top"),
+                    crate::ui::i18n::tr("顶部", "Top"),
                     9.5,
                     theme::INK_3,
                 ))
                 .on_click(cx.listener(move |_this, _, _, cx| {
-                    crate::chat_live::release_scroll(&top_key);
+                    crate::chat::live::release_scroll(&top_key);
                     to_top.scroll_to_item(0);
                     cx.notify();
                 })),
         );
-        let start = user_positions.len().saturating_sub(14);
+        let start = user_positions.len().saturating_sub(JUMP_RAIL_SLOTS);
         for (ordinal, child_index) in user_positions.iter().enumerate().skip(start) {
             let handle = scroll.clone();
             let jump_key = scroll_key.clone();
@@ -1034,7 +1119,7 @@ pub fn render_messages(
                         }
                     }))
                     .on_click(cx.listener(move |_this, _, _, cx| {
-                        crate::chat_live::release_scroll(&jump_key);
+                        crate::chat::live::release_scroll(&jump_key);
                         handle.scroll_to_item(target);
                         cx.notify();
                     })),
@@ -1059,47 +1144,169 @@ pub fn render_messages(
                 .hover(|s| s.bg(c(theme::BRAND)))
                 .child(ui::icon(IconName::ArrowDown, 10., theme::BRAND_600))
                 .child(ui::t(
-                    crate::i18n::tr("最新", "Latest"),
+                    crate::ui::i18n::tr("最新", "Latest"),
                     9.5,
                     theme::BRAND_600,
                 ))
                 .on_click(cx.listener(move |_this, _, _, cx| {
-                    crate::chat_live::pin_scroll(&latest_key);
+                    crate::chat::live::pin_scroll(&latest_key);
                     latest.scroll_to_bottom();
                     cx.notify();
                 })),
         );
         wrapper = wrapper.child(rail);
 
-        // Hover label: the message that the entry under the pointer jumps to.
-        // It is drawn as the wrapper's last child (so it paints above the
-        // message list) and outside the 18px entry, so its width is not
-        // constrained by the entry's own box.
-        if let Some(ordinal) = app.chat_jump_hover {
-            let preview = user_positions
-                .get(ordinal)
-                .and_then(|&child_index| messages.get(child_index))
-                .filter(|msg| msg.role == Role::User)
-                .map(|msg| jump_preview(&msg.text));
-            if let Some(preview) = preview {
-                let slot = ordinal.saturating_sub(start);
-                wrapper = wrapper.child(
-                    div()
-                        .absolute()
-                        .top(px(jump_entry_top(slot) - 3.))
-                        .right(px(JUMP_RAIL_RIGHT + JUMP_ENTRY + 6.))
-                        .max_w(px(300.))
-                        .whitespace_nowrap()
-                        .px(px(8.))
-                        .py(px(4.))
+        // 「我发过的消息」卡片：鼠标停在轨道任意一条符号上就弹出，列出这条对话里我发
+        // 过的全部消息（轨道只画最近 14 条，卡片列全），鼠标正停住的那条高亮，点一行
+        // 就滚到那条。它画成 wrapper 的最后一个子节点（压在消息列表上面），放在 18px
+        // 的轨道符号之外，宽度不受符号那一格约束。
+        //
+        // 卡片自己也能点，所以指针从轨道挪到卡片上时不能立刻收起来：轨道符号与卡片各
+        // 自上报悬停（`chat_jump_hover` / `chat_jump_card_hover`），两边都没有指针时
+        // 才收起。
+        if app.chat_jump_hover.is_some() || app.chat_jump_card_hover {
+            // 行与轨道的符号同高同步长（`JUMP_PITCH`），卡片整体再上移抬头那一段，
+            // 于是第 i 行正好压在卡片外第 i 枚符号的高度上：卡片读起来就是轨道的
+            // 「展开图」。卡片顶边由 `JUMP_CARD_ROWS_OFFSET` 反推得到。
+            let card_scroll = crate::chat::live::jump_card_scroll();
+            let mut rows = v_flex()
+                .id("chat-jump-card-list")
+                .w_full()
+                .max_h(px(JUMP_CARD_LIST_MAX_H))
+                .overflow_y_scroll()
+                .track_scroll(&card_scroll)
+                .gap(px(JUMP_ENTRY_GAP));
+            // 行在列表里的下标（缺消息的那条会被跳过，行号不等于 ordinal），以及
+            // 与第一枚符号对得上的那一行 —— 卡片要把列表锚到它，否则消息一多，
+            // 列表顶端是第 1 条而符号是最近 14 条，两边就对不上了。
+            let mut row_ix = 0usize;
+            let mut aligned_row = None;
+            for (ordinal, child_index) in user_positions.iter().enumerate() {
+                let Some(msg) = messages.get(*child_index) else {
+                    continue;
+                };
+                if msg.role != Role::User {
+                    continue;
+                }
+                let preview = jump_preview(&msg.text);
+                let highlighted = app.chat_jump_hover == Some(ordinal);
+                if ordinal == start && aligned_row.is_none() {
+                    aligned_row = Some(row_ix);
+                }
+                row_ix += 1;
+                let handle = scroll.clone();
+                let jump_key = scroll_key.clone();
+                let target = *child_index;
+                rows = rows.child(
+                    h_flex()
+                        .id(("chat-jump-row", ordinal))
+                        .w_full()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(6.))
+                        .h(px(JUMP_ENTRY))
                         .rounded(px(6.))
-                        .bg(c(theme::INK))
-                        .text_color(c(theme::SURFACE))
-                        .text_size(px(11.))
-                        .line_height(relative(1.4))
-                        .child(preview),
+                        .cursor_pointer()
+                        .when(highlighted, |s| s.bg(c(theme::BRAND_50)))
+                        .when(!highlighted, |s| {
+                            s.hover(|h| h.bg(c(theme::SURFACE_SOFT)))
+                        })
+                        .child(ui::t(
+                            format!("{}", ordinal + 1),
+                            10.5,
+                            if highlighted {
+                                theme::BRAND_600
+                            } else {
+                                theme::INK_4
+                            },
+                        ))
+                        .child(
+                            div().flex_1().min_w_0().overflow_hidden().child(ui::t(
+                                preview,
+                                11.5,
+                                if highlighted {
+                                    theme::BRAND_600
+                                } else {
+                                    theme::INK_2
+                                },
+                            )),
+                        )
+                        .on_click(cx.listener(move |_this, _, _, cx| {
+                            cx.stop_propagation();
+                            crate::chat::live::release_scroll(&jump_key);
+                            handle.scroll_to_item(target);
+                            cx.notify();
+                        })),
                 );
             }
+            let count = user_positions.len();
+            // 指针在轨道上时把列表锚到「与符号对得上的那一段」：第 `aligned_row` 行
+            // 顶到列表可视区顶端，于是每一行都压在自己那枚符号的高度上，悬停的那条
+            // 也一定看得见（列表再长也不会把高亮那行挤到视口外）。指针挪到卡片上就
+            // 不再锚 —— 否则用户在卡片里往上翻会被立刻拉回去。
+            if app.chat_jump_hover.is_some() {
+                if let Some(row) = aligned_row {
+                    if (f32::from(card_scroll.offset().y) - jump_card_anchor_offset(row)).abs() > 0.5
+                    {
+                        card_scroll.scroll_to_top_of_item(row);
+                    }
+                }
+            }
+            wrapper = wrapper.child(
+                v_flex()
+                    .id("chat-jump-card")
+                    .absolute()
+                    .top(px(jump_entry_top(0) - JUMP_CARD_ROWS_OFFSET))
+                    .right(px(JUMP_RAIL_RIGHT + JUMP_ENTRY + 6.))
+                    .w(px(JUMP_CARD_W))
+                    .p(px(JUMP_CARD_PAD))
+                    .gap(px(JUMP_CARD_GAP))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(c(theme::LINE))
+                    .bg(c(theme::SURFACE))
+                    .shadow_md()
+                    .occlude()
+                    .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                        if this.chat_jump_card_hover != *hovered {
+                            this.chat_jump_card_hover = *hovered;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_shrink_0()
+                            .h(px(JUMP_CARD_HEAD_H))
+                            .items_center()
+                            .gap(px(5.))
+                            .px(px(6.))
+                            .child(ui::icon(IconName::MessageSquare, 11., theme::INK_4))
+                            .child(ui::tb(
+                                crate::ui::i18n::tr("我发过的消息", "My messages"),
+                                11.,
+                                theme::INK_2,
+                                ui::ui_semibold(),
+                            ))
+                            .child(div().flex_1())
+                            .child(ui::t(
+                                crate::trf!("{} 条", "{} messages", count),
+                                10.5,
+                                theme::INK_4,
+                            )),
+                    )
+                    // 抬头和列表之间的分隔线画成一个固定 1px 的块，而不是抬头的下边框：
+                    // 抬头高度是定值，`JUMP_CARD_ROWS_OFFSET` 才算得准。
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .h(px(JUMP_CARD_HEAD_RULE))
+                            .bg(c(theme::LINE_SOFT)),
+                    )
+                    .child(rows),
+            );
         }
     }
 
@@ -1166,11 +1373,11 @@ fn copy_button(
     cx: &mut Context<App>,
 ) -> Stateful<Div> {
     let key: SharedString = key.into();
-    let copied = crate::chat_live::chip_copied(&key);
+    let copied = crate::chat::live::chip_copied(&key);
     let label = if copied {
-        crate::i18n::tr("已复制", "Copied")
+        crate::ui::i18n::tr("已复制", "Copied")
     } else {
-        crate::i18n::tr("复制", "Copy")
+        crate::ui::i18n::tr("复制", "Copy")
     };
     let mut button = text_button(id, label);
     if copied {
@@ -1248,7 +1455,7 @@ fn user_message_editor(
                 .gap(px(6.))
                 .items_center()
                 .child(
-                    ui::btn_outline("chat-edit-cancel", crate::i18n::tr("取消", "Cancel"))
+                    ui::btn_outline("chat-edit-cancel", crate::ui::i18n::tr("取消", "Cancel"))
                         .h(px(26.))
                         .px(px(9.))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1256,7 +1463,7 @@ fn user_message_editor(
                         })),
                 )
                 .child(
-                    ui::btn_primary("chat-edit-submit", crate::i18n::tr("发送", "Send"))
+                    ui::btn_primary("chat-edit-submit", crate::ui::i18n::tr("发送", "Send"))
                         .h(px(26.))
                         .px(px(9.))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1283,18 +1490,38 @@ fn visible_prefix(text: &str, shown: usize) -> &str {
     &text[..end]
 }
 
-/// Collapsible bar standing in for the rounds of a long reply that are not
-/// rendered. Clicking it expands / collapses the whole timeline again.
-fn earlier_rounds_bar(
+/// 一条回复的过程（思考、工具调用、中间轮文本）在任务完成后整条收起，只留最终
+/// 输出。这条标题条把整个过程概括成一行，点一下展开 / 收起；展开后里面仍是按发生
+/// 顺序排开的时间线，与 `earlier_rounds_bar` 的长回复翻页并存。
+fn process_bar(
     key: &str,
-    hidden: usize,
+    rounds: usize,
+    steps: usize,
     open: bool,
     cx: &mut Context<App>,
 ) -> AnyElement {
     let toggle_key = key.to_string();
-    let label = crate::trf!("更早的 {} 轮", "{} earlier rounds", hidden);
+    let label = if steps > 0 {
+        crate::trf!(
+            "思考与执行过程 · {} 轮 · {} 步",
+            "Thinking and execution · {} rounds · {} steps",
+            rounds,
+            steps
+        )
+    } else {
+        crate::trf!(
+            "思考与执行过程 · {} 轮",
+            "Thinking and execution · {} rounds",
+            rounds
+        )
+    };
+    let action = if open {
+        crate::ui::i18n::tr("收起", "Collapse")
+    } else {
+        crate::ui::i18n::tr("展开", "Expand")
+    };
     h_flex()
-        .id(SharedString::from(format!("rounds-head-{key}")))
+        .id(SharedString::from(format!("process-head-{key}")))
         .w_full()
         .px(px(8.))
         .py(px(6.))
@@ -1317,17 +1544,66 @@ fn earlier_rounds_bar(
         ))
         .child(ui::tb(label, 11., theme::INK_2, ui::ui_medium()))
         .child(div().flex_1())
-        .child(ui::t(
-            if open {
-                crate::i18n::tr("收起", "Collapse")
+        .child(ui::t(action, 10., theme::INK_4))
+        .on_click(cx.listener(move |_this, _, _, cx| {
+            crate::chat::live::toggle_panel_with_default(&toggle_key, false);
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
+/// Collapsible bar standing in for the rounds of a long reply that are not
+/// rendered. Clicking it shows the next page of older rounds; once every round
+/// is on screen it collapses the timeline back to the newest `VISIBLE_ROUNDS`.
+fn earlier_rounds_bar(
+    key: &str,
+    hidden: usize,
+    extra: usize,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let toggle_key = key.to_string();
+    let expanded = extra > 0;
+    let label = if hidden > 0 {
+        crate::trf!("更早的 {} 轮", "{} earlier rounds", hidden)
+    } else {
+        crate::trf!("更早的轮次已全部展开", "All earlier rounds shown")
+    };
+    let action = if hidden > 0 {
+        crate::trf!("再展开 {} 轮", "Show {} more", VISIBLE_ROUNDS)
+    } else {
+        crate::trf!("收起", "Collapse")
+    };
+    h_flex()
+        .id(SharedString::from(format!("rounds-head-{key}")))
+        .w_full()
+        .px(px(8.))
+        .py(px(6.))
+        .gap(px(6.))
+        .items_center()
+        .cursor_pointer()
+        .rounded(px(7.))
+        .bg(c(theme::SURFACE_SOFT))
+        .border_1()
+        .border_color(c(theme::LINE_SOFT))
+        .hover(|s| s.bg(c(theme::SURFACE)))
+        .child(ui::icon(
+            if expanded {
+                IconName::ChevronDown
             } else {
-                crate::i18n::tr("展开", "Expand")
+                IconName::ChevronRight
             },
-            10.,
+            11.,
             theme::INK_4,
         ))
+        .child(ui::tb(label, 11., theme::INK_2, ui::ui_medium()))
+        .child(div().flex_1())
+        .child(ui::t(action, 10., theme::INK_4))
         .on_click(cx.listener(move |_this, _, _, cx| {
-            crate::chat_live::toggle_panel_with_default(&toggle_key, false);
+            if hidden > 0 {
+                crate::chat::live::reveal_earlier_rounds(&toggle_key, VISIBLE_ROUNDS);
+            } else {
+                crate::chat::live::reset_earlier_rounds(&toggle_key);
+            }
             cx.notify();
         }))
         .into_any_element()
@@ -1345,7 +1621,7 @@ fn render_tool_traces(
     cx: &mut Context<App>,
 ) -> AnyElement {
     let prefix = format!("{conv_id}:{key}:{}", if compact { "c" } else { "f" });
-    crate::chat_live::render_tool_panels(traces, &prefix, live, cx)
+    crate::chat::live::render_tool_panels(traces, &prefix, live, cx)
 }
 
 /// Red highlight runs for the high-risk keywords of a permission request:
@@ -1376,6 +1652,43 @@ fn question_highlights(
         }
     }
     highlights
+}
+
+/// 设计稿确认卡片上的「查看设计稿」入口：点一下按 `prefs.preview_detached` 打开那张
+/// 界面稿（附着 → 右侧停靠栏，独立 → 独立窗口）。
+fn draft_entry_chip(draft: &str, card_id: u64, cx: &mut Context<App>) -> AnyElement {
+    let target = draft.to_string();
+    let name = crate::preview::links::basename(draft).to_string();
+    let hint = format!(
+        "{draft} · {}",
+        crate::ui::i18n::tr("点一下查看这张设计稿", "Click to view this design draft")
+    );
+    div()
+        .id(("confirm-draft", card_id))
+        .h(px(26.))
+        .px(px(8.))
+        .gap(px(5.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c(theme::BRAND))
+        .bg(c(theme::BRAND_50))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .hover(|s| s.border_color(c(theme::BRAND_600)))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(hint.clone()).build(window, cx)
+        })
+        .child(ui::icon(IconName::Eye, 12., theme::BRAND_600))
+        .child(ui::t(
+            crate::trf!("查看设计稿 · {name}", "View design draft · {name}", name = name),
+            11.5,
+            theme::BRAND_600,
+        ))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_browser_artifact(&target, window, cx);
+        }))
+        .into_any_element()
 }
 
 fn confirmation_card(
@@ -1445,31 +1758,52 @@ fn confirmation_card(
                 cx,
             ))
             .child(if resolved.is_some() {
-                ui::pill(crate::i18n::tr("已确认", "Confirmed"), theme::GREEN, theme::SURFACE)
+                ui::pill(crate::ui::i18n::tr("已确认", "Confirmed"), theme::GREEN, theme::SURFACE)
             } else {
-                ui::pill(crate::i18n::tr("待确认", "Pending"), theme::AMBER_50, theme::AMBER_INK)
+                ui::pill(crate::ui::i18n::tr("待确认", "Pending"), theme::AMBER_50, theme::AMBER_INK)
             }),
     );
+    // A permission request can carry a very long file list or command, which
+    // used to stretch the card over the whole window and push the action
+    // buttons off-screen. The question body therefore gets a bounded height
+    // and scrolls on its own, so the options below stay reachable.
+    let question_max_h = if compact { 112. } else { 150. };
     card = card.child(
         div()
+            .id(("confirm-question-scroll", card_id))
             .w_full()
-            .text_size(px(12.))
-            .line_height(relative(1.45))
-            .font_weight(ui::ui_medium())
-            .text_color(c(theme::INK))
+            .max_h(px(question_max_h))
+            .overflow_y_scroll()
             .child(
-                SelectableText::new(("confirm-question", card_id), conf.question.clone())
-                    .highlights(question_highlights(conf)),
+                div()
+                    .w_full()
+                    .text_size(px(12.))
+                    .line_height(relative(1.45))
+                    .font_weight(ui::ui_medium())
+                    .text_color(c(theme::INK))
+                    .child(
+                        SelectableText::new(("confirm-question", card_id), conf.question.clone())
+                            .highlights(question_highlights(conf)),
+                    ),
             ),
     );
+
+    // 设计稿固定规则：这次确认针对的是哪张设计稿，就在卡片上给一个点得开的入口
+    // —— 弹窗出现时稿子已经自动打开过，用户切走了也能从这里回到那张稿子。
+    if let Some(draft) = conf.draft.as_deref() {
+        card = card.child(draft_entry_chip(draft, card_id, cx));
+    }
 
     if let Some(answer) = resolved {
         let custom = conf.resolved_custom;
         card = card.child(
             h_flex()
+                .id(("confirm-answer-scroll", card_id))
                 .w_full()
                 .items_start()
                 .gap(px(5.))
+                .max_h(px(if compact { 84. } else { 110. }))
+                .overflow_y_scroll()
                 .child(ui::icon(IconName::Check, 12., theme::GREEN_INK))
                 .child(
                     div()
@@ -1482,7 +1816,7 @@ fn confirmation_card(
                             ("confirm-answer", card_id),
                             format!(
                                 "{}：{answer}",
-                                if custom { crate::i18n::tr("其他输入", "Custom input") } else { crate::i18n::tr("已选择", "Selected") }
+                                if custom { crate::ui::i18n::tr("其他输入", "Custom input") } else { crate::ui::i18n::tr("已选择", "Selected") }
                             ),
                         )),
                 ),
@@ -1490,6 +1824,9 @@ fn confirmation_card(
         return card.into_any_element();
     }
 
+    // Options also get a bounded, independently scrollable area: a model that
+    // returns many choices must not bury the rest of the card either.
+    let mut option_rows = v_flex().w_full().gap(px(6.));
     for (option_index, option) in conf.options.iter().enumerate() {
         let option_text = option.clone();
         let row = ui::h_flex()
@@ -1523,7 +1860,18 @@ fn confirmation_card(
                     cx,
                 );
             }));
-        card = card.child(row);
+        option_rows = option_rows.child(row);
+    }
+
+    if !conf.options.is_empty() {
+        card = card.child(
+            div()
+                .id(("confirm-options-scroll", card_id))
+                .w_full()
+                .max_h(px(if compact { 132. } else { 170. }))
+                .overflow_y_scroll()
+                .child(option_rows),
+        );
     }
 
     if other_open {
@@ -1555,7 +1903,7 @@ fn confirmation_card(
                     ),
             )
             .child(
-                ui::btn_primary("chat-other-submit", crate::i18n::tr("确认", "Confirm"))
+                ui::btn_primary("chat-other-submit", crate::ui::i18n::tr("确认", "Confirm"))
                     .h(px(30.))
                     .px(px(9.))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1593,7 +1941,7 @@ fn confirmation_card(
                     .border_color(c(theme::BRAND_600))
             })
             .child(ui::icon(IconName::SquarePen, 11., theme::INK_3))
-            .child(ui::t(crate::i18n::tr("其他：输入自定义要求…", "Other: enter custom requirements…"), 11.5, theme::INK_3))
+            .child(ui::t(crate::ui::i18n::tr("其他：输入自定义要求…", "Other: enter custom requirements…"), 11.5, theme::INK_3))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_other_confirmation(message_index, window, cx);
             }));
@@ -1607,96 +1955,593 @@ fn confirmation_card(
 // Shared bottom composer: permission / mode selectors, tray, chips, input
 // -------------------------------------------------------------------------
 
-/// Execution plan of the active conversation (plan mode): a compact list above
-/// the composer with one progress segment per step and the status of each
-/// step. Empty element when the conversation has no plan yet.
-fn render_plan_panel(app: &App, compact: bool) -> AnyElement {
-    use chat::PlanStepStatus;
-    let Some(conv) = app.active_conversation() else {
-        return div().into_any_element();
-    };
-    if conv.plan.is_empty() {
-        return div().into_any_element();
+/// 输入框上方状态面板里的三个标签。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusTab {
+    /// 这一轮改过的文件（「查看变更」/「撤销」跟着它走）。
+    Patches,
+    /// 执行计划：一位员工一份。
+    Plan,
+    /// 这条对话出过的产物（点一行就在预览里打开）。
+    Artifacts,
+}
+
+impl StatusTab {
+    /// 记在面板状态里的名字（`chat::live::panel_choice` 用的就是它）。
+    fn key(self) -> &'static str {
+        match self {
+            StatusTab::Patches => "patches",
+            StatusTab::Plan => "plan",
+            StatusTab::Artifacts => "artifacts",
+        }
     }
-    let steps = conv.plan.clone();
-    let (done, total) = conv.plan_progress();
-    let running = app.chat_responding.contains(&conv.id);
-    let active = steps
-        .iter()
-        .position(|step| step.status == PlanStepStatus::InProgress);
+}
 
-    // A short, fixed-length bar: just enough to hint at overall progress
-    // without stretching across the whole header.
-    let segments = h_flex()
-        .w(px(if compact { 56. } else { 72. }))
+/// 标签页内容区的高度上限：同一时刻只展开一个标签，所以几页共用同一个封顶高度，
+/// 文件多 / 步骤多 / 产物多也不会把输入框顶下去，超出就在面板内滚动。
+const STATUS_BODY_MAX_H: f32 = 180.;
+
+/// 这条对话的产物：正文（用户 / 助手都算）里点到名的产物清单条目，按出现顺序去重。
+/// 最近提到的那条排在最后，展示时倒过来就是「最新的在最上面」。
+///
+/// 用正文里的产物引用来认，而不是把项目的整个产物目录搬进来：目录是项目级的（别的
+/// 对话出的稿子也在里面），只有正文点到名的那几个才属于这条对话。命中查询走
+/// `artifact_links_for` 的缓存，不读目录。
+fn conversation_artifacts(app: &App, conv: &chat::Conversation) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for msg in &conv.messages {
+        for rel in app.artifact_links_for(&msg.text) {
+            if !found.iter().any(|seen| seen == &rel) {
+                found.push(rel);
+            }
+        }
+    }
+    found
+}
+
+/// 状态面板标签条上的一枚标签：图标 + 名字 + 计数；选中时填品牌色，点一下切到这一页。
+fn status_tab_chip(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    count: SharedString,
+    active: bool,
+    tab_key: &str,
+    choice: &'static str,
+    cx: &mut Context<App>,
+) -> Stateful<Div> {
+    let key = tab_key.to_string();
+    h_flex()
+        .id(id)
+        .h(px(20.))
+        .px(px(7.))
+        .gap(px(5.))
         .flex_shrink_0()
-        .gap(px(3.))
-        .children(steps.iter().map(|step| {
-            let hex = match step.status {
-                PlanStepStatus::Done => theme::GREEN,
-                PlanStepStatus::InProgress => theme::AMBER,
-                PlanStepStatus::Pending => theme::LINE,
-            };
-            div().flex_1().h(px(4.)).rounded(px(999.)).bg(c(hex))
-        }));
-
-    let title = if total > 0 && done == total {
-        crate::i18n::tr("执行计划 · 已完成", "Plan · done")
-    } else if running {
-        crate::i18n::tr("执行计划 · 进行中", "Plan · in progress")
-    } else {
-        crate::i18n::tr("执行计划", "Plan")
-    };
-
-    let header = h_flex()
-        .w_full()
         .items_center()
-        .gap(px(6.))
-        .child(ui::icon(IconName::ListTodo, 13., theme::AMBER_INK))
-        .child(ui::tb(title, 11.5, theme::INK, ui::ui_semibold()))
-        .child(ui::t(
-            format!("{done}/{total}"),
-            11.,
-            if total > 0 && done == total {
-                theme::GREEN_INK
+        .rounded(px(6.))
+        .cursor_pointer()
+        .when(active, |s| s.bg(c(theme::BRAND_600)))
+        .when(!active, |s| {
+            s.hover(|h| h.bg(c(theme::SURFACE_SOFT)))
+        })
+        .child(ui::icon(
+            icon,
+            12.,
+            if active {
+                theme::SURFACE
             } else {
                 theme::INK_3
             },
         ))
-        .child(segments);
-
-    let rows = v_flex()
-        .w_full()
-        .gap(px(4.))
-        .children(steps.iter().enumerate().map(|(index, step)| {
-            let is_active = active == Some(index);
-            let (icon_name, hex) = match step.status {
-                PlanStepStatus::Done => (IconName::CircleCheck, theme::GREEN),
-                PlanStepStatus::InProgress => (IconName::LoaderCircle, theme::AMBER_INK),
-                PlanStepStatus::Pending => (IconName::Circle, theme::INK_4),
-            };
-            let glyph: AnyElement = if is_active && running {
-                ui::spinning_icon(icon_name, 12., hex).into_any_element()
+        .child(ui::tb(
+            label,
+            11.5,
+            if active {
+                theme::SURFACE
             } else {
-                ui::icon(icon_name, 12., hex).into_any_element()
-            };
-            let text_hex = match step.status {
-                PlanStepStatus::Done => theme::INK_3,
-                _ => theme::INK,
-            };
-            h_flex()
-                .w_full()
-                .items_start()
-                .gap(px(6.))
-                .child(div().flex_shrink_0().mt(px(1.)).child(glyph))
-                .child(
-                    ui::t(step.title.clone(), 11.5, text_hex)
-                        .flex_1()
-                        .min_w_0(),
-                )
+                theme::INK_3
+            },
+            ui::ui_semibold(),
+        ))
+        .child(ui::t(
+            count,
+            10.5,
+            if active {
+                theme::SURFACE
+            } else {
+                theme::INK_4
+            },
+        ))
+        .on_click(cx.listener(move |_this, _, _, cx| {
+            crate::chat::live::set_panel_choice(&key, choice);
+            cx.notify();
+        }))
+}
+
+/// 输入框上方的状态面板：一块面板、三个标签页 ——「文件变更」「任务列表」「产物」。
+///
+/// 这些块以前是上下叠着的独立面板（各自收起 / 展开），一起出现时把输入框往上顶掉
+/// 一大截；现在合成一块，同一时刻只展开其中一个标签，标签上仍带着各自的计数
+/// （「文件变更 5」「任务列表 3/6」「产物 3」）。面板本身还能整体收起，收起后只剩
+/// 标签条，计数照样看得见。
+///
+/// 默认看哪一页：回合还在跑就先看任务列表（进度是此刻最关心的），回合结束先看文件
+/// 变更（刚改了哪些文件），两样都没有就看产物；用户点过标签之后按用户的选择。没有
+/// 内容的标签不出现，只剩一枚标签时不出现切换。三页内容：文件行可以点（右侧预览那
+/// 个文件），任务列表按员工分段（头像 / 姓名 / 进度条 / 消息 #N），产物只列这条对话
+/// 自己的产物，点一行就在预览里打开。
+fn render_status_panel(app: &App, compact: bool, cx: &mut Context<App>) -> AnyElement {
+    use chat::PlanStepStatus;
+    let Some(conv) = app.active_conversation() else {
+        return div().into_any_element();
+    };
+    let patch_index = conv
+        .messages
+        .iter()
+        .rposition(|m| m.role == Role::Ai && !m.patches.is_empty());
+    let slots = conv.plan_slots();
+    // 这条对话自己的产物：清单扫过一次之后才有（对话页每帧兜底扫，见 `chat_page`）。
+    let artifacts = conversation_artifacts(app, conv);
+    if patch_index.is_none() && slots.is_empty() && artifacts.is_empty() {
+        return div().into_any_element();
+    }
+    let conv_id = conv.id.clone();
+    let running = app.chat_responding.contains(&conv_id);
+
+    // 默认标签：在跑的回合先看计划，跑完先看文件变更，两样都没有就看产物。
+    let default_tab = if !slots.is_empty() && (patch_index.is_none() || running) {
+        StatusTab::Plan
+    } else if patch_index.is_some() {
+        StatusTab::Patches
+    } else if !slots.is_empty() {
+        StatusTab::Plan
+    } else {
+        StatusTab::Artifacts
+    };
+    let tab_key = format!("status-tab:{conv_id}");
+    // 用户点过的标签优先，但它此刻没内容（撤销后没有改动、产物被删掉）就退回默认。
+    let active = match crate::chat::live::panel_choice(&tab_key).as_deref() {
+        Some("patches") if patch_index.is_some() => StatusTab::Patches,
+        Some("plan") if !slots.is_empty() => StatusTab::Plan,
+        Some("artifacts") if !artifacts.is_empty() => StatusTab::Artifacts,
+        _ => default_tab,
+    };
+    // 整体收起状态：默认展开（只剩一个标签在展开，高度已经封顶）。
+    let open_key = format!("status:{conv_id}");
+    let open = crate::chat::live::panel_open_with_default(&open_key, true);
+
+    // ---- 标签条：折叠箭头 + 分段标签 + 右侧操作 ----
+    let toggle_key = open_key.clone();
+    let chevron = div()
+        .id("chat-status-toggle")
+        .size(px(16.))
+        .rounded(px(5.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .hover(|s| s.bg(c(theme::LINE_SOFT)))
+        .child(ui::icon(
+            if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            },
+            11.,
+            theme::INK_4,
+        ))
+        .on_click(cx.listener(move |_this, _, _, cx| {
+            crate::chat::live::toggle_panel_with_default(&toggle_key, true);
+            cx.notify();
         }));
 
-    v_flex()
+    let mut seg = h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(px(8.))
+        .bg(c(theme::SURFACE))
+        .border_1()
+        .border_color(c(theme::LINE));
+    if let Some(index) = patch_index {
+        seg = seg.child(status_tab_chip(
+            "chat-status-tab-patches",
+            IconName::FilePen,
+            crate::ui::i18n::tr("文件变更", "Changes"),
+            SharedString::from(conv.messages[index].patches.len().to_string()),
+            active == StatusTab::Patches,
+            &tab_key,
+            StatusTab::Patches.key(),
+            cx,
+        ));
+    }
+    if !slots.is_empty() {
+        let (done, total) = slots.iter().fold((0usize, 0usize), |(done, total), slot| {
+            let (d, t) = slot.progress();
+            (done + d, total + t)
+        });
+        seg = seg.child(status_tab_chip(
+            "chat-status-tab-plan",
+            IconName::ListTodo,
+            crate::ui::i18n::tr("任务列表", "Task list"),
+            SharedString::from(format!("{done}/{total}")),
+            active == StatusTab::Plan,
+            &tab_key,
+            StatusTab::Plan.key(),
+            cx,
+        ));
+    }
+    if !artifacts.is_empty() {
+        seg = seg.child(status_tab_chip(
+            "chat-status-tab-artifacts",
+            IconName::PackageOpen,
+            crate::ui::i18n::tr("产物", "Artifacts"),
+            SharedString::from(artifacts.len().to_string()),
+            active == StatusTab::Artifacts,
+            &tab_key,
+            StatusTab::Artifacts.key(),
+            cx,
+        ));
+    }
+
+    // 「查看变更」「撤销」跟着文件变更那一页走（原来挂在文件变更面板头部右侧）：
+    // 只有这一页被选中、且这轮改动已经落到工作区时才出现。
+    let actions: Option<AnyElement> = match (active, patch_index) {
+        (StatusTab::Patches, Some(index)) if conv.messages[index].applied => Some(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .id("ai-view-changes")
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .font_weight(ui::ui_medium())
+                        .text_color(c(theme::BRAND_600))
+                        .hover(|s| s.text_color(c(theme::BRAND)))
+                        .child(crate::ui::i18n::tr("查看变更", "View changes"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            // 标签条上：操作不能顺手把面板折叠了。
+                            cx.stop_propagation();
+                            this.view_ai_changes(window, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("ai-revert-changes")
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(c(theme::INK_3))
+                        .hover(|s| s.text_color(c(theme::RED_INK)))
+                        .child(crate::ui::i18n::tr("撤销", "Revert"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.revert_ai_changes(window, cx);
+                        })),
+                )
+                .into_any_element(),
+        ),
+        // 产物清单是扫出来的：重扫一次（出稿、导出之后不用等下一次进对话页）。
+        (StatusTab::Artifacts, _) => Some(
+            div()
+                .id("chat-artifacts-refresh")
+                .cursor_pointer()
+                .text_size(px(11.))
+                .text_color(c(theme::INK_3))
+                .hover(|s| s.text_color(c(theme::BRAND_600)))
+                .child(crate::ui::i18n::tr("刷新", "Refresh"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.refresh_browser_lists(cx);
+                }))
+                .into_any_element(),
+        ),
+        _ => None,
+    };
+
+    let tabbar = h_flex()
+        .w_full()
+        .items_center()
+        .gap(px(6.))
+        .child(chevron)
+        .child(seg)
+        .child(div().flex_1())
+        .when_some(actions, |s, actions| s.child(actions));
+
+    // ---- 当前标签的内容 ----
+    let body: AnyElement = match active {
+        StatusTab::Patches => {
+            let msg = &conv.messages[patch_index.unwrap_or_default()];
+            // 右侧预览面板打开时，高亮它正在显示的那个文件；点任意一行就在右侧
+            // 面板预览这个文件（不再整页跳到源代码管理）。
+            let preview_rel = if crate::views::git_panel::diff_preview_open() {
+                app.git.selected.as_ref().map(|(path, _)| path.clone())
+            } else {
+                None
+            };
+            v_flex()
+                .w_full()
+                .gap(px(2.))
+                .children(msg.patches.iter().enumerate().map(|(index, patch)| {
+                    let rel = patch.rel.clone();
+                    let is_active = preview_rel.as_deref() == Some(patch.rel.as_str());
+                    h_flex()
+                        .id(("chat-patch-row", index))
+                        .w_full()
+                        .gap(px(6.))
+                        .items_center()
+                        .px(px(4.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .when(is_active, |s| s.bg(c(theme::BRAND_50)))
+                        .when(!is_active, |s| s.hover(|h| h.bg(c(theme::SURFACE))))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(ui::mono(
+                                    patch.rel.clone(),
+                                    11.5,
+                                    if is_active {
+                                        theme::BRAND_600
+                                    } else {
+                                        theme::INK_2
+                                    },
+                                )),
+                        )
+                        .child(ui::t(
+                            format!("+{}", patch.added),
+                            11.5,
+                            theme::GREEN_INK,
+                        ))
+                        .child(ui::t(
+                            format!("−{}", patch.removed),
+                            11.5,
+                            theme::RED_INK,
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            crate::views::git_panel::show_diff_preview(this, &rel, window, cx);
+                        }))
+                }))
+                .into_any_element()
+        }
+        StatusTab::Plan => {
+            // 员工的姓名 / 头像 / 配色来自这条对话所属项目的员工名单（找不到就走
+            // 内置名单兜底，见 `chat::resolve_member`）。
+            let roster: Vec<chat::TeamMember> = app.roster_of_conversation(&conv_id).to_vec();
+            let mut blocks = v_flex().w_full().gap(px(4.));
+            // 几位员工同时有各自的计划：抬头点明有几位，下面按员工分段。
+            if slots.len() > 1 {
+                blocks = blocks.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(ui::icon(IconName::ListTodo, 12., theme::AMBER_INK))
+                        .child(ui::tb(
+                            crate::trf!(
+                                "{} 位员工各有任务列表",
+                                "{} employees each have a task list",
+                                slots.len()
+                            ),
+                            11.,
+                            theme::INK_3,
+                            ui::ui_medium(),
+                        )),
+                );
+            }
+            for (slot_index, slot) in slots.iter().enumerate() {
+                if slot_index > 0 {
+                    blocks = blocks.child(
+                        div()
+                            .w_full()
+                            .h(px(1.))
+                            .my(px(3.))
+                            .bg(c(theme::LINE_SOFT)),
+                    );
+                }
+                let member = slot
+                    .speaker
+                    .as_deref()
+                    .and_then(|id| chat::resolve_member(&roster, id));
+                let steps = &slot.steps;
+                let record_index = conv.plan_message_index_for(slot);
+                let (done, total) = slot.progress();
+                let active_step = slot.active_step();
+
+                // 一位员工一份：谁（头像 / 姓名 · 角色）+ 进度 + 进度条 + 消息 #N。
+                let owner: AnyElement = match member {
+                    Some(member) => h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(ui::avatar(member.initial(), 16., member.hue, theme::SURFACE))
+                        .child(ui::tb(member.label(), 11.5, theme::INK, ui::ui_semibold()))
+                        .into_any_element(),
+                    None => h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(ui::icon(IconName::ListTodo, 13., theme::AMBER_INK))
+                        .child(ui::tb(
+                            crate::ui::i18n::tr("任务列表", "Task list"),
+                            11.5,
+                            theme::INK,
+                            ui::ui_semibold(),
+                        ))
+                        .into_any_element(),
+                };
+                // 进度条：每步一小段，只够示意整体进度，不横贯整行。
+                let segments = h_flex()
+                    .w(px(if compact { 48. } else { 64. }))
+                    .flex_shrink_0()
+                    .gap(px(3.))
+                    .children(steps.iter().map(|step| {
+                        let hex = match step.status {
+                            PlanStepStatus::Done => theme::GREEN,
+                            PlanStepStatus::InProgress => theme::AMBER,
+                            PlanStepStatus::Pending => theme::LINE,
+                        };
+                        div().flex_1().h(px(4.)).rounded(px(999.)).bg(c(hex))
+                    }));
+                // 这份计划是哪条回复发布的：点「消息 #N」跳到那条消息。
+                let record_chip: Option<AnyElement> = record_index.map(|index| {
+                    let scroll_key =
+                        format!("{conv_id}:{}", if compact { "compact" } else { "page" });
+                    let scroll = crate::chat::live::scroll_handle(&scroll_key);
+                    h_flex()
+                        .id(("chat-plan-record", slot_index * 1024 + index))
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(c(theme::LINE))
+                        .bg(c(theme::SURFACE))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(c(theme::BRAND_50))
+                                .border_color(c(theme::BRAND_600))
+                        })
+                        .child(ui::icon(IconName::MessageSquare, 10., theme::INK_3))
+                        .child(ui::t(
+                            crate::trf!("消息 #{}", "Message #{}", index + 1),
+                            10.5,
+                            theme::INK_3,
+                        ))
+                        .on_click(cx.listener(move |_this, _, _, cx| {
+                            cx.stop_propagation();
+                            crate::chat::live::release_scroll(&scroll_key);
+                            scroll.scroll_to_item(index);
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                });
+
+                blocks = blocks.child(
+                    h_flex()
+                        .id(("chat-plan-header", slot_index))
+                        .w_full()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(owner)
+                        .child(ui::t(
+                            format!("{done}/{total}"),
+                            11.,
+                            if total > 0 && done == total {
+                                theme::GREEN_INK
+                            } else {
+                                theme::INK_3
+                            },
+                        ))
+                        .child(segments)
+                        .child(div().flex_1())
+                        .when_some(record_chip, |s, chip| s.child(chip)),
+                );
+                blocks = blocks.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(4.))
+                        .children(steps.iter().enumerate().map(|(index, step)| {
+                            let is_active = active_step == Some(index);
+                            let (icon_name, hex) = match step.status {
+                                PlanStepStatus::Done => (IconName::CircleCheck, theme::GREEN),
+                                PlanStepStatus::InProgress => {
+                                    (IconName::LoaderCircle, theme::AMBER_INK)
+                                }
+                                PlanStepStatus::Pending => (IconName::Circle, theme::INK_4),
+                            };
+                            let glyph: AnyElement = if is_active && running {
+                                ui::spinning_icon(icon_name, 12., hex).into_any_element()
+                            } else {
+                                ui::icon(icon_name, 12., hex).into_any_element()
+                            };
+                            let text_hex = match step.status {
+                                PlanStepStatus::Done => theme::INK_3,
+                                _ => theme::INK,
+                            };
+                            h_flex()
+                                .w_full()
+                                .items_start()
+                                .gap(px(6.))
+                                .child(div().flex_shrink_0().mt(px(1.)).child(glyph))
+                                .child(
+                                    ui::t(step.title.clone(), 11.5, text_hex).flex_1().min_w_0(),
+                                )
+                        })),
+                );
+            }
+            blocks.into_any_element()
+        }
+        StatusTab::Artifacts => {
+            // 最近提到的排最上面（并打上「最新」），点一行就在预览里打开它。
+            let mut rows = v_flex().w_full().gap(px(2.)).child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(ui::icon(IconName::PackageOpen, 12., theme::BRAND_600))
+                    .child(ui::t(
+                        crate::ui::i18n::tr(
+                            "本对话的产物 · 点一行即预览",
+                            "Artifacts of this conversation · click a row to preview",
+                        ),
+                        11.,
+                        theme::INK_3,
+                    )),
+            );
+            for (index, rel) in artifacts.iter().rev().enumerate() {
+                let target = rel.clone();
+                let icon = crate::views::dev::doc_icon(rel);
+                rows = rows.child(
+                    h_flex()
+                        .id(("chat-artifact-row", index))
+                        .w_full()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(4.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(theme::SURFACE)))
+                        .child(ui::icon(icon, 12., theme::INK_3))
+                        .child(
+                            ui::mono(rel.clone(), 11.5, theme::INK_2)
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden(),
+                        )
+                        .when(index == 0, |s| {
+                            s.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(4.))
+                                    .rounded(px(4.))
+                                    .bg(c(theme::BRAND_50))
+                                    .text_size(px(9.5))
+                                    .line_height(relative(1.4))
+                                    .font_weight(ui::ui_semibold())
+                                    .text_color(c(theme::BRAND_600))
+                                    .child(crate::ui::i18n::tr("最新", "Latest")),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_browser_artifact(&target, window, cx);
+                        })),
+                );
+            }
+            rows.into_any_element()
+        }
+    };
+
+    let mut panel = v_flex()
         .w_full()
         .flex_shrink_0()
         .mb(px(6.))
@@ -1706,16 +2551,19 @@ fn render_plan_panel(app: &App, compact: bool) -> AnyElement {
         .border_1()
         .border_color(c(theme::LINE))
         .bg(c(theme::SURFACE_SOFT))
-        .child(header)
-        .child(
+        .child(tabbar);
+    // 收起时只剩标签条：两个计数仍在，随时能看出有改动 / 有任务在跑。
+    if open {
+        panel = panel.child(
             div()
-                .id("chat-plan-steps")
+                .id("chat-status-body")
                 .w_full()
-                .max_h(px(118.))
+                .max_h(px(STATUS_BODY_MAX_H))
                 .overflow_y_scroll()
-                .child(rows),
-        )
-        .into_any_element()
+                .child(body),
+        );
+    }
+    panel.into_any_element()
 }
 
 pub fn render_bottom(
@@ -1723,9 +2571,12 @@ pub fn render_bottom(
     window: &mut Window,
     cx: &mut Context<App>,
     compact: bool,
-    show_chips: bool,
 ) -> AnyElement {
     let _ = window;
+    // 输入框高度拖动结束（松手）：GPUI 把 active_drag 清掉之后，把手记录的行数写回 prefs。
+    if app.composer_drag_y.is_some() && !cx.has_active_drag() {
+        app.finish_composer_drag();
+    }
     let mut col = if compact {
         v_flex()
             .w_full()
@@ -1752,16 +2603,23 @@ pub fn render_bottom(
     // the context split, so the row, the warning and the stats panel share it.
     let usage = context_usage_stats(app);
     col = col.child(render_context_row(app, &usage, compact, cx));
-    if let Some(warning) = render_context_warning(app, &usage, compact) {
+    if let Some(warning) = render_context_warning(app, &usage, compact, cx) {
         col = col.child(warning);
     }
     if app.chat_stats_open {
         col = col.child(render_stats_panel(app, &usage, compact, cx));
     }
-    if show_chips {
-        col = col.child(render_chips(cx));
+    // 输入框上方的状态面板：「文件变更」/「任务列表」两个标签页合成一块，
+    // 同一时刻只展开一个标签（以前是上下两块面板叠在一起）。
+    col = col.child(render_status_panel(app, compact, cx));
+    // 输入框上方勾选的需求 / 待办（chip 行）：发送时随这条消息带给模型并清空。
+    if let Some(row) = render_picked_items(app, compact, cx) {
+        col = col.child(row);
     }
-    col = col.child(render_plan_panel(app, compact));
+    // 候选弹层（`@` 文件钻取 / `/` 技能引用）：贴在输入框上方。
+    if let Some(picker) = render_picker(app, compact, cx) {
+        col = col.child(picker);
+    }
     col = col.child(render_composer_row(app, compact, cx));
     col.into_any_element()
 }
@@ -1778,8 +2636,15 @@ struct ContextUsage {
 }
 
 fn context_usage_stats(app: &App) -> ContextUsage {
-    let total = app.prefs.active_model_context_size().max(1);
     let conv_id = app.chat.active_conversation.clone();
+    // 上下文窗口按这条对话选中的模型来算（模型下拉里可以切模型 / 上下文大小）。
+    let total = conv_id
+        .as_deref()
+        .and_then(|id| app.selected_model_for_conversation(id))
+        .map(|model| model.context_size)
+        .filter(|size| *size > 0)
+        .unwrap_or_else(|| app.prefs.active_model_context_size())
+        .max(1);
     let responding = conv_id
         .as_deref()
         .is_some_and(|id| app.chat_responding.contains(id));
@@ -1958,6 +2823,62 @@ fn render_context_row(
     compact: bool,
     cx: &mut Context<App>,
 ) -> AnyElement {
+    // 外部 CLI 智能体自己管上下文与模型：这里只说清楚，不再报占用与模型下拉。
+    if let Some(conversation_id) = app.chat.active_conversation.as_deref() {
+        let agent = app.effective_agent(conversation_id);
+        if agent.kind == crate::core::prefs::AgentKind::Cli {
+            let name = if agent.name.trim().is_empty() {
+                crate::ui::i18n::tr("外部 CLI", "External CLI").to_string()
+            } else {
+                agent.name.clone()
+            };
+            let text = if agent.cli.remember_session {
+                crate::trf!(
+                    "上下文由 {name} 自己管理（记住会话续跑）· 客户端不再裁剪历史",
+                    "Context is managed by {name} itself (session memory on) · the client does not trim history",
+                    name = name
+                )
+            } else {
+                crate::trf!(
+                    "上下文由 {name} 自己管理 · 每条消息独立发送",
+                    "Context is managed by {name} itself · each message is sent on its own",
+                    name = name
+                )
+            };
+            return h_flex()
+                .w_full()
+                .pb(px(6.))
+                .gap(px(6.))
+                .items_center()
+                .child(div().flex_1().min_w_0().overflow_hidden().child(ui::t(
+                    text,
+                    if compact { 10. } else { 10.5 },
+                    theme::INK_3,
+                )))
+                .child(
+                    div()
+                        .h(px(if compact { 24. } else { 26. }))
+                        .px(px(8.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(c(theme::LINE))
+                        .bg(c(theme::SURFACE_SOFT))
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(ui::t(
+                            crate::trf!(
+                                "模型：由 {name} 自己决定",
+                                "Model: decided by {name}",
+                                name = name
+                            ),
+                            if compact { 10. } else { 10.5 },
+                            theme::INK_3,
+                        )),
+                )
+                .into_any_element();
+        }
+    }
     let cache_label = match usage.cache_hit {
         Some(rate) => crate::trf!(
             "缓存命中 {}",
@@ -1984,30 +2905,132 @@ fn render_context_row(
             cache_label
         )
     };
-    let mut row = h_flex()
+    // 一行：左边用量文字（挤了先截断），右边依次是模型下拉与大模型占比圆圈——圆圈
+    // 贴着最右边，统计面板就在它下面右对齐展开。
+    h_flex()
         .w_full()
         .pb(px(6.))
         .gap(px(6.))
         .items_center()
-        .child(div().flex_1());
-    if !compact {
-        if let Some(model) = app.prefs.active_model_config() {
-            let name = model.model.trim();
-            if !name.is_empty() {
-                row = row.child(ui::pill(name, theme::SURFACE_SOFT, theme::INK_3));
-            }
-        }
+        .child(
+            div().flex_1().min_w_0().overflow_hidden().child(ui::t(
+                label,
+                if compact { 10. } else { 10.5 },
+                theme::INK_3,
+            )),
+        )
+        .child(model_picker_chip(app, compact, cx))
+        .child(context_ring_button(app, usage, compact, cx))
+        .into_any_element()
+}
+
+/// 大模型下拉的触发按钮：显示这条对话用的模型配置名（如「腾讯云」）与模型名，
+/// 点一下展开模型下拉（选模型 + 调上下文大小 / 思考强度）。
+fn model_picker_chip(app: &App, compact: bool, cx: &mut Context<App>) -> AnyElement {
+    let open = app.chat_tray == Some(ChatTray::Model);
+    let active = app
+        .chat
+        .active_conversation
+        .as_deref()
+        .and_then(|id| app.selected_model_for_conversation(id));
+    let config_name = active
+        .map(|model| model.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| crate::ui::i18n::tr("未选模型", "No model").to_string());
+    let model_name = app
+        .chat
+        .active_conversation
+        .as_deref()
+        .and_then(|id| app.selected_model_name_for_conversation(id))
+        .unwrap_or_default();
+    let fg = if open { theme::BRAND_600 } else { theme::INK_2 };
+    let mut chip = ui::h_flex()
+        .id("chat-model-trigger")
+        .h(px(if compact { 24. } else { 26. }))
+        .px(px(if compact { 6. } else { 8. }))
+        .gap(px(5.))
+        .items_center()
+        .flex_shrink_0()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c(if open { theme::BRAND_600 } else { theme::LINE }))
+        .bg(c(if open {
+            theme::BRAND_50
+        } else {
+            theme::SURFACE
+        }))
+        .cursor_pointer()
+        .hover(|s| s.border_color(c(theme::BRAND_600)))
+        .child(ui::icon(
+            IconName::Cpu,
+            if compact { 11. } else { 12. },
+            if open { theme::BRAND_600 } else { theme::INK_3 },
+        ))
+        .child(ui::tb(
+            config_name,
+            if compact { 10.5 } else { 11. },
+            if open { theme::BRAND_600 } else { theme::INK },
+            ui::ui_semibold(),
+        ));
+    if !model_name.is_empty() {
+        // 窄面板里模型名要短一点（同一个配置下开了多个模型时，靠它区分在跑哪个）。
+        let shown = if compact && model_name.chars().count() > 14 {
+            let mut clipped: String = model_name.chars().take(14).collect();
+            clipped.push('…');
+            clipped
+        } else {
+            model_name
+        };
+        chip = chip.child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(ui::t(
+                    format!("· {shown}"),
+                    if compact { 10. } else { 10.5 },
+                    if open { theme::BRAND_600 } else { theme::INK_3 },
+                )),
+        );
     }
-    row.child(
-        h_flex()
-            .gap(px(5.))
-            .items_center()
-            .flex_shrink_0()
-            .child(context_ring(usage.used, usage.total))
-            .child(ui::t(label, 10.5, theme::INK_3))
-            .child(stats_button(app, compact, cx)),
-    )
+    chip.child(ui::icon(
+        IconName::ChevronDown,
+        10.,
+        if open { theme::BRAND_600 } else { theme::INK_4 },
+    ))
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.toggle_chat_tray(ChatTray::Model, cx);
+    }))
     .into_any_element()
+}
+
+/// 上下文占比圆圈：点一下展开 / 收起统计面板（原来的「统计」按钮已去掉，圆圈自己就是
+/// 触发按钮，展开时给一圈主色底）。
+fn context_ring_button(
+    app: &App,
+    usage: &ContextUsage,
+    compact: bool,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let open = app.chat_stats_open;
+    div()
+        .id(if compact {
+            "compact-context-ring"
+        } else {
+            "chat-context-ring"
+        })
+        .size(px(26.))
+        .flex_shrink_0()
+        .rounded(px(999.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .when(open, |s| s.bg(c(theme::BRAND_50)))
+        .hover(|s| s.bg(c(theme::BRAND_50)))
+        .child(context_ring(usage.used, usage.total))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_chat_stats(cx)))
+        .into_any_element()
 }
 
 /// Warning banner shown when the conversation no longer fits the model window.
@@ -2021,6 +3044,7 @@ fn render_context_warning(
     app: &App,
     usage: &ContextUsage,
     compact: bool,
+    cx: &mut Context<App>,
 ) -> Option<AnyElement> {
     let conv = app.active_conversation()?;
     let summarized = conv.stats.last_summarized;
@@ -2082,43 +3106,15 @@ fn render_context_warning(
                     .text_size(px(size))
                     .line_height(relative(1.35))
                     .text_color(c(fg))
-                    .child(text),
+                    .child(text.clone()),
             )
+            .child(crate::chat::live::feedback_copy_chip(
+                "chat-context-warning-copy",
+                text,
+                cx,
+            ))
             .into_any_element(),
     )
-}
-
-/// Toggle button of the per-conversation stats panel.
-fn stats_button(app: &App, compact: bool, cx: &mut Context<App>) -> impl IntoElement {
-    let open = app.chat_stats_open;
-    let accent = if open { theme::BRAND_600 } else { theme::INK_3 };
-    ui::h_flex()
-        .id(if compact {
-            "compact-chat-stats"
-        } else {
-            "chat-stats-toggle"
-        })
-        .h(px(22.))
-        .px(px(7.))
-        .gap(px(4.))
-        .items_center()
-        .rounded(px(6.))
-        .border_1()
-        .border_color(c(if open { theme::BRAND_600 } else { theme::LINE }))
-        .bg(c(if open {
-            theme::BRAND_50
-        } else {
-            theme::SURFACE_SOFT
-        }))
-        .cursor_pointer()
-        .hover(|s| s.border_color(c(theme::BRAND_600)))
-        .child(ui::icon(IconName::LayoutDashboard, 10., accent))
-        .child(ui::t(
-            crate::i18n::tr("统计", "Stats"),
-            10.5,
-            if open { theme::BRAND_600 } else { theme::INK_2 },
-        ))
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_chat_stats(cx)))
 }
 
 /// One row of the context split: label, bar, percentage and token count.
@@ -2139,7 +3135,7 @@ fn breakdown_row(
         .items_center()
         .child(
             div()
-                .w(px(56.))
+                .w(px(46.))
                 .flex_shrink_0()
                 .child(ui::t(label, 10., theme::INK_3)),
         )
@@ -2161,7 +3157,7 @@ fn breakdown_row(
         )
         .child(
             div()
-                .w(px(34.))
+                .w(px(28.))
                 .flex_shrink_0()
                 .flex()
                 .justify_end()
@@ -2169,7 +3165,7 @@ fn breakdown_row(
         )
         .child(
             div()
-                .w(px(52.))
+                .w(px(44.))
                 .flex_shrink_0()
                 .flex()
                 .justify_end()
@@ -2179,6 +3175,210 @@ fn breakdown_row(
                     theme::INK_2,
                 )),
         )
+        .into_any_element()
+}
+
+/// One number of the model health grid: zero stays muted, a non-zero count gets
+/// emphasis (tabular, right-aligned in its column).
+fn health_cell(value: u64) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .justify_end()
+        .child(if value == 0 {
+            ui::t("0", 10., theme::INK_4).into_any_element()
+        } else {
+            ui::tb(value.to_string(), 10., theme::INK_2, ui::ui_semibold()).into_any_element()
+        })
+        .into_any_element()
+}
+
+/// Header cell of the health grid (今天 / 本周 / 本月), right-aligned like the
+/// numbers below it.
+fn health_head_cell(label: String) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .justify_end()
+        .child(ui::t(label, 10., theme::INK_3))
+        .into_any_element()
+}
+
+/// One category row of the health grid: colour dot + label, then the three
+/// period counts.
+fn health_row(label: String, dot_color: u32, today: u64, week: u64, month: u64) -> AnyElement {
+    h_flex()
+        .w_full()
+        .gap(px(4.))
+        .items_center()
+        .child(
+            h_flex()
+                .w(px(62.))
+                .flex_shrink_0()
+                .gap(px(5.))
+                .items_center()
+                .child(div().size(px(6.)).rounded(px(3.)).bg(c(dot_color)))
+                .child(ui::t(label, 10., theme::INK_2)),
+        )
+        .child(health_cell(today))
+        .child(health_cell(week))
+        .child(health_cell(month))
+        .into_any_element()
+}
+
+/// 一个模型的「模型健康」小表：今天 / 本周 / 本月 × 超时 / 失败 / 限流（记录见
+/// `model::health`）。只出现在选模型列表的悬浮详情卡里，标签列 62px 好塞进 248px
+/// 宽（外带 8px 边距）的卡。
+fn health_grid(periods: &crate::model::health::HealthPeriods) -> AnyElement {
+    v_flex()
+        .w_full()
+        .gap(px(3.))
+        .child(
+            h_flex()
+                .w_full()
+                .gap(px(4.))
+                .items_center()
+                .child(div().w(px(62.)).flex_shrink_0())
+                .child(health_head_cell(
+                    crate::ui::i18n::tr("今天", "Today").to_string(),
+                ))
+                .child(health_head_cell(
+                    crate::ui::i18n::tr("本周", "This week").to_string(),
+                ))
+                .child(health_head_cell(
+                    crate::ui::i18n::tr("本月", "This month").to_string(),
+                )),
+        )
+        .child(health_row(
+            crate::ui::i18n::tr("超时", "Timeouts").to_string(),
+            theme::AMBER,
+            periods.today.timeout,
+            periods.week.timeout,
+            periods.month.timeout,
+        ))
+        .child(health_row(
+            crate::ui::i18n::tr("失败", "Failures").to_string(),
+            theme::RED,
+            periods.today.failure,
+            periods.week.failure,
+            periods.month.failure,
+        ))
+        .child(health_row(
+            crate::ui::i18n::tr("限流", "Rate limits").to_string(),
+            theme::VIOLET,
+            periods.today.rate_limit,
+            periods.week.rate_limit,
+            periods.month.rate_limit,
+        ))
+        .into_any_element()
+}
+
+/// 选模型列表里一行右侧的健康点：今天没有异常就是一颗绿点；有异常时按最严重的那
+/// 一类上色并带上今天的次数（失败 → 红，超时 / 限流 → 琥珀）。明细在悬浮卡里。
+fn model_health_badge(today: &crate::model::health::DayCounts) -> AnyElement {
+    let (dot, ink) = if today.failure > 0 {
+        (theme::RED, theme::RED_INK)
+    } else if today.rate_limit > 0 || today.timeout > 0 {
+        (theme::AMBER, theme::AMBER_INK)
+    } else {
+        (theme::GREEN, theme::GREEN_INK)
+    };
+    let total = today.total();
+    h_flex()
+        .flex_shrink_0()
+        .gap(px(4.))
+        .items_center()
+        .child(div().size(px(6.)).rounded(px(3.)).bg(c(dot)))
+        .when(total > 0, |s| {
+            s.child(ui::tb(total.to_string(), 10., ink, ui::ui_semibold()))
+        })
+        .into_any_element()
+}
+
+/// 模型名上悬浮弹出的「模型详情」卡：模型名 + 配置 / 上下文 / 思考强度，下面接这个
+/// 模型自己的模型健康（今天 / 本周 / 本月 × 超时 / 失败 / 限流）。
+///
+/// 卡的内容由 `.tooltip(...)` 每次悬浮时现搭一次，所以参数都是按值传进来的
+/// 快照：统计只在打开托盘的那一帧取，卡片打开期间不会去再上一次锁。
+fn model_detail_card(
+    config_name: String,
+    model_name: String,
+    context_size: u64,
+    effort: String,
+    periods: crate::model::health::HealthPeriods,
+    in_use: bool,
+) -> AnyElement {
+    let today_total = periods.today.total();
+    let (pill_bg, pill_fg, pill_text) = if today_total == 0 {
+        (
+            theme::GREEN_50,
+            theme::GREEN_INK,
+            crate::ui::i18n::tr("今日正常", "All good today").to_string(),
+        )
+    } else {
+        (
+            theme::AMBER_50,
+            theme::AMBER_INK,
+            crate::trf!("今日 {} 次异常", "{} issues today", today_total),
+        )
+    };
+    let meta = crate::trf!(
+        "{} · 上下文 {} · 思考 {}",
+        "{} · context {} · reasoning {}",
+        config_name,
+        chat::format_token_count(context_size),
+        effort
+    );
+    let hint = if in_use {
+        crate::ui::i18n::tr("当前对话正在用", "In use in this chat").to_string()
+    } else {
+        crate::trf!("点一下切换到 {}", "Click to switch to {}", model_name)
+    };
+    v_flex()
+        .w_full()
+        .gap(px(5.))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(5.))
+                .child(ui::icon(IconName::Cpu, 11., theme::BRAND_600))
+                .child(ui::tb(
+                    crate::ui::i18n::tr("模型详情", "Model details"),
+                    11.,
+                    theme::INK,
+                    ui::ui_semibold(),
+                )),
+        )
+        .child(ui::tb(model_name, 12.5, theme::INK, ui::ui_semibold()))
+        .child(ui::t(meta, 10., theme::INK_3))
+        .child(div().w_full().h(px(1.)).bg(c(theme::LINE_SOFT)))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(5.))
+                .child(ui::icon(IconName::Activity, 11., theme::INK_3))
+                .child(ui::tb(
+                    crate::ui::i18n::tr("模型健康", "Model health"),
+                    10.5,
+                    theme::INK_2,
+                    ui::ui_semibold(),
+                ))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .rounded(px(999.))
+                        .bg(c(pill_bg))
+                        .px(px(6.))
+                        .py(px(1.))
+                        .child(ui::t(pill_text, 9.5, pill_fg)),
+                ),
+        )
+        .child(health_grid(&periods))
+        .child(ui::t(hint, 9.5, theme::INK_4))
         .into_any_element()
 }
 
@@ -2209,16 +3409,18 @@ fn render_stats_panel(
         }
         None => "—".to_string(),
     };
+    // 面板做小、靠右贴着圆圈：宽 272px（窄面板 292px 里也放得下），右对齐在触发圆
+    // 圈下面。
     let mut panel = v_flex()
-        .w_full()
-        .rounded(px(9.))
+        .w(px(272.))
+        .max_w_full()
+        .rounded(px(10.))
         .bg(c(theme::SURFACE_SOFT))
         .border_1()
         .border_color(c(theme::LINE))
-        .px(px(10.))
-        .py(px(8.))
-        .mb(px(6.))
-        .gap(px(6.));
+        .px(px(8.))
+        .py(px(7.))
+        .gap(px(5.));
     panel = panel.child(
         h_flex()
             .w_full()
@@ -2226,8 +3428,8 @@ fn render_stats_panel(
             .gap(px(6.))
             .child(ui::icon(IconName::LayoutDashboard, 11., theme::BRAND_600))
             .child(ui::tb(
-                crate::i18n::tr("对话统计", "Chat stats"),
-                11.5,
+                crate::ui::i18n::tr("对话统计", "Chat stats"),
+                11.,
                 theme::INK,
                 ui::ui_semibold(),
             ))
@@ -2259,7 +3461,7 @@ fn render_stats_panel(
             .flex_wrap()
             .child(ui::t(
                 crate::trf!("调用轮数 {}", "Rounds {}", stats.model_calls),
-                10.5,
+                10.,
                 theme::INK_2,
             ))
             .child(ui::t(
@@ -2270,12 +3472,12 @@ fn render_stats_panel(
                     chat::format_token_count(stats.prompt_tokens),
                     chat::format_token_count(stats.completion_tokens)
                 ),
-                10.5,
+                10.,
                 theme::INK_2,
             ))
             .child(ui::t(
                 crate::trf!("缓存命中 {}", "Cache hit {}", cache_text),
-                10.5,
+                10.,
                 theme::INK_2,
             )),
     );
@@ -2293,36 +3495,41 @@ fn render_stats_panel(
     ));
     panel = panel
         .child(breakdown_row(
-            crate::i18n::tr("系统提示", "System").to_string(),
+            crate::ui::i18n::tr("系统提示", "System").to_string(),
             usage.breakdown.system,
             total,
             theme::BRAND,
         ))
         .child(breakdown_row(
-            crate::i18n::tr("工具定义", "Tools").to_string(),
+            crate::ui::i18n::tr("工具定义", "Tools").to_string(),
             usage.breakdown.tools,
             total,
             theme::VIOLET,
         ))
         .child(breakdown_row(
-            crate::i18n::tr("对话历史", "History").to_string(),
+            crate::ui::i18n::tr("对话历史", "History").to_string(),
             usage.breakdown.history,
             total,
             theme::GREEN,
         ))
         .child(breakdown_row(
-            crate::i18n::tr("工具结果", "Tool results").to_string(),
+            crate::ui::i18n::tr("工具结果", "Tool results").to_string(),
             usage.breakdown.tool_results,
             total,
             theme::AMBER,
         ))
         .child(breakdown_row(
-            crate::i18n::tr("其他", "Other").to_string(),
+            crate::ui::i18n::tr("其他", "Other").to_string(),
             usage.breakdown.other,
             total,
             theme::INK_4,
         ));
-    panel.into_any_element()
+    h_flex()
+        .w_full()
+        .justify_end()
+        .pb(px(6.))
+        .child(panel)
+        .into_any_element()
 }
 
 fn render_selectors(app: &App, compact: bool, cx: &mut Context<App>) -> AnyElement {
@@ -2426,21 +3633,535 @@ fn render_selectors(app: &App, compact: bool, cx: &mut Context<App>) -> AnyEleme
             this.toggle_chat_tray(ChatTray::Mode, cx);
         }));
 
+    // 一行放完五个选择器：权限、模式、技能、连接器、协作（团队成员 / 群聊拉人）。
+    // 能力只在开新对话时选（见 `capability_cards`），这里放的是这条对话的开关。
     let mut row = h_flex()
         .w_full()
         .pb(px(6.))
         .gap(px(6.))
         .items_center()
+        .flex_wrap()
         .child(perm_btn)
-        .child(mode_btn);
+        .child(mode_btn)
+        .child(agent_chip(app, compact, cx))
+        .child(skills_dropdown(app, compact, cx))
+        .child(connector_dropdown(app, compact, cx))
+        .child(items_dropdown(app, compact, cx))
+        .child(team_collab_btn(app, cx));
     if !compact {
         row = row
             .child(div().flex_1())
-            .child(ui::t(crate::i18n::tr("权限与模式按对话保存", "Permission and mode are saved per chat"), 10.5, theme::INK_4));
+            .child(ui::t(crate::ui::i18n::tr("权限与模式按对话保存", "Permission and mode are saved per chat"), 10.5, theme::INK_4));
     }
     row.into_any_element()
 }
 
+/// 输入框上方选择器行里的「智能体」chip：显示这条对话用的智能体（内置的通用助手
+/// 或自定义档案 / 外部 CLI），点一下展开智能体面板（见 `render_tray` 的
+/// `ChatTray::Agent`）。
+fn agent_chip(app: &App, compact: bool, cx: &mut Context<App>) -> AnyElement {
+    let conversation_id = app.chat.active_conversation.clone().unwrap_or_default();
+    let agent = app.effective_agent(&conversation_id);
+    let open = app.chat_tray == Some(ChatTray::Agent);
+    let name = if agent.name.trim().is_empty() {
+        crate::ui::i18n::tr("通用助手", "Assistant").to_string()
+    } else {
+        agent.name.clone()
+    };
+    let glyph: String = name
+        .chars()
+        .find(|ch| !ch.is_whitespace())
+        .map(|ch| ch.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let fg = if open { theme::BRAND_600 } else { theme::INK_2 };
+    ui::h_flex()
+        .id("chat-agent-trigger")
+        .h(px(28.))
+        .px(px(7.))
+        .gap(px(5.))
+        .items_center()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c(if open {
+            theme::BRAND_600
+        } else {
+            theme::LINE
+        }))
+        .bg(c(if open {
+            theme::BRAND_50
+        } else {
+            theme::SURFACE_SOFT
+        }))
+        .cursor_pointer()
+        .hover(|s| s.border_color(c(theme::BRAND_600)))
+        .child(ui::avatar(
+            SharedString::from(glyph),
+            18.,
+            agent.hue,
+            theme::SURFACE,
+        ))
+        .child(ui::t(
+            crate::trf!("智能体：{name}", "Agent: {name}"),
+            if compact { 10.5 } else { 11. },
+            fg,
+        ))
+        .child(ui::icon(IconName::ChevronDown, 10., theme::INK_4))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.toggle_chat_tray(ChatTray::Agent, cx);
+        }))
+        .into_any_element()
+}
+
+/// 输入框上方选择器行里的「需求与待办」下拉：折叠态显示已勾几项（没勾时显示项目
+/// 里未完成的条目数），点开是勾选面板（见 `render_tray` 的 `ChatTray::Items`）。
+fn items_dropdown(app: &App, compact: bool, cx: &mut Context<App>) -> AnyElement {
+    let picked = app
+        .active_conversation()
+        .map(|conv| conv.picked_items.len())
+        .unwrap_or(0);
+    let open_count = app
+        .active_chat_items_project()
+        .and_then(|(_, key)| app.chat.project(&key))
+        .map(|project| project.open_item_count())
+        .unwrap_or(0);
+    let open = app.chat_tray == Some(ChatTray::Items);
+    let label = if picked > 0 {
+        crate::trf!("需求与待办 · {n}", "Requirements & to-dos · {n}", n = picked)
+    } else if open_count > 0 {
+        crate::trf!(
+            "需求与待办 · {n}",
+            "Requirements & to-dos · {n}",
+            n = open_count
+        )
+    } else {
+        crate::ui::i18n::tr("需求与待办", "Requirements & to-dos").to_string()
+    };
+    let fg = if picked > 0 || open {
+        theme::BRAND_600
+    } else if open_count > 0 {
+        theme::INK_2
+    } else {
+        theme::INK_4
+    };
+    ui::h_flex()
+        .id("chat-items-trigger")
+        .h(px(28.))
+        .px(px(7.))
+        .gap(px(5.))
+        .items_center()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c(if open { theme::BRAND_600 } else { theme::LINE }))
+        .bg(c(if open {
+            theme::BRAND_50
+        } else {
+            theme::SURFACE
+        }))
+        .cursor_pointer()
+        .hover(|s| s.border_color(c(theme::BRAND)))
+        .child(ui::icon(IconName::ListTodo, if compact { 12. } else { 13. }, fg))
+        .child(ui::t(label, if compact { 10.5 } else { 11. }, fg))
+        .child(ui::icon(IconName::ChevronDown, 11., theme::INK_3))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.toggle_item_tray(cx);
+        }))
+        .into_any_element()
+}
+
+/// 输入框上方选择器行里的「技能」下拉：折叠态写明这条对话挂了哪几项技能，展开后
+/// 列出全局技能库（`~/.aiapp/skills/`）里扫出来的技能，点一下勾上、再点取消。
+///
+/// 能力（创意设计 / 代码编辑 / 普通）只在开新对话时选（见 [`capability_cards`]），
+/// 对话里不再提供切换；想换工作面就新开一条对话。
+fn skills_dropdown(app: &App, compact: bool, cx: &mut Context<App>) -> AnyElement {
+    let Some(conv) = app.active_conversation() else {
+        return div().into_any_element();
+    };
+    let active = conv.effective_skills_in(app.local_project_root().as_deref());
+    let open = app.chat_tray == Some(ChatTray::Skill);
+    let label = match active.as_slice() {
+        [] => crate::ui::i18n::tr("技能 · 未启用", "Skills · off").to_string(),
+        [only] => crate::trf!("技能 · {}", "Skills · {}", only.name()),
+        [first, rest @ ..] => {
+            let count = rest.len() + 1;
+            crate::trf!(
+                "技能 · {} 等 {} 个",
+                "Skills · {} +{}",
+                first.name(),
+                count
+            )
+        }
+    };
+    let fg = if active.is_empty() {
+        theme::INK_4
+    } else {
+        theme::INK_2
+    };
+    ui::h_flex()
+        .id("chat-skills-trigger")
+        .h(px(28.))
+        .px(px(7.))
+        .gap(px(5.))
+        .items_center()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c(if open { theme::BRAND_600 } else { theme::LINE }))
+        .bg(c(if open {
+            theme::BRAND_50
+        } else {
+            theme::SURFACE
+        }))
+        .cursor_pointer()
+        .hover(|s| s.border_color(c(theme::BRAND)))
+        .child(ui::icon(IconName::Sparkles, if compact { 12. } else { 13. }, fg))
+        .child(ui::t(label, if compact { 10.5 } else { 11. }, fg))
+        .child(ui::icon(IconName::ChevronDown, 11., theme::INK_3))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.toggle_chat_tray(ChatTray::Skill, cx);
+        }))
+        .into_any_element()
+}
+
+/// 员工单聊 / 员工群聊的 chip：显示这条对话是谁（单聊：一位员工；群聊：几位员工），
+/// 点开的是成员面板——群聊里可以拉人、移出成员，单聊里可以把这位员工拉去建群。
+fn team_chat_chip(
+    conversation_id: &str,
+    kind: &chat::TeamChatKind,
+    roster: &[chat::TeamMember],
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let (label, icon, hue) = match kind {
+        chat::TeamChatKind::Agent => (
+            String::new(),
+            IconName::MessageSquare,
+            theme::BRAND,
+        ),
+        chat::TeamChatKind::Direct { member } => match chat::member_of(roster, member) {
+            Some(member) => (
+                member.label(),
+                IconName::MessageSquare,
+                member.hue,
+            ),
+            None => (
+                crate::ui::i18n::tr("员工单聊", "Direct chat").to_string(),
+                IconName::MessageSquare,
+                theme::BRAND,
+            ),
+        },
+        chat::TeamChatKind::Group { members } => {
+            let names: Vec<String> = members
+                .iter()
+                .filter_map(|id| chat::member_of(roster, id))
+                .map(|member| member.name.clone())
+                .collect();
+            let label = if names.is_empty() {
+                crate::ui::i18n::tr("协作", "Collaboration").to_string()
+            } else {
+                crate::trf!("协作：{}", "Collaboration: {}", names.join("、"))
+            };
+            (label, IconName::Users, theme::VIOLET)
+        }
+    };
+    let conversation_id = conversation_id.to_string();
+    ui::h_flex()
+        .id("chat-team-chat-chip")
+        .h(px(28.))
+        .px(px(7.))
+        .gap(px(5.))
+        .items_center()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c(hue))
+        .bg(c(theme::SURFACE_SOFT))
+        .cursor_pointer()
+        .hover(|s| s.bg(c(theme::SURFACE)))
+        .child(
+            div()
+                .size(px(18.))
+                .rounded(px(5.))
+                .bg(c(hue))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(ui::icon(icon, 11., theme::SURFACE)),
+        )
+        .child(ui::t(label, 11., theme::INK_2))
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            if conversation_id.is_empty() {
+                return;
+            }
+            this.toggle_chat_tray(ChatTray::Team, cx);
+        }))
+        .into_any_element()
+}
+
+/// 协作 chip（在输入框下面那一行）: names the AI team members that will work
+/// on this chat.
+///
+/// * AI 团队模式: the project's whole enabled team runs on every turn, so the
+///   chip reads 协作：全员（团队模式） and is not switchable per chat;
+/// * 普通 / 开发者模式: the user names one or two members (a click opens the
+///   picker tray) — a turn then costs at most two extra requests instead of one
+///   per member, which keeps tokens and rate limits under control. With nobody
+///   named the chip reads 协作：无.
+///
+/// Muted when the project has no member enabled yet.
+fn team_collab_btn(app: &App, cx: &mut Context<App>) -> AnyElement {
+    let conversation_id = app.chat.active_conversation.clone().unwrap_or_default();
+    // 和员工的单聊 / 员工群聊：chip 换成这位员工 / 这个群的标记，点开的是成员
+    // 面板（见 render_tray 的 ChatTray::Team），不再叠加普通对话的团队协作。
+    let kind = app
+        .chat
+        .conversation(&conversation_id)
+        .map(|conv| conv.kind.clone())
+        .unwrap_or(chat::TeamChatKind::Agent);
+    if !kind.is_agent() {
+        let roster = app.roster_of_conversation(&conversation_id).to_vec();
+        return team_chat_chip(&conversation_id, &kind, &roster, cx);
+    }
+    let available = app.team_collab_available(&conversation_id);
+    // AI 团队模式 forces collaboration on, so the chip reflects the effective
+    // state rather than the per-chat pick alone.
+    let forced = app.prefs.mode.forces_team_collab();
+    let picked: Vec<String> = app
+        .team_picked(&conversation_id)
+        .into_iter()
+        .map(|member| member.name)
+        .collect();
+    let on = app.team_collab_on(&conversation_id);
+    let label = if forced {
+        crate::ui::i18n::tr(
+            "协作：全员（团队模式）",
+            "Collaboration: everyone (team mode)",
+        )
+        .to_string()
+    } else if picked.is_empty() {
+        crate::ui::i18n::tr("协作：无", "Collaboration: none").to_string()
+    } else {
+        crate::trf!("协作：{}", "Collaboration: {}", picked.join(" + "))
+    };
+    let (border, bg, fg) = if on && available {
+        (theme::VIOLET, theme::VIOLET_50, theme::VIOLET)
+    } else if available && !on {
+        (theme::LINE, theme::SURFACE_SOFT, theme::INK_2)
+    } else {
+        // Either no member is enabled, or team mode is on without members:
+        // nothing will actually run, so keep the chip muted.
+        (theme::LINE, theme::SURFACE_SOFT, theme::INK_4)
+    };
+    ui::h_flex()
+        .id("chat-team-collab-trigger")
+        .h(px(28.))
+        .px(px(7.))
+        .gap(px(5.))
+        .items_center()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c(border))
+        .bg(c(bg))
+        .cursor_pointer()
+        .hover(|s| s.border_color(c(theme::VIOLET)))
+        .child(
+            div()
+                .size(px(18.))
+                .rounded(px(5.))
+                .bg(c(if on && available {
+                    theme::VIOLET
+                } else {
+                    theme::LINE_SOFT
+                }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(ui::icon(
+                    IconName::Users,
+                    11.,
+                    if on && available {
+                        theme::SURFACE
+                    } else {
+                        theme::INK_3
+                    },
+                )),
+        )
+        .child(ui::t(label, 11., fg))
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            if conversation_id.is_empty() {
+                return;
+            }
+            // Without an enabled team member there is nobody to collaborate
+            // with: point the user at the project's AI team tab instead.
+            if !this.team_collab_available(&conversation_id) {
+                this.dev_notice = Some(
+                    crate::ui::i18n::tr(
+                        "还没有启用 AI 团队成员：请在「项目 → AI 团队」里勾选要参与的成员。",
+                        "No AI team member is enabled yet: turn some on under Project → AI team.",
+                    )
+                    .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+            if this.prefs.mode.forces_team_collab() {
+                // The whole roster runs in AI team mode: say so instead of
+                // opening a picker that would not change anything.
+                this.note_team_mode_locked(cx);
+                return;
+            }
+            this.toggle_chat_tray(ChatTray::Team, cx);
+        }))
+        .into_any_element()
+}
+
+/// 员工单聊 / 员工群聊的成员面板（ChatTray::Team）：
+/// * 单聊：这位员工的资料 +「拉人协作」；
+/// * 群聊：全部员工列表，点一下拉进群，再点一下移出群。
+fn team_chat_tray(
+    app: &App,
+    conversation_id: &str,
+    kind: &chat::TeamChatKind,
+    mut card: Div,
+    compact: bool,
+    cx: &mut Context<App>,
+) -> Div {
+    let roster: Vec<chat::TeamMember> = app.roster_of_conversation(conversation_id).to_vec();
+    match kind {
+        chat::TeamChatKind::Agent => card,
+        chat::TeamChatKind::Direct { member } => {
+            card = card.child(
+                div().px(px(6.)).pt(px(2.)).pb(px(4.)).child(ui::eyebrow(
+                    crate::ui::i18n::tr("员工单聊", "Direct chat"),
+                    theme::INK_4,
+                )),
+            );
+            let Some(member) = chat::member_of(&roster, member) else {
+                return card;
+            };
+            card = card.child(
+                ui::h_flex()
+                    .px(px(7.))
+                    .py(px(6.))
+                    .gap(px(8.))
+                    .items_start()
+                    .child(ui::avatar(
+                        member.name().chars().next().unwrap_or('a').to_string(),
+                        22.,
+                        member.hue,
+                        theme::SURFACE,
+                    ))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(ui::tb(
+                                format!("{} · {}", member.name(), member.role()),
+                                11.5,
+                                theme::INK,
+                                ui::ui_medium(),
+                            ))
+                            .child(ui::t(
+                                member.desc(),
+                                if compact { 10. } else { 10.5 },
+                                theme::INK_3,
+                            )),
+                    ),
+            );
+            let path = app.active_project.clone();
+            let member_id = member.id.to_string();
+            card = card.child(
+                div().px(px(7.)).pt(px(4.)).child(
+                    ui::btn_soft(
+                        "tray-direct-group",
+                        crate::ui::i18n::tr("拉人协作", "Invite to collaborate"),
+                    )
+                    .h(px(28.))
+                    .px(px(8.))
+                    .child(ui::icon(IconName::Users, 11., theme::VIOLET))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.open_group_modal(&path, &[member_id.clone()], cx);
+                        this.chat_tray = None;
+                        cx.notify();
+                    })),
+                ),
+            );
+            card
+        }
+        chat::TeamChatKind::Group { members } => {
+            card = card.child(div().px(px(6.)).pt(px(2.)).pb(px(4.)).child(
+                ui::eyebrow(
+                    crate::trf!(
+                        "协作成员（{} 人）：点一下加入协作，再点一下移出协作",
+                        "Collaborators ({}): click to add, click again to remove",
+                        members.len()
+                    ),
+                    theme::INK_4,
+                ),
+            ));
+            card = card.child(div().px(px(7.)).pb(px(4.)).child(ui::t(
+                crate::ui::i18n::tr(
+                    "发一句话，成员依次发言、可以互相 @ 交办；@ 谁的姓名就由谁落地执行。",
+                    "Send a message: members speak in turn and can @ each other; @ someone's name to have them execute the work.",
+                ),
+                if compact { 10. } else { 10.5 },
+                theme::INK_3,
+            )));
+            for (index, member) in roster.iter().enumerate() {
+                let selected = members.iter().any(|id| id == &member.id);
+                let member_id = member.id.clone();
+                let conversation_id = conversation_id.to_string();
+                let row = ui::h_flex()
+                    .id(("tray-group-member", index))
+                    .w_full()
+                    .px(px(7.))
+                    .py(px(6.))
+                    .gap(px(8.))
+                    .items_start()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .when(selected, |s| s.bg(c(theme::VIOLET_50)))
+                    .when(!selected, |s| s.hover(|h| h.bg(c(theme::SURFACE))))
+                    .child(ui::avatar(
+                        member.name().chars().next().unwrap_or('a').to_string(),
+                        22.,
+                        if selected { member.hue } else { theme::LINE },
+                        if selected {
+                            theme::SURFACE
+                        } else {
+                            theme::INK_3
+                        },
+                    ))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(ui::tb(
+                                format!("{} · {}", member.name(), member.role()),
+                                11.5,
+                                if selected { theme::VIOLET } else { theme::INK },
+                                ui::ui_medium(),
+                            ))
+                            .child(ui::t(
+                                member.desc(),
+                                if compact { 10. } else { 10.5 },
+                                theme::INK_3,
+                            )),
+                    )
+                    .when(selected, |s| s.child(ui::icon(IconName::Check, 13., theme::VIOLET)))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.toggle_group_member(&conversation_id, &member_id, cx);
+                    }));
+                card = card.child(row);
+            }
+            card
+        }
+    }
+}
+
+/// 托盘面板（权限 / 模式 / 技能 / 连接器 / 团队 / 大模型）：所有触发按钮都在输入框
+/// 上方那一行（选择器行 + 上下文行），面板统一贴在选择器行上方渲染。
 fn render_tray(app: &App, compact: bool, cx: &mut Context<App>) -> Option<AnyElement> {
     let tray = app.chat_tray?;
     let (active_permission, active_mode) = app
@@ -2464,13 +4185,13 @@ fn render_tray(app: &App, compact: bool, cx: &mut Context<App>) -> Option<AnyEle
                     .px(px(6.))
                     .pt(px(2.))
                     .pb(px(4.))
-                    .child(ui::eyebrow(crate::i18n::tr("对话权限", "Chat permission"), theme::INK_4)),
+                    .child(ui::eyebrow(crate::ui::i18n::tr("对话权限", "Chat permission"), theme::INK_4)),
             );
             if matches!(active_mode, ChatMode::Ask) {
                 // 问答模式固定只读：权限不是可选项，这里只说明当前生效状态。
                 card = card.child(
                     div().px(px(7.)).py(px(6.)).child(ui::t(
-                        crate::i18n::tr(
+                        crate::ui::i18n::tr(
                             "问答模式固定为只读：只解释与回答，不改文件也不执行命令。切到「编辑」或「调试」后可选择权限。",
                             "Ask mode is always read-only: it only explains and answers, without editing files or running commands. Switch to Edit or Debug to pick a permission.",
                         ),
@@ -2541,7 +4262,7 @@ fn render_tray(app: &App, compact: bool, cx: &mut Context<App>) -> Option<AnyEle
                     .px(px(6.))
                     .pt(px(2.))
                     .pb(px(4.))
-                    .child(ui::eyebrow(crate::i18n::tr("对话模式", "Chat mode"), theme::INK_4)),
+                    .child(ui::eyebrow(crate::ui::i18n::tr("对话模式", "Chat mode"), theme::INK_4)),
             );
             for (index, option) in ChatMode::ALL.into_iter().enumerate() {
                 let (bg, fg, icon) = mode_style(option);
@@ -2598,41 +4319,1600 @@ fn render_tray(app: &App, compact: bool, cx: &mut Context<App>) -> Option<AnyEle
                 card = card.child(row);
             }
         }
+        ChatTray::Skill => {
+            // 技能目录 = 全局技能库（`~/.aiapp/skills/`）里扫出来的技能 + 本项目分配的
+            // 技能 + 内置规则；全局技能库排最前，那是用户自己生成 / 安装的那一批。
+            let mut catalog = crate::skill::catalog(app.local_project_root().as_deref());
+            catalog.skills.sort_by_key(|skill| match skill.source {
+                chat::SkillSource::Local => 0u8,
+                chat::SkillSource::Project => 1,
+                chat::SkillSource::Builtin => 2,
+            });
+            card = card.child(
+                div().px(px(6.)).pt(px(2.)).pb(px(4.)).child(ui::eyebrow(
+                    crate::ui::i18n::tr(
+                        "技能（点一下勾上，再点取消）",
+                        "Skills (click to toggle)",
+                    ),
+                    theme::INK_4,
+                )),
+            );
+            if catalog.skills.is_empty() {
+                card = card.child(div().px(px(7.)).py(px(6.)).child(ui::t(
+                    crate::ui::i18n::tr(
+                        "还没有技能：把技能包放进 ~/.aiapp/skills/，或在项目里分配技能",
+                        "No skills yet: drop a skill package into ~/.aiapp/skills/, or assign skills in the project",
+                    ),
+                    10.5,
+                    theme::INK_3,
+                )));
+            }
+            let active_ids: Vec<String> = app
+                .active_conversation()
+                .map(|conv| {
+                    conv.effective_skills_in(app.local_project_root().as_deref())
+                        .into_iter()
+                        .map(|skill| skill.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut group: Option<chat::SkillSource> = None;
+            let mut list = v_flex()
+                .id("chat-skill-list")
+                .w_full()
+                .max_h(px(if compact { 220. } else { 280. }))
+                .overflow_y_scroll()
+                .gap(px(1.));
+            for (index, skill) in catalog.skills.iter().enumerate() {
+                if group != Some(skill.source) {
+                    group = Some(skill.source);
+                    list = list.child(
+                        div()
+                            .px(px(7.))
+                            .pt(px(4.))
+                            .pb(px(2.))
+                            .child(ui::eyebrow(skill.source_label(), theme::INK_4)),
+                    );
+                }
+                let on = active_ids.iter().any(|id| id == &skill.id);
+                let (icon, hue) = match skill.source {
+                    chat::SkillSource::Builtin => (IconName::Sparkles, theme::BRAND),
+                    chat::SkillSource::Local => (IconName::Blocks, theme::VIOLET),
+                    chat::SkillSource::Project => (IconName::Folder, theme::AMBER_INK),
+                };
+                let id = skill.id.clone();
+                let name = skill.name.clone();
+                let desc = skill.desc.clone();
+                list = list.child(
+                    ui::h_flex()
+                        .id(("tray-skill", index))
+                        .w_full()
+                        .px(px(7.))
+                        .py(px(6.))
+                        .gap(px(8.))
+                        .items_start()
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .when(on, |s| s.bg(c(theme::BRAND_50)))
+                        .when(!on, |s| s.hover(|h| h.bg(c(theme::SURFACE))))
+                        .child(
+                            div()
+                                .size(px(22.))
+                                .rounded(px(6.))
+                                .bg(c(if on { hue } else { theme::SURFACE }))
+                                .border_1()
+                                .border_color(c(hue))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(ui::icon(
+                                    icon,
+                                    12.,
+                                    if on { theme::SURFACE } else { hue },
+                                )),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(ui::tb(
+                                    name,
+                                    11.5,
+                                    if on { theme::BRAND_600 } else { theme::INK },
+                                    ui::ui_medium(),
+                                ))
+                                .child(ui::t(
+                                    desc,
+                                    if compact { 10. } else { 10.5 },
+                                    theme::INK_3,
+                                )),
+                        )
+                        .when(on, |s| s.child(ui::icon(IconName::Check, 13., theme::BRAND_600)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_chat_skill(&id, cx);
+                        })),
+                );
+            }
+            card = card.child(list);
+            if !catalog.problems.is_empty() {
+                card = card.child(ui::hline(theme::LINE_SOFT)).child(
+                    div().px(px(7.)).pt(px(4.)).child(ui::t(
+                        crate::trf!(
+                            "跳过 {} 个读不出来的技能：{}",
+                            "Skipped {} unreadable skill(s): {}",
+                            catalog.problems.len(),
+                            catalog.problems.join("、")
+                        ),
+                        10.,
+                        theme::INK_4,
+                    )),
+                );
+            }
+            card = card.child(ui::hline(theme::LINE_SOFT)).child(
+                div().px(px(7.)).pt(px(4.)).pb(px(2.)).child(ui::t(
+                    crate::trf!(
+                        "全局技能库：{}",
+                        "Global skills library: {}",
+                        crate::skill::skills_dir().display()
+                    ),
+                    10.,
+                    theme::INK_4,
+                )),
+            );
+        }
+        ChatTray::Connector => {
+            card = card.child(
+                div().px(px(6.)).pt(px(2.)).pb(px(4.)).child(ui::eyebrow(
+                    crate::ui::i18n::tr(
+                        "连接器 · 外部服务（可同时开多个）",
+                        "Connectors · external services (several can be on)",
+                    ),
+                    theme::INK_4,
+                )),
+            );
+            let active_ids: Vec<String> = app
+                .active_conversation()
+                .map(|conv| {
+                    conv.effective_connectors()
+                        .into_iter()
+                        .map(|connector| connector.id.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (index, connector) in chat::CONNECTORS.iter().enumerate() {
+                let on = active_ids.iter().any(|id| id == connector.id);
+                // 没连上的外部服务挂不上：行尾不是开关，而是「去连接」（跳到设置 → 连接器）。
+                let link = app.prefs.connector_link(connector.id).cloned();
+                let connected = link.is_some();
+                let mut text = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child({
+                        let name_row = ui::h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(ui::tb(
+                                connector.name(),
+                                11.5,
+                                if on { theme::INK } else { theme::INK_2 },
+                                ui::ui_medium(),
+                            ));
+                        if connected {
+                            name_row.child(ui::pill(
+                                crate::ui::i18n::tr("已连接", "Connected"),
+                                theme::GREEN_50,
+                                theme::GREEN_INK,
+                            ))
+                        } else {
+                            name_row.child(ui::t(
+                                crate::ui::i18n::tr("未连接", "Not connected"),
+                                10.,
+                                theme::INK_4,
+                            ))
+                        }
+                    })
+                    .child(ui::t(connector.desc(), 10.5, theme::INK_3));
+                if let Some(link) = link.as_ref() {
+                    text = text.child(ui::t(link.target.clone(), 10., theme::INK_4));
+                }
+                let connector_id = connector.id.to_string();
+                let trailing: AnyElement = if connected {
+                    connector_switch(on).into_any_element()
+                } else {
+                    h_flex()
+                        .flex_shrink_0()
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(c(theme::LINE))
+                        .child(ui::t(
+                            crate::ui::i18n::tr("去连接", "Connect"),
+                            10.5,
+                            theme::BRAND_600,
+                        ))
+                        .into_any_element()
+                };
+                card = card.child(
+                    ui::h_flex()
+                        .id(("tray-connector", index))
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(7.))
+                        .gap(px(9.))
+                        .items_center()
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .hover(|h| h.bg(c(theme::SURFACE)))
+                        .child(ui::icon(connector_icon(connector), 14., connector.hue))
+                        .child(text)
+                        .child(trailing)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if connected {
+                                this.toggle_chat_connector(&connector_id, cx);
+                            } else {
+                                this.open_connector_settings(Some(&connector_id), window, cx);
+                            }
+                        })),
+                );
+            }
+            card = card.child(ui::t(
+                crate::ui::i18n::tr(
+                    "连接器把外部服务接进这条对话；没连上或关掉就完全不写进提示。",
+                    "Connectors bring external services into this chat; not connected or switched off means nothing is written into the prompt.",
+                ),
+                if compact { 10. } else { 10.5 },
+                theme::INK_4,
+            ));
+        }
+        ChatTray::Agent => {
+            let conversation_id = app.chat.active_conversation.clone().unwrap_or_default();
+            let selected_id = app
+                .active_conversation()
+                .and_then(|conv| conv.agent_id.clone())
+                .filter(|id| app.prefs.agent(id).is_some());
+            card = card.child(
+                div().px(px(6.)).pt(px(2.)).pb(px(4.)).child(ui::eyebrow(
+                    crate::ui::i18n::tr("智能体（点一项切换）", "Agent (click to switch)"),
+                    theme::INK_4,
+                )),
+            );
+            for (index, choice) in app.agent_choices().into_iter().enumerate() {
+                let on = selected_id == choice.id;
+                let id = choice.id.clone().unwrap_or_default();
+                let glyph: String = choice
+                    .name
+                    .chars()
+                    .find(|ch| !ch.is_whitespace())
+                    .map(|ch| ch.to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                let mut sub_row = h_flex().gap(px(5.)).items_center().child(ui::t(
+                    choice.subtitle.clone(),
+                    if compact { 10. } else { 10.5 },
+                    theme::INK_3,
+                ));
+                if let Some(installed) = choice.installed {
+                    sub_row = sub_row.child(ui::t(
+                        if installed {
+                            crate::ui::i18n::tr("· 已安装", "· installed")
+                        } else {
+                            crate::ui::i18n::tr("· 未检测到", "· not found")
+                        },
+                        10.5,
+                        if installed {
+                            theme::GREEN_INK
+                        } else {
+                            theme::AMBER_INK
+                        },
+                    ));
+                }
+                let conversation_for_click = conversation_id.clone();
+                card = card.child(
+                    ui::h_flex()
+                        .id(("tray-agent", index))
+                        .w_full()
+                        .px(px(7.))
+                        .py(px(6.))
+                        .gap(px(8.))
+                        .items_center()
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .when(on, |s| s.bg(c(theme::BRAND_50)))
+                        .when(!on, |s| s.hover(|h| h.bg(c(theme::SURFACE))))
+                        .child(ui::avatar(
+                            SharedString::from(glyph),
+                            22.,
+                            choice.hue,
+                            theme::SURFACE,
+                        ))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(ui::tb(
+                                    choice.name.clone(),
+                                    11.5,
+                                    if on { theme::BRAND_600 } else { theme::INK },
+                                    if on { ui::ui_semibold() } else { ui::ui_medium() },
+                                ))
+                                .child(sub_row),
+                        )
+                        .when(on, |s| s.child(ui::icon(IconName::Check, 13., theme::BRAND_600)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_conversation_agent(&conversation_for_click, &id, cx);
+                        })),
+                );
+            }
+            card = card.child(ui::hline(theme::LINE_SOFT)).child(
+                div().px(px(7.)).pt(px(4.)).child(ui::t(
+                    if app.chat_responding.contains(&conversation_id) {
+                        crate::ui::i18n::tr(
+                            "切换对下一条消息生效；正在回复的这一轮仍由当前智能体跑完。管理智能体在 设置 → 智能体。",
+                            "The switch applies to the next message; the running turn still finishes with the current agent. Manage agents in Settings → Agents.",
+                        )
+                    } else {
+                        crate::ui::i18n::tr(
+                            "切换对下一条消息生效。管理智能体在 设置 → 智能体。",
+                            "The switch applies to the next message. Manage agents in Settings → Agents.",
+                        )
+                    },
+                    if compact { 10. } else { 10.5 },
+                    theme::INK_4,
+                )),
+            );
+        }
+        ChatTray::Model => {
+            let conversation_id = app.chat.active_conversation.clone().unwrap_or_default();
+            let selected = app
+                .selected_model_for_conversation(&conversation_id)
+                .cloned();
+            let selected_id = selected.as_ref().map(|model| model.id.clone()).unwrap_or_default();
+            let selected_name = selected
+                .as_ref()
+                .map(|model| model.name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| crate::ui::i18n::tr("未选模型", "No model").to_string());
+            // 同一个配置（同一个地址 + Key）下可以开多个模型：面板上凡是写「当前是哪个」
+            // 的地方都带上选中的模型名，两个模型才不会看着一样。
+            let selected_model_name = app
+                .selected_model_name_for_conversation(&conversation_id)
+                .unwrap_or_default();
+            let selected_label = if selected_model_name.is_empty() {
+                selected_name.clone()
+            } else {
+                format!("{selected_name} · {selected_model_name}")
+            };
+            card = card.child(
+                div().px(px(6.)).pt(px(2.)).pb(px(4.)).child(ui::eyebrow(
+                    crate::ui::i18n::tr("大模型（点一项切换）", "Model (click to switch)"),
+                    theme::INK_4,
+                )),
+            );
+            // 按配置分组，组头写配置名（腾讯云 / 中转站…）与这份配置的上下文 / 思考强度，
+            // 组内把开启的模型逐个列出来（主模型在前），选中的那一项打勾。
+            let mut list = v_flex().w_full().min_w_0().gap(px(2.));
+            let mut row_index = 0usize;
+            for config in app.prefs.models.iter() {
+                let config_name = {
+                    let name = config.name.trim();
+                    if name.is_empty() {
+                        crate::ui::i18n::tr("未命名配置", "Unnamed config").to_string()
+                    } else {
+                        name.to_string()
+                    }
+                };
+                list = list.child(
+                    ui::h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(8.))
+                        .pt(px(4.))
+                        .pb(px(2.))
+                        .child(ui::tb(config_name.clone(), 10.5, theme::INK_3, ui::ui_medium()))
+                        .child(ui::t(
+                            crate::trf!(
+                                "上下文 {} · 思考 {}",
+                                "context {} · reasoning {}",
+                                chat::format_token_count(config.context_size.max(1)),
+                                config.reasoning_effort.label()
+                            ),
+                            10.,
+                            theme::INK_4,
+                        )),
+                );
+                let names = config.selectable_models();
+                if names.is_empty() {
+                    list = list.child(
+                        div().px(px(8.)).py(px(5.)).child(ui::t(
+                            crate::ui::i18n::tr(
+                                "这个配置还没填模型名",
+                                "No model name in this config yet",
+                            ),
+                            10.5,
+                            theme::INK_3,
+                        )),
+                    );
+                    continue;
+                }
+                for name in names {
+                    let index = row_index;
+                    row_index += 1;
+                    let on = config.id == selected_id && name == selected_model_name;
+                    let config_id = config.id.clone();
+                    let model_name = name.clone();
+                    let conversation_id = conversation_id.clone();
+                    // 行尾的健康点看这个模型自己的「今天」，明细（今天 / 本周 / 本月）
+                    // 在悬浮在模型名上的「模型详情」卡里；两个都只按当前帧的快照渲染，
+                    // 卡片打开期间不再去上一次锁。
+                    let periods = crate::model::health::snapshot(&config.id, &name);
+                    let badge = model_health_badge(&periods.today);
+                    let tip_config = config_name.clone();
+                    let tip_model = name.clone();
+                    let tip_effort = config.reasoning_effort.label().to_string();
+                    let tip_context = config.context_size;
+                    let tooltip = move |window: &mut Window, cx: &mut gpui_kit::App| {
+                        let config_name = tip_config.clone();
+                        let model_name = tip_model.clone();
+                        let effort = tip_effort.clone();
+                        gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                            model_detail_card(
+                                config_name.clone(),
+                                model_name.clone(),
+                                tip_context,
+                                effort.clone(),
+                                periods,
+                                on,
+                            )
+                        })
+                        .p(px(8.))
+                        .w(px(256.))
+                        .build(window, cx)
+                    };
+                    list = list.child(
+                        ui::h_flex()
+                            .id(("tray-model", index))
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(5.))
+                            .gap(px(8.))
+                            .items_center()
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .when(on, |s| s.bg(c(theme::BRAND_50)))
+                            .when(!on, |s| s.hover(|h| h.bg(c(theme::SURFACE))))
+                            .child(
+                                div()
+                                    .size(px(20.))
+                                    .rounded(px(6.))
+                                    .bg(c(if on { theme::BRAND } else { theme::LINE_SOFT }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(ui::icon(
+                                        IconName::Cpu,
+                                        11.,
+                                        if on { theme::SURFACE } else { theme::INK_3 },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id(("tray-model-name", index))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .tooltip(tooltip)
+                                    .child(ui::tb(
+                                        name,
+                                        if compact { 11. } else { 11.5 },
+                                        if on { theme::BRAND_600 } else { theme::INK },
+                                        ui::ui_medium(),
+                                    )),
+                            )
+                            .child(badge)
+                            .when(on, |s| {
+                                s.child(ui::icon(IconName::Check, 13., theme::BRAND_600))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_conversation_model(
+                                    &conversation_id,
+                                    &config_id,
+                                    &model_name,
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+            }
+            card = card.child(
+                div()
+                    .id("tray-model-scroll")
+                    .w_full()
+                    .min_w_0()
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .child(list),
+            );
+            // 上下文大小与思考强度：都写在当前选中的那份模型配置上，写回 prefs.json。
+            let current_size = selected.as_ref().map(|model| model.context_size).unwrap_or(0);
+            let current_effort = selected.as_ref().map(|model| model.reasoning_effort);
+            let conversation_id = conversation_id.clone();
+            card = card.child(div().w_full().h(px(1.)).my(px(4.)).bg(c(theme::LINE_SOFT)));
+            card = card.child(
+                div().px(px(6.)).pb(px(4.)).child(ui::eyebrow(
+                    crate::trf!(
+                        "上下文大小 · {}",
+                        "Context size · {}",
+                        selected_label
+                    ),
+                    theme::INK_4,
+                )),
+            );
+            let mut size_row = h_flex().w_full().gap(px(6.)).flex_wrap().px(px(6.)).pb(px(4.));
+            for (index, size) in prefs::CONTEXT_PRESETS.into_iter().enumerate() {
+                let on = size == current_size;
+                let conversation_id = conversation_id.clone();
+                size_row = size_row.child(
+                    ui::h_flex()
+                        .id(("tray-model-context", index))
+                        .h(px(24.))
+                        .px(px(9.))
+                        .items_center()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(c(if on { theme::BRAND_600 } else { theme::LINE }))
+                        .bg(c(if on { theme::BRAND_50 } else { theme::SURFACE }))
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(c(theme::BRAND_600)))
+                        .child(ui::tb(
+                            chat::format_token_count(size),
+                            10.5,
+                            if on { theme::BRAND_600 } else { theme::INK_2 },
+                            if on { ui::ui_semibold() } else { ui::ui_medium() },
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_chat_model_context_size(&conversation_id, size, cx);
+                        })),
+                );
+            }
+            card = card.child(size_row);
+            card = card.child(
+                div().px(px(6.)).pb(px(4.)).child(ui::eyebrow(
+                    crate::trf!("思考强度 · {}", "Reasoning effort · {}", selected_label),
+                    theme::INK_4,
+                )),
+            );
+            let mut effort_row = h_flex().w_full().gap(px(6.)).flex_wrap().px(px(6.)).pb(px(4.));
+            for (index, effort) in ReasoningEffort::ALL.into_iter().enumerate() {
+                let on = Some(effort) == current_effort;
+                let conversation_id = conversation_id.clone();
+                effort_row = effort_row.child(
+                    ui::h_flex()
+                        .id(("tray-model-effort", index))
+                        .h(px(24.))
+                        .px(px(9.))
+                        .items_center()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(c(if on { theme::BRAND_600 } else { theme::LINE }))
+                        .bg(c(if on { theme::BRAND_50 } else { theme::SURFACE }))
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(c(theme::BRAND_600)))
+                        .child(ui::tb(
+                            effort.label(),
+                            10.5,
+                            if on { theme::BRAND_600 } else { theme::INK_2 },
+                            if on { ui::ui_semibold() } else { ui::ui_medium() },
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_chat_model_reasoning_effort(&conversation_id, effort, cx);
+                        })),
+                );
+            }
+            card = card.child(effort_row);
+            let responding = app.chat_responding.contains(&conversation_id);
+            card = card.child(ui::t(
+                if responding {
+                    crate::ui::i18n::tr(
+                        "正在回复：切换的模型与参数在发送下一条消息时生效；设置已保存到本机，重启后仍在。",
+                        "Replying: the model and settings you switch to apply to the next message; they are saved on this machine and survive a restart.",
+                    )
+                } else {
+                    crate::ui::i18n::tr(
+                        "按对话保存，切换后发送下一条消息生效；上下文与思考强度已保存到本机，重启后仍在。",
+                        "Saved per chat and applied on the next message; context size and reasoning effort are saved on this machine and survive a restart.",
+                    )
+                },
+                if compact { 10. } else { 10.5 },
+                theme::INK_4,
+            ));
+        }
+        ChatTray::Items => {
+            // 勾选这个项目的需求 / 待办：勾上的随下一条消息带给模型（发送时快照进
+            // 消息，随后清空），所以这里只列还没做完的条目 + 已勾的那些。
+            let project = app
+                .active_chat_items_project()
+                .and_then(|(_, key)| app.chat.project(&key).cloned());
+            let picked: Vec<String> = app
+                .active_conversation()
+                .map(|conv| conv.picked_items.clone())
+                .unwrap_or_default();
+            card = card.child(
+                div()
+                    .px(px(6.))
+                    .pt(px(2.))
+                    .pb(px(4.))
+                    .child(ui::eyebrow(
+                        crate::ui::i18n::tr("需求与待办（勾选后随消息带给模型）", "Requirements & to-dos (picked ones travel with the message)"),
+                        theme::INK_4,
+                    )),
+            );
+            let Some(project) = project else {
+                card = card.child(div().px(px(7.)).py(px(6.)).child(ui::t(
+                    crate::ui::i18n::tr(
+                        "这条对话还没有归属的项目，没有可勾选的需求与待办。",
+                        "This chat has no project yet, so there is nothing to pick.",
+                    ),
+                    if compact { 10. } else { 10.5 },
+                    theme::INK_3,
+                )));
+                return Some(card.into_any_element());
+            };
+            let requirements: Vec<chat::ProjectRequirement> = project
+                .requirements
+                .iter()
+                .filter(|req| req.status != chat::RequirementStatus::Done)
+                .take(20)
+                .cloned()
+                .collect();
+            let todos: Vec<chat::ProjectTodo> = project
+                .todos
+                .iter()
+                .filter(|todo| !todo.done)
+                .take(20)
+                .cloned()
+                .collect();
+            if requirements.is_empty() && todos.is_empty() {
+                card = card.child(div().px(px(7.)).py(px(6.)).child(ui::t(
+                    crate::ui::i18n::tr(
+                        "这个项目还没有未完成的需求与待办：在「项目详情 → 需求与待办」里新建，或让 AI 记下来。",
+                        "No open requirements or to-dos in this project yet: add them under Project → Requirements & to-dos, or ask the AI to note them.",
+                    ),
+                    if compact { 10. } else { 10.5 },
+                    theme::INK_3,
+                )));
+                return Some(card.into_any_element());
+            }
+            let row = |id: (&'static str, usize),
+                       icon: IconName,
+                       title: String,
+                       sub: String,
+                       checked: bool,
+                       key: String| {
+                ui::h_flex()
+                    .id(id)
+                    .w_full()
+                    .px(px(7.))
+                    .py(px(6.))
+                    .gap(px(8.))
+                    .items_center()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .when(checked, |s| s.bg(c(theme::BRAND_50)))
+                    .when(!checked, |s| s.hover(|h| h.bg(c(theme::SURFACE))))
+                    .child(
+                        div()
+                            .size(px(15.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(c(if checked { theme::BRAND_600 } else { theme::LINE }))
+                            .when(checked, |d| d.bg(c(theme::BRAND_600)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .when(checked, |d| d.child(ui::icon(IconName::Check, 10., theme::SURFACE))),
+                    )
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .rounded(px(5.))
+                            .bg(c(theme::SURFACE_SOFT))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(ui::icon(icon, 11., theme::INK_3)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(ui::t(
+                                title,
+                                if compact { 10.5 } else { 11.5 },
+                                if checked { theme::BRAND_600 } else { theme::INK },
+                            ))
+                            .when(!sub.is_empty(), |s| {
+                                s.child(ui::t(sub, 10., theme::INK_3))
+                            }),
+                    )
+            };
+            for (index, req) in requirements.iter().enumerate() {
+                let key = chat::picked_item_key(chat::PickedItemKind::Requirement, &req.id);
+                let checked = picked.iter().any(|existing| existing == &key);
+                let key_for_click = key.clone();
+                card = card.child(
+                    row(
+                        ("tray-item-req", index),
+                        IconName::ClipboardList,
+                        req.title.clone(),
+                        format!("{} · {}", req.status.label(), req.priority.label()),
+                        checked,
+                        key,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_picked_item(&key_for_click, cx);
+                    })),
+                );
+            }
+            for (index, todo) in todos.iter().enumerate() {
+                let key = chat::picked_item_key(chat::PickedItemKind::Todo, &todo.id);
+                let checked = picked.iter().any(|existing| existing == &key);
+                let key_for_click = key.clone();
+                let sub = todo
+                    .requirement_id
+                    .as_deref()
+                    .and_then(|req_id| project.requirement(req_id))
+                    .map(|req| {
+                        crate::trf!("关联需求：{title}", "Under: {title}", title = req.title.clone())
+                    })
+                    .unwrap_or_default();
+                card = card.child(
+                    row(
+                        ("tray-item-todo", index),
+                        IconName::ListTodo,
+                        todo.text.clone(),
+                        sub,
+                        checked,
+                        key,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_picked_item(&key_for_click, cx);
+                    })),
+                );
+            }
+            let full = picked.len() >= crate::app::MAX_PICKED_ITEMS;
+            card = card.child(
+                div()
+                    .px(px(7.))
+                    .pt(px(5.))
+                    .child(ui::t(
+                        if full {
+                            crate::trf!(
+                                "已勾 {n} 项（上限 {max}）· 发送时随这条消息带给模型",
+                                "{n} picked (max {max}) · travels with the next message",
+                                n = picked.len(),
+                                max = crate::app::MAX_PICKED_ITEMS
+                            )
+                        } else {
+                            crate::trf!(
+                                "已勾 {n} 项 · 发送时随这条消息带给模型",
+                                "{n} picked · travels with the next message",
+                                n = picked.len()
+                            )
+                        },
+                        10.,
+                        theme::INK_4,
+                    )),
+            );
+        }
+        ChatTray::Team => {
+            let conversation_id = app.chat.active_conversation.clone().unwrap_or_default();
+            // 员工单聊 / 员工群聊：面板换成这条对话的成员（拉人 / 移出 / 建群）。
+            let kind = app
+                .chat
+                .conversation(&conversation_id)
+                .map(|conv| conv.kind.clone())
+                .unwrap_or(chat::TeamChatKind::Agent);
+            if !kind.is_agent() {
+                card = team_chat_tray(app, &conversation_id, &kind, card, compact, cx);
+                return Some(card.into_any_element());
+            }
+            let forced = app.prefs.mode.forces_team_collab();
+            card = card.child(
+                div().px(px(6.)).pt(px(2.)).pb(px(4.)).child(ui::eyebrow(
+                    if forced {
+                        crate::ui::i18n::tr(
+                            "协作成员（团队模式：全员参与）",
+                            "Collaborators (team mode: everyone)",
+                        )
+                        .to_string()
+                    } else {
+                        crate::trf!(
+                            "协作成员（最多 {} 人：省 token、少撞限流）",
+                            "Collaborators (up to {}: saves tokens, avoids rate limits)",
+                            crate::chat::MAX_CHAT_TEAM_MEMBERS
+                        )
+                    },
+                    theme::INK_4,
+                )),
+            );
+            let members = app.project_team_members(&conversation_id);
+            if members.is_empty() {
+                card = card.child(div().px(px(7.)).py(px(6.)).child(ui::t(
+                    crate::ui::i18n::tr(
+                        "这个项目还没有启用 AI 团队成员：请到「项目 → AI 团队」勾选。",
+                        "This project has no AI team member enabled: turn some on under Project → AI team.",
+                    ),
+                    if compact { 10. } else { 10.5 },
+                    theme::INK_3,
+                )));
+            }
+            let picked: Vec<String> = app
+                .team_picked(&conversation_id)
+                .into_iter()
+                .map(|member| member.id)
+                .collect();
+            for (index, member) in members.iter().enumerate() {
+                let selected = forced || picked.iter().any(|id| id == &member.id);
+                // At the cap the remaining members stay visible but muted, so
+                // it is clear why a click does nothing until one is unpicked.
+                let full = !forced && !selected && picked.len() >= crate::chat::MAX_CHAT_TEAM_MEMBERS;
+                let member_id = member.id.to_string();
+                let conversation_id = conversation_id.clone();
+                let row = ui::h_flex()
+                    .id(("tray-team", index))
+                    .w_full()
+                    .px(px(7.))
+                    .py(px(6.))
+                    .gap(px(8.))
+                    .items_start()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .when(selected, |s| s.bg(c(theme::VIOLET_50)))
+                    .when(!selected, |s| s.hover(|h| h.bg(c(theme::SURFACE))))
+                    .child(
+                        div()
+                            .size(px(22.))
+                            .rounded(px(6.))
+                            .bg(c(member.hue))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(ui::icon(IconName::Users, 12., theme::SURFACE)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(ui::tb(
+                                member.name(),
+                                11.5,
+                                if selected {
+                                    theme::VIOLET
+                                } else if full {
+                                    theme::INK_4
+                                } else {
+                                    theme::INK
+                                },
+                                ui::ui_medium(),
+                            ))
+                            .child(ui::t(
+                                member.desc(),
+                                if compact { 10. } else { 10.5 },
+                                theme::INK_3,
+                            )),
+                    )
+                    .when(selected, |s| s.child(ui::icon(IconName::Check, 13., theme::VIOLET)))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.toggle_team_member(&conversation_id, &member_id, cx);
+                    }));
+                card = card.child(row);
+            }
+        }
+    }
+
+    // 大模型选择：给一个窄下拉（贴右，对齐上面那一行的模型 chip），不再占满整行宽度。
+    if matches!(tray, ChatTray::Model) {
+        let width = if compact { 280. } else { 320. };
+        return Some(
+            h_flex()
+                .w_full()
+                .justify_end()
+                .child(
+                    div()
+                        .id("chat-model-tray")
+                        .w(px(width))
+                        .max_h(px(340.))
+                        .overflow_y_scroll()
+                        .child(card),
+                )
+                .into_any_element(),
+        );
     }
 
     Some(card.into_any_element())
 }
 
-fn chip(id: &'static str, label: &'static str, cx: &mut Context<App>) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(24.))
-        .px(px(9.))
-        .rounded(px(999.))
-        .bg(c(theme::SURFACE_SOFT))
-        .border_1()
-        .border_color(c(theme::LINE))
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .text_size(px(11.))
-        .text_color(c(theme::INK_2))
-        .hover(|s| s.bg(c(theme::BRAND_50)))
-        .child(label)
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.send_ai_chip(label, window, cx);
-        }))
+/// 能力的图标与强调色。
+fn capability_style(capability: chat::Capability) -> (IconName, u32) {
+    match capability {
+        chat::Capability::Design => (IconName::Palette, theme::VIOLET),
+        chat::Capability::Code => (IconName::Code, theme::BRAND),
+        chat::Capability::Plain => (IconName::MessageSquare, theme::GREEN),
+    }
 }
 
-fn render_chips(cx: &mut Context<App>) -> AnyElement {
+/// 新对话空态的三张能力卡：点一张就进入对应的对话工作面，并自动捆绑合适的技能
+/// （技能随后可在输入框上方的「技能」下拉里增减；连接器是外部服务，在输入框下方单独开关）。
+fn capability_cards(
+    current: chat::Capability,
+    compact: bool,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let mut row = h_flex().w_full().gap(px(10.)).items_stretch().flex_wrap();
+    for (index, capability) in chat::Capability::ALL.into_iter().enumerate() {
+        let (icon, hue) = capability_style(capability);
+        let active = capability == current;
+        row = row.child(
+            v_flex()
+                .id(("capability-card", index))
+                .flex_1()
+                .min_w(px(if compact { 150. } else { 190. }))
+                .p(px(12.))
+                .gap(px(7.))
+                .rounded(px(12.))
+                .bg(c(theme::SURFACE))
+                .border_1()
+                .border_color(c(if active { hue } else { theme::LINE }))
+                .cursor_pointer()
+                .hover(|s| s.border_color(c(hue)))
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(
+                            div()
+                                .size(px(28.))
+                                .rounded(px(8.))
+                                .bg(c(if active { hue } else { theme::SURFACE_SOFT }))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(ui::icon(
+                                    icon,
+                                    15.,
+                                    if active { theme::SURFACE } else { theme::INK_2 },
+                                )),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(ui::tb(
+                                    capability.label(),
+                                    12.5,
+                                    theme::INK,
+                                    ui::ui_semibold(),
+                                ))
+                                .child(ui::t(capability.desc(), 10.5, theme::INK_3)),
+                        )
+                        .when(active, |s| {
+                            s.child(ui::icon(IconName::Check, 13., hue))
+                        }),
+                )
+                .child(ui::hline(theme::LINE_SOFT))
+                .children(capability.bullets().into_iter().map(|bullet| {
+                    h_flex()
+                        .gap(px(5.))
+                        .items_center()
+                        .child(ui::icon(IconName::Check, 10., theme::GREEN_INK))
+                        .child(ui::t(bullet, 10.5, theme::INK_2))
+                }))
+                // 点一张卡就切到这条对话的能力（并进入对应工作面）。卡片以前只画了
+                // 边框和勾，没挂点击，点了没反应。
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_capability(capability, window, cx);
+                })),
+        );
+    }
+    v_flex()
+        .w_full()
+        .gap(px(6.))
+        .child(
+            h_flex()
+                .gap(px(6.))
+                .items_center()
+                .child(ui::icon(IconName::Sparkles, 13., theme::BRAND))
+                .child(ui::tb(
+                    crate::ui::i18n::tr(
+                        "这条对话要做什么？选一个能力开始",
+                        "What is this chat for? Pick a capability to start",
+                    ),
+                    12.5,
+                    theme::INK,
+                    ui::ui_semibold(),
+                )),
+        )
+        .child(row)
+        .child(ui::t(
+            crate::ui::i18n::tr(
+                "选完会进入对应的工作面，并自动捆绑合适的技能；技能可在输入框上方的「技能」下拉里增减。",
+                "Picking one enters its working surface and bundles the right skills; skills can be adjusted in the Skills dropdown above the composer.",
+            ),
+            10.5,
+            theme::INK_4,
+        ))
+        .into_any_element()
+}
+
+/// 候选弹层容器：贴着输入框上方，`@` 文件与 `/` 技能共用同一套容器规格。
+fn picker_card(compact: bool) -> Div {
+    v_flex()
+        .w_full()
+        .mb(px(6.))
+        .p(px(if compact { 5. } else { 6. }))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .bg(c(theme::SURFACE))
+        .gap(px(1.))
+}
+
+/// 候选弹层：`@` 文件钻取与 `/` 技能引用共用一个弹层，只是数据源不同。
+/// 用户消息气泡里引用的技能芯片（`/代码规则`）：找不到的技能标灰并加删除线。
+fn user_skill_chips(
+    ids: &[String],
+    root: Option<&std::path::Path>,
+    compact: bool,
+) -> AnyElement {
+    let mut row = h_flex().gap(px(4.)).flex_wrap().justify_end();
+    for id in ids {
+        let (label, missing) = match crate::skill::lookup_in(root, id) {
+            Some(skill) => (skill.name().to_string(), false),
+            None => (id.clone(), true),
+        };
+        row = row.child(
+            div()
+                .h(px(18.))
+                .px(px(6.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(c(if missing { theme::LINE } else { theme::BRAND }))
+                .bg(c(if missing {
+                    theme::SURFACE_SOFT
+                } else {
+                    theme::BRAND_50
+                }))
+                .flex()
+                .items_center()
+                .child(ui::t(
+                    label,
+                    if compact { 10. } else { 10.5 },
+                    if missing {
+                        theme::INK_4
+                    } else {
+                        theme::BRAND_600
+                    },
+                )),
+        );
+    }
+    row.into_any_element()
+}
+
+fn render_picker(app: &App, compact: bool, cx: &mut Context<App>) -> Option<AnyElement> {
+    let picker = app.chat_picker.as_ref()?;
+    match picker.kind {
+        PickerKind::File => Some(render_file_picker(picker, compact, cx)),
+        PickerKind::Skill => Some(render_skill_picker(picker, compact, cx)),
+    }
+}
+
+/// `@` 文件候选：面包屑 + 当前这一层的条目（或全库搜索结果）。
+fn render_file_picker(
+    picker: &ChatPicker,
+    compact: bool,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let searching = !picker.query.is_empty();
+    let query = picker.query.clone();
+    // 高亮下标是「员工 → 文件」连成一份数的，文件那一段要加上员工数。
+    let offset = picker.members.len();
+    let mut card = picker_card(compact);
+    if !picker.members.is_empty() {
+        card = card.child(
+            div().px(px(6.)).pt(px(2.)).pb(px(4.)).child(ui::eyebrow(
+                if searching {
+                    crate::trf!("员工 · {query}", "Teammates · {query}")
+                } else {
+                    crate::ui::i18n::tr("员工", "Teammates").to_string()
+                },
+                theme::INK_4,
+            )),
+        );
+        for (index, member) in picker.members.iter().enumerate() {
+            let active = index == picker.index;
+            card = card.child(
+                h_flex()
+                    .id(("picker-member", index))
+                    .w_full()
+                    .px(px(7.))
+                    .py(px(4.))
+                    .gap(px(7.))
+                    .items_center()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .when(active, |s| s.bg(c(theme::BRAND_50)))
+                    .when(!active, |s| s.hover(|h| h.bg(c(theme::SURFACE_SOFT))))
+                    .child(ui::avatar(member.initial(), 18., member.hue, theme::SURFACE))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(ui::tb(
+                                member.name.clone(),
+                                if compact { 11. } else { 11.5 },
+                                if active { theme::BRAND_600 } else { theme::INK },
+                                ui::ui_semibold(),
+                            ))
+                            .when(!member.role.trim().is_empty(), |s| {
+                                s.child(div().w_full().overflow_hidden().child(ui::t(
+                                    member.role.clone(),
+                                    10.,
+                                    theme::INK_3,
+                                )))
+                            }),
+                    )
+                    .when(active, |s| {
+                        s.child(ui::t(
+                            crate::ui::i18n::tr("Enter 点名", "Enter to mention"),
+                            10.,
+                            theme::INK_4,
+                        ))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.highlight_picker(index, cx);
+                        this.accept_picker(window, cx);
+                    })),
+            );
+        }
+        if !picker.entries.is_empty() {
+            card = card.child(ui::hline(theme::LINE_SOFT));
+        }
+    }
+    let mut header = h_flex()
+        .w_full()
+        .px(px(6.))
+        .pt(px(2.))
+        .pb(px(4.))
+        .gap(px(3.))
+        .items_center();
+    if searching {
+        header = header.child(ui::eyebrow(
+            if offset > 0 {
+                crate::trf!("文件 · {query}", "Files · {query}")
+            } else {
+                crate::trf!("@ 搜索结果 · {query}", "@ search results · {query}")
+            },
+            theme::INK_4,
+        ));
+    } else {
+        // 上面已经有「员工」一节时，文件这一节也标出来，两节不混在一起。
+        if offset > 0 {
+            header = header.child(ui::eyebrow(
+                crate::ui::i18n::tr("文件", "Files"),
+                theme::INK_4,
+            ));
+            header = header.child(ui::t("/", 10.5, theme::INK_4));
+        }
+        // 面包屑：工作区 / src / app，每一段可点，点了直接跳回那一层。
+        let crumbs = {
+            let mut out: Vec<String> = vec![crate::ui::i18n::tr("工作区", "Workspace").to_string()];
+            out.extend(picker.cwd.iter().cloned());
+            out
+        };
+        let last = crumbs.len().saturating_sub(1);
+        for (depth, label) in crumbs.iter().enumerate() {
+            let current = depth == last;
+            if depth > 0 {
+                header = header.child(ui::t("/", 10.5, theme::INK_4));
+            }
+            header = header.child(
+                div()
+                    .id(("picker-crumb", depth))
+                    .px(px(2.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
+                    .child(ui::eyebrow(
+                        label.clone(),
+                        if current { theme::INK_2 } else { theme::INK_4 },
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.picker_goto(depth, cx);
+                    })),
+            );
+        }
+    }
+    card = card.child(header);
+    if picker.entries.is_empty() {
+        return card
+            .child(div().px(px(7.)).py(px(6.)).child(ui::t(
+                crate::ui::i18n::tr("这个目录下没有文件", "Nothing in this folder"),
+                10.5,
+                theme::INK_3,
+            )))
+            .into_any_element();
+    }
+    for (index, path) in picker.entries.iter().enumerate() {
+        // 高亮下标是「员工 → 文件」连成一份数的，这一行要加上员工那一段。
+        let row = offset + index;
+        let active = row == picker.index;
+        let is_dir = path.ends_with('/');
+        // 浏览模式只显示名字（就在这一层），搜索模式显示整条相对路径。
+        let label = if searching {
+            path.clone()
+        } else {
+            path.trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or(path)
+                .to_string()
+        };
+        let hint = if is_dir {
+            if searching {
+                crate::ui::i18n::tr("Enter 插入路径", "Enter to insert path")
+            } else {
+                crate::ui::i18n::tr("Enter 进入", "Enter to open")
+            }
+        } else {
+            crate::ui::i18n::tr("Enter 插入", "Enter to insert")
+        };
+        card = card.child(
+            h_flex()
+                .id(("picker-entry", index))
+                .w_full()
+                .px(px(7.))
+                .py(px(5.))
+                .gap(px(7.))
+                .items_center()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .when(active, |s| s.bg(c(theme::BRAND_50)))
+                .when(!active, |s| s.hover(|h| h.bg(c(theme::SURFACE_SOFT))))
+                .child(ui::icon(
+                    if is_dir {
+                        IconName::Folder
+                    } else {
+                        IconName::File
+                    },
+                    12.,
+                    if is_dir { theme::AMBER_INK } else { theme::INK_3 },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_size(px(if compact { 11. } else { 11.5 }))
+                        .text_color(c(if active {
+                            theme::BRAND_600
+                        } else {
+                            theme::INK_2
+                        }))
+                        .child(label),
+                )
+                .when(active, |s| s.child(ui::t(hint, 10., theme::INK_4)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.highlight_picker(row, cx);
+                    this.accept_picker(window, cx);
+                })),
+        );
+    }
+    card.into_any_element()
+}
+
+/// `/` 技能候选：本项目分配 → 内置规则 → 本机技能，按来源分组并标出来源徽标。
+fn render_skill_picker(
+    picker: &ChatPicker,
+    compact: bool,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let query = picker.query.clone();
+    let mut card = picker_card(compact).child(
+        div().px(px(6.)).pt(px(2.)).pb(px(4.)).child(ui::eyebrow(
+            if query.trim().is_empty() {
+                crate::ui::i18n::tr("/ 引用技能", "/ reference a skill").to_string()
+            } else {
+                crate::trf!("/ 引用技能 · {query}", "/ reference a skill · {query}")
+            },
+            theme::INK_4,
+        )),
+    );
+    if picker.skills.is_empty() {
+        card = card.child(div().px(px(7.)).py(px(6.)).child(ui::t(
+            crate::ui::i18n::tr(
+                "还没有技能：把技能包放进 ~/.aiapp/skills/，或在项目里分配技能",
+                "No skills yet: drop a skill package into ~/.aiapp/skills/, or assign skills in the project",
+            ),
+            10.5,
+            theme::INK_3,
+        )));
+    }
+    let mut group: Option<chat::SkillSource> = None;
+    for (index, skill) in picker.skills.iter().enumerate() {
+        if group != Some(skill.source) {
+            group = Some(skill.source);
+            card = card.child(
+                div()
+                    .px(px(7.))
+                    .pt(px(4.))
+                    .pb(px(2.))
+                    .child(ui::eyebrow(skill.source_label(), theme::INK_4)),
+            );
+        }
+        let active = index == picker.index;
+        let (icon, hue) = match skill.source {
+            chat::SkillSource::Builtin => (IconName::Sparkles, theme::BRAND),
+            chat::SkillSource::Local => (IconName::Blocks, theme::VIOLET),
+            chat::SkillSource::Project => (IconName::Folder, theme::AMBER_INK),
+        };
+        let name = skill.name.clone();
+        let desc = skill.desc.clone();
+        let badge = skill.source_label();
+        card = card.child(
+            h_flex()
+                .id(("picker-skill", index))
+                .w_full()
+                .px(px(7.))
+                .py(px(5.))
+                .gap(px(7.))
+                .items_center()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .when(active, |s| s.bg(c(theme::BRAND_50)))
+                .when(!active, |s| s.hover(|h| h.bg(c(theme::SURFACE_SOFT))))
+                .child(ui::icon(icon, 12., hue))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(1.))
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(ui::tb(
+                                    name,
+                                    if compact { 11. } else { 11.5 },
+                                    if active {
+                                        theme::BRAND_600
+                                    } else {
+                                        theme::INK
+                                    },
+                                    ui::ui_semibold(),
+                                ))
+                                .child(ui::t(badge, 9.5, theme::INK_4)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .overflow_hidden()
+                                .child(ui::t(desc, 10.5, theme::INK_3)),
+                        ),
+                )
+                .when(active, |s| {
+                    s.child(ui::t(
+                        crate::ui::i18n::tr("Enter 引用", "Enter to reference"),
+                        10.,
+                        theme::INK_4,
+                    ))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.highlight_picker(index, cx);
+                    this.accept_picker(window, cx);
+                })),
+        );
+    }
+    if !picker.problems.is_empty() {
+        card = card.child(ui::hline(theme::LINE_SOFT)).child(
+            div().px(px(7.)).pt(px(4.)).child(ui::t(
+                crate::trf!(
+                    "跳过 {} 个读不出来的技能：{}",
+                    "Skipped {} unreadable skill(s): {}",
+                    picker.problems.len(),
+                    picker.problems.join("、")
+                ),
+                10.,
+                theme::INK_4,
+            )),
+        );
+    }
+    card.into_any_element()
+}
+
+/// 连接器下拉：折叠态一个按钮（写明当前挂了哪几个），展开后每行一个开关。
+fn connector_dropdown(app: &App, compact: bool, cx: &mut Context<App>) -> AnyElement {
+    let Some(conv) = app.active_conversation() else {
+        return div().into_any_element();
+    };
+    let active = conv.effective_connectors();
+    let open = app.chat_tray == Some(ChatTray::Connector);
+    let label = match active.as_slice() {
+        [] => crate::ui::i18n::tr("连接器 · 未启用", "Connectors · off").to_string(),
+        [only] => crate::trf!("连接器 · {}", "Connectors · {}", only.name()),
+        [first, rest @ ..] => {
+            let count = rest.len() + 1;
+            crate::trf!(
+                "连接器 · {} 等 {} 个",
+                "Connectors · {} +{}",
+                first.name(),
+                count
+            )
+        }
+    };
+    let fg = if active.is_empty() {
+        theme::INK_4
+    } else {
+        theme::INK_2
+    };
+    ui::h_flex()
+        .id("chat-connector-trigger")
+        .h(px(28.))
+        .px(px(7.))
+        .gap(px(5.))
+        .items_center()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c(if open { theme::BRAND_600 } else { theme::LINE }))
+        .bg(c(if open {
+            theme::BRAND_50
+        } else {
+            theme::SURFACE
+        }))
+        .cursor_pointer()
+        .hover(|s| s.border_color(c(theme::BRAND)))
+        .child(ui::icon(IconName::Plug, if compact { 12. } else { 13. }, fg))
+        .child(ui::t(label, if compact { 10.5 } else { 11. }, fg))
+        .child(ui::icon(IconName::ChevronDown, 11., theme::INK_3))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.toggle_chat_tray(ChatTray::Connector, cx);
+        }))
+        .into_any_element()
+}
+
+/// 连接器自己的图标（沿用既有图标集，和设置 → 连接器里的一致）。
+fn connector_icon(connector: &chat::Connector) -> IconName {
+    crate::views::connectors::icon(connector)
+}
+
+/// 一个小开关（28×16）：开 = 主色底 + 靠右的圆点，关 = 线条色底 + 靠左的圆点。
+fn connector_switch(on: bool) -> Div {
+    let (bg, knob_left) = if on {
+        (theme::BRAND, true)
+    } else {
+        (theme::LINE, false)
+    };
     h_flex()
+        .w(px(28.))
+        .h(px(16.))
+        .flex_shrink_0()
+        .rounded(px(999.))
+        .bg(c(bg))
+        .items_center()
+        .when(knob_left, |s| s.justify_end())
+        .when(!knob_left, |s| s.justify_start())
+        .child(
+            div()
+                .size(px(12.))
+                .mx(px(2.))
+                .rounded(px(999.))
+                .bg(c(theme::SURFACE)),
+        )
+}
+
+
+/// 输入框上方那一排已勾选的需求 / 待办 chip（没勾就返回 `None`）。每枚点 × 取消，
+/// 发送后整排清空（快照进那条消息，见 `app/chat.rs` 的 `send_ai_message`）。
+fn render_picked_items(app: &App, compact: bool, cx: &mut Context<App>) -> Option<AnyElement> {
+    let conv = app.active_conversation()?;
+    if conv.picked_items.is_empty() {
+        return None;
+    }
+    // 用项目里的条目把 id 解析成标题 / 状态；已经删掉的条目显示 id 并仍可点掉。
+    let project = app
+        .active_chat_items_project()
+        .and_then(|(_, key)| app.chat.project(&key))
+        .cloned();
+    let mut row = h_flex()
         .w_full()
         .pb(px(6.))
         .gap(px(6.))
         .items_center()
-        .child(chip("ai-chip-export", crate::i18n::tr("导出 CSV", "Export CSV"), cx))
-        .child(chip("ai-chip-filter", crate::i18n::tr("按日期筛选", "Filter by date"), cx))
-        .into_any_element()
+        .flex_wrap();
+    let mut shown = 0usize;
+    for (index, key) in conv.picked_items.iter().enumerate() {
+        let (kind, title) = match (key.split_once(':'), project.as_ref()) {
+            (Some(("req", id)), Some(project)) => (
+                crate::chat::PickedItemKind::Requirement,
+                project
+                    .requirement(id)
+                    .map(|req| req.title.clone())
+                    .unwrap_or_else(|| id.to_string()),
+            ),
+            (Some(("todo", id)), Some(project)) => (
+                crate::chat::PickedItemKind::Todo,
+                project
+                    .todo(id)
+                    .map(|todo| todo.text.clone())
+                    .unwrap_or_else(|| id.to_string()),
+            ),
+            _ => continue,
+        };
+        let key_for_click = key.clone();
+        let (bg, fg) = match kind {
+            crate::chat::PickedItemKind::Requirement => (theme::BRAND_50, theme::BRAND_600),
+            crate::chat::PickedItemKind::Todo => (theme::GREEN_50, theme::GREEN_INK),
+        };
+        shown += 1;
+        row = row.child(
+            h_flex()
+                .id(("picked-item-chip", index))
+                .h(px(24.))
+                .px(px(6.))
+                .gap(px(5.))
+                .items_center()
+                .rounded(px(7.))
+                .bg(c(bg))
+                .flex_shrink_0()
+                .child(ui::pill(
+                    kind.label(),
+                    theme::SURFACE,
+                    theme::INK_3,
+                ))
+                .child(ui::t(
+                    chat::truncate_chars(&title, 24),
+                    if compact { 10. } else { 10.5 },
+                    fg,
+                ))
+                .child(
+                    div()
+                        .id(("picked-item-chip-remove", index))
+                        .size(px(16.))
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(theme::SURFACE)))
+                        .child(ui::icon(IconName::X, 10., fg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_picked_item(&key_for_click, cx);
+                        })),
+                ),
+        );
+    }
+    if shown == 0 {
+        return None;
+    }
+    Some(row.into_any_element())
 }
 
 fn render_composer_row(app: &App, compact: bool, cx: &mut Context<App>) -> AnyElement {
@@ -2690,9 +5970,30 @@ fn render_composer_row(app: &App, compact: bool, cx: &mut Context<App>) -> AnyEl
     if responding {
         actions = actions.child(stop_button);
     }
+    // 输入框上边缘的拖动把手：上下拖动改输入框的高度（最小 1 行，最多 30 行），
+    // 松手后写回 prefs；内容变多时输入框仍会自动长高。
+    let grip = div()
+        .id("chat-composer-grip")
+        .w_full()
+        .py(px(3.))
+        .flex()
+        .justify_center()
+        .cursor(CursorStyle::ResizeUpDown)
+        .hover(|s| s.bg(c(theme::BRAND_50)))
+        .child(div().w(px(38.)).h(px(4.)).rounded(px(2.)).bg(c(theme::LINE)))
+        .on_drag(ComposerGrip, |_, _, _, cx| cx.new(|_| ComposerGripGhost));
     v_flex()
+        .id("chat-composer-col")
         .w_full()
         .gap(px(4.))
+        // 拖动的后续移动：指针拖到输入框外面也照样收到（GPUI 把拖拽的鼠标移动派给
+        // 本帧注册过的每个 `on_drag_move` 监听，不看指针位置）。
+        .on_drag_move::<ComposerGrip>(cx.listener(
+            |this, ev: &DragMoveEvent<ComposerGrip>, _window, cx| {
+                this.drag_composer_rows(f32::from(ev.event.position.y), cx);
+            },
+        ))
+        .child(grip)
         .child(
             h_flex()
                 .id("chat-composer-box")
@@ -2715,6 +6016,43 @@ fn render_composer_row(app: &App, compact: bool, cx: &mut Context<App>) -> AnyEl
                             .update(cx, |state, cx| state.focus(window, cx));
                     }),
                 )
+                // 候选弹层开着时挂上 `Picker` 上下文：上下键 / 回车 / 左右键 / Esc /
+                // Backspace 由 key binding 先接管（见 `init_picker_key_bindings`），
+                // 否则输入框持有焦点会先把这些键吃掉。没开候选时所有键照旧归输入框。
+                .when(app.chat_picker.is_some(), |s| s.key_context("Picker"))
+                .on_action(cx.listener(|this, _: &crate::app::PickerUp, _, cx| {
+                    this.move_picker(-1, cx);
+                }))
+                .on_action(cx.listener(|this, _: &crate::app::PickerDown, _, cx| {
+                    this.move_picker(1, cx);
+                }))
+                .on_action(cx.listener(|this, _: &crate::app::PickerAccept, window, cx| {
+                    this.accept_picker(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &crate::app::PickerRight, window, cx| {
+                    // `→` 只在浏览模式下的文件夹上进入下一级。
+                    if let Some(picker) = this.chat_picker.clone() {
+                        let is_dir = picker
+                            .highlighted()
+                            .is_some_and(|path| path.ends_with('/'));
+                        if picker.query.is_empty() && is_dir {
+                            if let Some(path) = picker.highlighted().map(str::to_string) {
+                                this.enter_picker_dir(&path, cx);
+                            }
+                        } else {
+                            this.accept_picker(window, cx);
+                        }
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &crate::app::PickerLeft, _, cx| {
+                    this.picker_up_level(cx);
+                }))
+                .on_action(cx.listener(|this, _: &crate::app::PickerCancel, _, cx| {
+                    this.close_picker(cx);
+                }))
+                .on_action(cx.listener(|this, _: &crate::app::PickerBackspace, window, cx| {
+                    this.picker_backspace(window, cx);
+                }))
                 .child(
                     div().flex_1().min_w_0().child(
                         // Height follows the content (`auto_grow(1, 10)` on the
@@ -2734,14 +6072,14 @@ fn render_composer_row(app: &App, compact: bool, cx: &mut Context<App>) -> AnyEl
         )
         .child(ui::t(
             if responding {
-                crate::i18n::tr(
+                crate::ui::i18n::tr(
                     "Enter 立即发送并中断当前执行，Shift + Enter 换行",
                     "Enter sends and interrupts the running turn, Shift + Enter for a new line",
                 )
             } else {
-                crate::i18n::tr(
-                    "Enter 发送，Shift + Enter 换行",
-                    "Enter to send, Shift + Enter for a new line",
+                crate::ui::i18n::tr(
+                    "Enter 发送，Shift + Enter 换行 · @ 文件 · / 技能",
+                    "Enter to send, Shift + Enter for a new line · @ files · / skills",
                 )
             },
             10.5,
@@ -2793,13 +6131,13 @@ pub fn render_open_dir_modal(
             v_flex()
                 .gap(px(4.))
                 .child(ui::tb(
-                    crate::i18n::tr("打开工作目录", "Open working directory"),
+                    crate::ui::i18n::tr("打开工作目录", "Open working directory"),
                     16.,
                     theme::INK,
                     ui::ui_semibold(),
                 ))
                 .child(ui::t(
-                    crate::i18n::tr("每个工作目录会自动创建为一个项目，不同目录对应不同项目；对话记录按项目分组保存。", "Each working directory becomes a project automatically; different directories are separate projects and chats are grouped by project."),
+                    crate::ui::i18n::tr("每个工作目录会自动创建为一个项目，不同目录对应不同项目；对话记录按项目分组保存。", "Each working directory becomes a project automatically; different directories are separate projects and chats are grouped by project."),
                     12.,
                     theme::INK_3,
                 )),
@@ -2830,7 +6168,7 @@ pub fn render_open_dir_modal(
                             if remote_mode { theme::INK_3 } else { theme::SURFACE },
                         ))
                         .child(ui::t(
-                            crate::i18n::tr("本地", "Local"),
+                            crate::ui::i18n::tr("本地", "Local"),
                             12.,
                             if remote_mode { theme::INK_2 } else { theme::SURFACE },
                         ))
@@ -2854,7 +6192,7 @@ pub fn render_open_dir_modal(
                             if remote_mode { theme::SURFACE } else { theme::INK_3 },
                         ))
                         .child(ui::t(
-                            crate::i18n::tr("远程", "Remote"),
+                            crate::ui::i18n::tr("远程", "Remote"),
                             12.,
                             if remote_mode { theme::SURFACE } else { theme::INK_2 },
                         ))
@@ -2871,7 +6209,7 @@ pub fn render_open_dir_modal(
         let mut host_row = h_flex().w_full().gap(px(6.)).flex_wrap();
         if hosts.is_empty() {
             host_row = host_row.child(ui::t(
-                crate::i18n::tr(
+                crate::ui::i18n::tr(
                     "还没有保存的远程主机，请先在「远程 Linux」中连接并保存。",
                     "No saved remote hosts yet; connect and save one in Remote Linux first.",
                 ),
@@ -2916,15 +6254,15 @@ pub fn render_open_dir_modal(
         dialog = dialog.child(
             v_flex()
                 .gap(px(6.))
-                .child(ui::eyebrow(crate::i18n::tr("远程主机", "Remote host"), theme::INK_3))
+                .child(ui::eyebrow(crate::ui::i18n::tr("远程主机", "Remote host"), theme::INK_3))
                 .child(host_row),
         );
     }
 
     let browse_label = if remote_mode {
-        crate::i18n::tr("浏览", "Browse")
+        crate::ui::i18n::tr("浏览", "Browse")
     } else {
-        crate::i18n::tr("浏览…", "Browse…")
+        crate::ui::i18n::tr("浏览…", "Browse…")
     };
     let browse_button = ui::btn_outline(
         if remote_mode {
@@ -2950,9 +6288,9 @@ pub fn render_open_dir_modal(
             .gap(px(6.))
             .child(ui::eyebrow(
                 if remote_mode {
-                    crate::i18n::tr("远程工作目录路径", "Remote working directory path")
+                    crate::ui::i18n::tr("远程工作目录路径", "Remote working directory path")
                 } else {
-                    crate::i18n::tr("工作目录路径", "Working directory path")
+                    crate::ui::i18n::tr("工作目录路径", "Working directory path")
                 },
                 theme::INK_3,
             ))
@@ -3031,7 +6369,7 @@ pub fn render_open_dir_modal(
                             })),
                     )
                     .child(
-                        ui::btn_soft("open-dir-browse-up", crate::i18n::tr("上级", "Up"))
+                        ui::btn_soft("open-dir-browse-up", crate::ui::i18n::tr("上级", "Up"))
                             .h(px(24.))
                             .px(px(8.))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -3041,7 +6379,7 @@ pub fn render_open_dir_modal(
                     .child(
                         ui::btn_soft(
                             "open-dir-browse-pick",
-                            crate::i18n::tr("用此目录", "Use this dir"),
+                            crate::ui::i18n::tr("用此目录", "Use this dir"),
                         )
                         .h(px(24.))
                         .px(px(8.))
@@ -3052,15 +6390,21 @@ pub fn render_open_dir_modal(
             );
         if app.open_dir_browse_loading {
             panel = panel.child(ui::t(
-                crate::i18n::tr("正在读取远程目录…", "Loading remote directory…"),
+                crate::ui::i18n::tr("正在读取远程目录…", "Loading remote directory…"),
                 11.5,
                 theme::INK_4,
             ));
         } else if let Some(err) = app.open_dir_browse_error.clone() {
-            panel = panel.child(ui::t(err, 11.5, theme::RED_INK));
+            panel = panel.child(crate::chat::live::copyable_text(
+                "open-dir-browse-error-copy",
+                err,
+                11.5,
+                theme::RED_INK,
+                cx,
+            ));
         } else if app.open_dir_browse_entries.is_empty() {
             panel = panel.child(ui::t(
-                crate::i18n::tr(
+                crate::ui::i18n::tr(
                     "该目录下没有文件或目录（.git / node_modules / target 已隐藏）",
                     "No files or directories here (.git / node_modules / target are hidden)",
                 ),
@@ -3115,12 +6459,24 @@ pub fn render_open_dir_modal(
 
     if let Some(err) = &app.open_dir_error {
         dialog = dialog.child(
-            div()
+            h_flex()
                 .w_full()
+                .items_start()
+                .gap(px(6.))
                 .p(px(9.))
                 .rounded(px(8.))
                 .bg(c(theme::RED_50))
-                .child(ui::t(err.clone(), 11.5, theme::RED_INK)),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(ui::t(err.clone(), 11.5, theme::RED_INK)),
+                )
+                .child(crate::chat::live::feedback_copy_chip(
+                    "open-dir-error-copy",
+                    err.clone(),
+                    cx,
+                )),
         );
     }
 
@@ -3128,7 +6484,7 @@ pub fn render_open_dir_modal(
         let mut list = v_flex()
             .w_full()
             .gap(px(4.))
-            .child(ui::eyebrow(crate::i18n::tr("最近项目", "Recent projects"), theme::INK_4));
+            .child(ui::eyebrow(crate::ui::i18n::tr("最近项目", "Recent projects"), theme::INK_4));
         for (index, (path, name)) in recent.into_iter().enumerate() {
             let path_for_click = path.clone();
             let row = ui::h_flex()
@@ -3174,13 +6530,13 @@ pub fn render_open_dir_modal(
             .justify_end()
             .items_center()
             .child(
-                ui::btn_outline("open-dir-cancel", crate::i18n::tr("取消", "Cancel"))
+                ui::btn_outline("open-dir-cancel", crate::ui::i18n::tr("取消", "Cancel"))
                     .h(px(34.))
                     .px(px(16.))
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_open_dir(cx))),
             )
             .child(
-                ui::btn_primary("open-dir-submit", crate::i18n::tr("打开并创建项目", "Open and create project"))
+                ui::btn_primary("open-dir-submit", crate::ui::i18n::tr("打开并创建项目", "Open and create project"))
                     .h(px(34.))
                     .px(px(16.))
                     .child(ui::icon(IconName::FolderOpen, 14., theme::SURFACE))
@@ -3201,4 +6557,778 @@ pub fn render_open_dir_modal(
         .occlude()
         .child(dialog)
         .into_any_element()
+}
+
+// -------------------------------------------------------------------------
+// 建群弹窗：把几位员工拉进一个群聊
+// -------------------------------------------------------------------------
+
+/// 建群弹窗（`App::team_group_modal` 非空时由 root 叠加渲染）：勾选员工组成一个
+/// 群聊，至少 2 位（1 位那是单聊）。点「创建协作」后按员工表的固定顺序建群并切
+/// 过去，见 `App::confirm_group_chat`。
+pub fn render_team_group_modal(
+    app: &mut App,
+    _window: &mut Window,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let Some(draft) = app.team_group_modal.clone() else {
+        return div().into_any_element();
+    };
+    let selected_count = draft.selected.len();
+
+    let mut dialog = v_flex()
+        .w(px(560.))
+        .p(px(22.))
+        .rounded(px(16.))
+        .bg(c(theme::SURFACE))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .shadow_lg()
+        .gap(px(12.))
+        .child(
+            div()
+                .size(px(38.))
+                .rounded(px(10.))
+                .bg(c(theme::VIOLET_50))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(ui::icon(IconName::Users, 18., theme::VIOLET)),
+        )
+        .child(
+            v_flex()
+                .gap(px(4.))
+                .child(ui::tb(
+                    crate::ui::i18n::tr("发起协作", "Start collaboration"),
+                    16.,
+                    theme::INK,
+                    ui::ui_semibold(),
+                ))
+                .child(ui::t(
+                    crate::ui::i18n::tr(
+                        "勾选 2 位及以上员工开始一次协作：你发一句话，大家依次发言、可以互相 @ 交办，最后由组长（@ 谁就由谁）落地执行。",
+                        "Pick at least 2 employees to collaborate: your message is answered by everyone in turn (they can @ each other), then the lead carries out the work — @ someone's name to have them execute it.",
+                    ),
+                    12.,
+                    theme::INK_3,
+                )),
+        );
+
+    // 员工卡片：点一下勾选 / 取消（按建群顺序即项目员工名单的顺序）。
+    let roster: Vec<chat::TeamMember> = app.roster_of_project(&draft.project_path).to_vec();
+    let mut grid = div().flex().flex_wrap().gap(px(8.));
+    for (index, member) in roster.iter().enumerate() {
+        let checked = draft.selected.iter().any(|id| id == &member.id);
+        let member_id = member.id.clone();
+        // 固定的 element id，避免列表重建时行身份漂移。
+        let card_id: &'static str = match index {
+            0 => "team-group-member-0",
+            1 => "team-group-member-1",
+            2 => "team-group-member-2",
+            3 => "team-group-member-3",
+            4 => "team-group-member-4",
+            _ => "team-group-member-5",
+        };
+        grid = grid.child(
+            ui::h_flex()
+                .id(card_id)
+                .w(px(248.))
+                .p(px(9.))
+                .gap(px(8.))
+                .items_center()
+                .rounded(px(9.))
+                .border_1()
+                .border_color(c(if checked { theme::VIOLET } else { theme::LINE }))
+                .bg(c(if checked {
+                    theme::VIOLET_50
+                } else {
+                    theme::SURFACE_SOFT
+                }))
+                .cursor_pointer()
+                .hover(|s| s.border_color(c(theme::VIOLET)))
+                .child(ui::avatar(
+                    member.name().chars().next().unwrap_or('a').to_string(),
+                    26.,
+                    if checked { member.hue } else { theme::LINE },
+                    if checked {
+                        theme::SURFACE
+                    } else {
+                        theme::INK_3
+                    },
+                ))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(1.))
+                        .child(ui::tb(
+                            format!("{} · {}", member.name(), member.role()),
+                            11.5,
+                            if checked { theme::INK } else { theme::INK_3 },
+                            ui::ui_medium(),
+                        ))
+                        .child(ui::t(member.desc(), 10., theme::INK_4)),
+                )
+                .when(checked, |s| s.child(ui::icon(IconName::Check, 12., theme::VIOLET)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_group_draft_member(&member_id, cx);
+                })),
+        );
+    }
+    dialog = dialog.child(grid);
+    dialog = dialog.child(ui::t(
+        crate::trf!(
+            "已选 {} 位员工（至少 2 位）",
+            "{} selected (at least 2)",
+            selected_count
+        ),
+        10.5,
+        theme::INK_4,
+    ));
+
+    dialog = dialog.child(
+        h_flex()
+            .gap(px(8.))
+            .justify_end()
+            .items_center()
+            .child(
+                ui::btn_outline("team-group-cancel", crate::ui::i18n::tr("取消", "Cancel"))
+                    .h(px(34.))
+                    .px(px(16.))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_group_modal(cx))),
+            )
+            .child(
+                ui::btn_primary("team-group-submit", crate::ui::i18n::tr("创建协作", "Create collaboration"))
+                    .h(px(34.))
+                    .px(px(16.))
+                    .child(ui::icon(IconName::Users, 14., theme::SURFACE))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.confirm_group_chat(window, cx);
+                    })),
+            ),
+    );
+
+    div()
+        .id("team-group-overlay")
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .bg(hsla(0.6, 0.3, 0.12, 0.38))
+        .flex()
+        .items_center()
+        .justify_center()
+        .occlude()
+        .child(dialog)
+        .into_any_element()
+}
+
+/// 添加 / 编辑员工的弹窗：姓名 / 角色 / 职责三个输入框。员工是项目级的数据，
+/// 弹窗里改的就是 `draft.project_path` 那个项目的员工名单。
+pub fn render_team_member_modal(
+    app: &mut App,
+    _window: &mut Window,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let Some(draft) = app.team_member_modal.clone() else {
+        return div().into_any_element();
+    };
+    let editing = draft.member_id.is_some();
+    let name_input = app.team_member_name.clone();
+    let role_input = app.team_member_role.clone();
+    let desc_input = app.team_member_desc.clone();
+
+    let mut dialog = v_flex()
+        .w(px(460.))
+        .p(px(22.))
+        .rounded(px(16.))
+        .bg(c(theme::SURFACE))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .shadow_lg()
+        .gap(px(12.))
+        .child(
+            div()
+                .size(px(38.))
+                .rounded(px(10.))
+                .bg(c(theme::BRAND_50))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(ui::icon(IconName::Users, 18., theme::BRAND_600)),
+        )
+        .child(
+            v_flex()
+                .gap(px(4.))
+                .child(ui::tb(
+                    if editing {
+                        crate::ui::i18n::tr("编辑员工", "Edit employee")
+                    } else {
+                        crate::ui::i18n::tr("添加员工", "Add employee")
+                    },
+                    16.,
+                    theme::INK,
+                    ui::ui_semibold(),
+                ))
+                .child(ui::t(
+                    crate::ui::i18n::tr(
+                        "一个角色就是一位员工：名字、角色和职责会写进它的系统提示，也是聊天区里显示的那一行。",
+                        "One role is one employee: the name, role and duty go into its system prompt and are what the chat shows above its messages.",
+                    ),
+                    12.,
+                    theme::INK_3,
+                )),
+        );
+
+    for (label, placeholder, input, id) in [
+        (
+            crate::ui::i18n::tr("姓名", "Name"),
+            "",
+            &name_input,
+            "team-member-name-input",
+        ),
+        (
+            crate::ui::i18n::tr("角色 / 岗位", "Role"),
+            "",
+            &role_input,
+            "team-member-role-input",
+        ),
+        (
+            crate::ui::i18n::tr("职责（一句话）", "Duty (one line)"),
+            "",
+            &desc_input,
+            "team-member-desc-input",
+        ),
+    ] {
+        let _ = placeholder;
+        dialog = dialog.child(
+            v_flex()
+                .w_full()
+                .gap(px(4.))
+                .child(ui::eyebrow(label, theme::INK_4))
+                .child(ui::field(
+                    input,
+                    id,
+                    32.,
+                    theme::SURFACE_SOFT,
+                    theme::LINE,
+                    theme::INK,
+                )),
+        );
+    }
+
+    dialog = dialog.child(
+        h_flex()
+            .gap(px(8.))
+            .justify_end()
+            .items_center()
+            .child(
+                ui::btn_outline("team-member-cancel", crate::ui::i18n::tr("取消", "Cancel"))
+                    .h(px(34.))
+                    .px(px(16.))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_member_modal(cx))),
+            )
+            .child(
+                ui::btn_primary(
+                    "team-member-submit",
+                    if editing {
+                        crate::ui::i18n::tr("保存", "Save")
+                    } else {
+                        crate::ui::i18n::tr("添加", "Add")
+                    },
+                )
+                .h(px(34.))
+                .px(px(16.))
+                .on_click(cx.listener(|this, _, _window, cx| {
+                    this.confirm_member_modal(cx);
+                })),
+            ),
+    );
+
+    div()
+        .id("team-member-overlay")
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .bg(hsla(0.6, 0.3, 0.12, 0.38))
+        .flex()
+        .items_center()
+        .justify_center()
+        .occlude()
+        .child(dialog)
+        .into_any_element()
+}
+
+// -------------------------------------------------------------------------
+// 右侧「聊天信息」面板：角色详情（角色 / 技能 / 能力）与群成员
+// -------------------------------------------------------------------------
+
+/// 角色详情里的一个小节：标题 + 正文。
+fn detail_section(label: &'static str, content: AnyElement) -> AnyElement {
+    v_flex()
+        .w_full()
+        .gap(px(4.))
+        .child(ui::eyebrow(label, theme::INK_4))
+        .child(content)
+        .into_any_element()
+}
+
+/// 一位员工的角色详情卡片：角色、职责、技能标签与能力说明。
+fn role_detail_card(member: &chat::TeamMember) -> AnyElement {
+    let skills: Vec<AnyElement> = member
+        .skills()
+        .into_iter()
+        .map(|skill| {
+            ui::pill(
+                skill.to_string(),
+                theme::LINE_SOFT,
+                member.hue,
+            )
+            .into_any_element()
+        })
+        .collect();
+
+    let card = v_flex()
+        .id("role-card")
+        .w_full()
+        .gap(px(10.))
+        .p(px(12.))
+        .rounded(px(12.))
+        .bg(c(theme::SURFACE))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .child(
+            h_flex()
+                .w_full()
+                .gap(px(10.))
+                .items_center()
+                .child(ui::avatar(member.initial(), 40., member.hue, theme::SURFACE))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(3.))
+                        .child(ui::tb(
+                            member.name().to_string(),
+                            14.,
+                            theme::INK,
+                            ui::ui_semibold(),
+                        ))
+                        .child(ui::pill(
+                            member.role().to_string(),
+                            theme::SURFACE_SOFT,
+                            member.hue,
+                        )),
+                ),
+        )
+        .child(detail_section(
+            crate::ui::i18n::tr("职责", "Responsibility"),
+            div()
+                .child(ui::t(member.desc().to_string(), 11.5, theme::INK_2))
+                .into_any_element(),
+        ))
+        .child(detail_section(
+            crate::ui::i18n::tr("技能", "Skills"),
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .gap(px(4.))
+                .children(skills)
+                .into_any_element(),
+        ))
+        .child(detail_section(
+            crate::ui::i18n::tr("能力", "Ability"),
+            div()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(relative(1.5))
+                        .text_color(c(theme::INK_2))
+                        .child(member.ability().to_string()),
+                )
+                .into_any_element(),
+        ));
+    card.into_any_element()
+}
+
+/// 普通对话的「助手」卡片：这条对话里干活的是 aiapp 主助手。
+fn assistant_detail_card() -> AnyElement {
+    let skills = [
+        crate::ui::i18n::tr("改代码", "Edit code"),
+        crate::ui::i18n::tr("跑命令", "Run commands"),
+        crate::ui::i18n::tr("看差异", "Review diffs"),
+        crate::ui::i18n::tr("提交 Git", "Commit"),
+    ]
+    .into_iter()
+    .map(|skill| {
+        ui::pill(skill.to_string(), theme::LINE_SOFT, theme::BRAND)
+            .into_any_element()
+    })
+    .collect::<Vec<_>>();
+
+    v_flex()
+        .id("role-card-assistant")
+        .w_full()
+        .gap(px(10.))
+        .p(px(12.))
+        .rounded(px(12.))
+        .bg(c(theme::SURFACE))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .child(
+            h_flex()
+                .w_full()
+                .gap(px(10.))
+                .items_center()
+                .child(ui::avatar("a", 40., theme::BRAND, theme::SURFACE))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(3.))
+                        .child(ui::tb(
+                            crate::ui::i18n::tr("aiapp 助手", "aiapp assistant"),
+                            14.,
+                            theme::INK,
+                            ui::ui_semibold(),
+                        ))
+                        .child(ui::pill(
+                            crate::ui::i18n::tr("编程助手", "Coding assistant"),
+                            theme::SURFACE_SOFT,
+                            theme::BRAND,
+                        )),
+                ),
+        )
+        .child(detail_section(
+            crate::ui::i18n::tr("技能", "Skills"),
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .gap(px(4.))
+                .children(skills)
+                .into_any_element(),
+        ))
+        .child(detail_section(
+            crate::ui::i18n::tr("能力", "Ability"),
+            div()
+                .text_size(px(11.5))
+                .line_height(relative(1.5))
+                .text_color(c(theme::INK_2))
+                .child(
+                    crate::ui::i18n::tr(
+                        "读写工作区文件、执行命令、查看差异与提交；有歧义或涉及风险操作时会先向你确认。",
+                        "Reads and writes workspace files, runs commands, reviews diffs and commits; asks before anything ambiguous or risky.",
+                    )
+                    .to_string(),
+                )
+                .into_any_element(),
+        ))
+        .into_any_element()
+}
+
+/// 右侧「聊天信息」面板（飞书 / 企微式的聊天信息栏）：
+/// * 单聊：这位员工的角色详情（角色、职责、技能、能力）+「拉人协作」；
+/// * 群聊：群成员列表（各人的角色 / 技能 / 能力），点一下拉进群、再点一下移出群；
+/// * 普通对话：主助手的能力卡片。
+pub fn render_peer_panel(app: &App, cx: &mut Context<App>) -> AnyElement {
+    let conversation_id = app.chat.active_conversation.clone().unwrap_or_default();
+    let kind = app
+        .chat
+        .conversation(&conversation_id)
+        .map(|conv| conv.kind.clone())
+        .unwrap_or(chat::TeamChatKind::Agent);
+
+    let roster: Vec<chat::TeamMember> = app.roster_of_conversation(&conversation_id).to_vec();
+    // 点名的「拉群协作」（普通 / 开发者模式）：主助手 + 这几位员工一起干活，面板按
+    // 群信息展示，列出每位协作员工的角色详情。
+    let picked: Vec<String> = app
+        .chat
+        .conversation(&conversation_id)
+        .map(|conv| conv.team_pick())
+        .unwrap_or_default();
+    let group_like = kind.is_group() || !picked.is_empty();
+
+    let title = match &kind {
+        chat::TeamChatKind::Direct { .. } => crate::ui::i18n::tr("角色详情", "Role details"),
+        _ if group_like => crate::ui::i18n::tr("协作信息", "Collaboration info"),
+        _ => crate::ui::i18n::tr("助手信息", "Assistant"),
+    };
+
+    let mut body = v_flex().flex_1().min_h_0().w_full().gap(px(10.)).p(px(12.));
+    match &kind {
+        // 拉群协作：列出点名的员工的角色详情（角色 / 职责 / 技能 / 能力）。
+        chat::TeamChatKind::Agent if !picked.is_empty() => {
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap(px(3.))
+                    .child(ui::tb(
+                        crate::trf!("{} 位协作员工", "{} coworkers", picked.len()),
+                        12.5,
+                        theme::INK,
+                        ui::ui_semibold(),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .line_height(relative(1.5))
+                            .text_color(c(theme::INK_4))
+                            .child(
+                                crate::ui::i18n::tr(
+                                    "主助手带着他们一起做：先各自动脑（只读），再由主助手汇总落地。改协作成员点输入框上方的「团队」标记。",
+                                    "The lead assistant works with them: they each look into the request (read-only) first, then the lead merges and does the work. Change who joins from the Team chip above the composer.",
+                                )
+                                .to_string(),
+                            ),
+                    ),
+            );
+            for id in &picked {
+                if let Some(member) = chat::resolve_member(&roster, id) {
+                    body = body.child(role_detail_card(&member));
+                }
+            }
+        }
+        chat::TeamChatKind::Agent => {
+            body = body.child(assistant_detail_card());
+        }
+        chat::TeamChatKind::Direct { member } => {
+            if let Some(member) = chat::member_of(&roster, member) {
+                body = body.child(role_detail_card(member));
+                let path = app.active_project.clone();
+                let member_id = member.id.clone();
+                body = body.child(
+                    div().w_full().child(
+                        ui::btn_soft(
+                            "peer-direct-group",
+                            crate::ui::i18n::tr("拉人协作", "Invite to collaborate"),
+                        )
+                        .h(px(30.))
+                        .px(px(10.))
+                        .child(ui::icon(IconName::Users, 12., theme::VIOLET))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.open_group_modal(&path, &[member_id.clone()], cx);
+                        })),
+                    ),
+                );
+            }
+        }
+        chat::TeamChatKind::Group { members } => {
+            let names: Vec<String> = members
+                .iter()
+                .filter_map(|id| chat::member_of(&roster, id))
+                .map(|member| member.name.clone())
+                .collect();
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap(px(3.))
+                    .child(ui::tb(
+                        crate::trf!("{} 位成员", "{} members", members.len()),
+                        12.5,
+                        theme::INK,
+                        ui::ui_semibold(),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .line_height(relative(1.45))
+                            .text_color(c(theme::INK_4))
+                            .child(if names.is_empty() {
+                                crate::ui::i18n::tr("还没有成员", "No members yet").to_string()
+                            } else {
+                                names.join("、")
+                            }),
+                    ),
+            );
+            body = body.child(
+                div()
+                    .w_full()
+                    .text_size(px(10.5))
+                    .line_height(relative(1.5))
+                    .text_color(c(theme::INK_4))
+                    .child(
+                        crate::ui::i18n::tr(
+                            "发一句话，成员依次发言、可以互相 @ 交办；@ 谁的姓名就由谁落地执行。点一下员工加入协作，再点一下移出协作。",
+                            "Send a message: members speak in turn and can @ each other; @ someone's name to have them execute. Click a member to add, click again to remove.",
+                        )
+                        .to_string(),
+                    ),
+            );
+            for (index, member) in roster.iter().enumerate() {
+                let selected = members.iter().any(|id| id == &member.id);
+                let member_id = member.id.clone();
+                let conversation_id = conversation_id.clone();
+                body = body.child(
+                    v_flex()
+                        .id(("peer-group-member", index))
+                        .w_full()
+                        .p(px(9.))
+                        .gap(px(6.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(c(if selected {
+                            theme::VIOLET
+                        } else {
+                            theme::LINE
+                        }))
+                        .bg(c(if selected {
+                            theme::VIOLET_50
+                        } else {
+                            theme::SURFACE
+                        }))
+                        .cursor_pointer()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(ui::avatar(
+                                    member.initial(),
+                                    24.,
+                                    if selected { member.hue } else { theme::LINE },
+                                    if selected {
+                                        theme::SURFACE
+                                    } else {
+                                        theme::INK_3
+                                    },
+                                ))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(1.))
+                                        .child(ui::tb(
+                                            member.label(),
+                                            11.5,
+                                            if selected { theme::VIOLET } else { theme::INK },
+                                            ui::ui_medium(),
+                                        ))
+                                        .child(ui::t(member.desc().to_string(), 10., theme::INK_4)),
+                                )
+                                .when(selected, |s| {
+                                    s.child(ui::icon(IconName::Check, 13., theme::VIOLET))
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .flex_wrap()
+                                .gap(px(4.))
+                                .children(
+                                    member
+                                        .skills()
+                                        .into_iter()
+                                        .map(|skill| {
+                                            ui::pill(
+                                                skill.to_string(),
+                                                theme::LINE_SOFT,
+                                                member.hue,
+                                            )
+                                            .into_any_element()
+                                        })
+                                        .collect::<Vec<_>>(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(10.))
+                                .line_height(relative(1.45))
+                                .text_color(c(theme::INK_3))
+                                .child(member.ability().to_string()),
+                        )
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.toggle_group_member(&conversation_id, &member_id, cx);
+                        })),
+                );
+            }
+        }
+    }
+
+    v_flex()
+        .h_full()
+        .w(px(288.))
+        .flex_shrink_0()
+        .bg(c(theme::SURFACE_SOFT))
+        .border_l_1()
+        .border_color(c(theme::LINE))
+        .child(
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .h(px(46.))
+                .px(px(12.))
+                .gap(px(6.))
+                .items_center()
+                .border_b_1()
+                .border_color(c(theme::LINE))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(ui::tb(title, 12.5, theme::INK, ui::ui_semibold())),
+                )
+                .child(
+                    ui::icon_btn(
+                        "chat-peer-close",
+                        IconName::PanelRightClose,
+                        theme::INK_3,
+                        theme::LINE_SOFT,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_chat_info_panel(cx))),
+                ),
+        )
+        .child(
+            v_flex()
+                .id("chat-peer-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .child(body),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        jump_card_anchor_offset, jump_entry_top, JUMP_CARD_LIST_MAX_H, JUMP_CARD_ROWS_OFFSET,
+        JUMP_ENTRY, JUMP_PITCH, JUMP_RAIL_SLOTS,
+    };
+
+    /// 卡片里的第 i 行要正好压在轨道第 i 枚符号的高度上：卡片顶边由同一个
+    /// `JUMP_CARD_ROWS_OFFSET` 反推，行距与符号步长同为 `JUMP_PITCH`。
+    #[test]
+    fn jump_card_rows_line_up_with_rail_entries() {
+        let card_top = jump_entry_top(0) - JUMP_CARD_ROWS_OFFSET;
+        for slot in 0..JUMP_RAIL_SLOTS {
+            let row_top = card_top + JUMP_CARD_ROWS_OFFSET + slot as f32 * JUMP_PITCH;
+            assert!(
+                (row_top - jump_entry_top(slot)).abs() < 0.01,
+                "第 {slot} 行顶边 {row_top} 与符号顶边 {} 不一致",
+                jump_entry_top(slot)
+            );
+        }
+    }
+
+    /// 列表可视区刚好装下与轨道同样多的行：悬停最下面那枚符号时，它对应的行
+    /// 仍在可视范围内（`JUMP_CARD_LIST_MAX_H` 不能再大，否则最后一行露不全）。
+    #[test]
+    fn jump_card_list_fits_a_whole_rail_window() {
+        let last_row_bottom = (JUMP_RAIL_SLOTS - 1) as f32 * JUMP_PITCH + JUMP_ENTRY;
+        assert!(JUMP_CARD_LIST_MAX_H >= last_row_bottom);
+        assert!(JUMP_CARD_LIST_MAX_H < JUMP_RAIL_SLOTS as f32 * JUMP_PITCH);
+    }
+
+    /// 消息多于轨道枚数时列表要往上滚 `row` 行，那段才与符号对得上；消息不多时
+    /// `row == 0`，偏移为 0（没有可滚的）。
+    #[test]
+    fn jump_card_anchor_scrolls_the_aligned_window_to_the_top() {
+        assert_eq!(jump_card_anchor_offset(0), 0.);
+        for row in 1..JUMP_RAIL_SLOTS {
+            assert_eq!(jump_card_anchor_offset(row), -(row as f32 * JUMP_PITCH));
+        }
+    }
 }

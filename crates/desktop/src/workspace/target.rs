@@ -9,9 +9,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::git::{self, DiffStats, GitCommit, GitStatus};
-use crate::prefs::{HostConfig, Prefs};
-use crate::ssh;
+use crate::workspace::git::{self, DiffStats, GitCommit, GitStatus};
+use crate::core::prefs::{HostConfig, Prefs};
+use crate::remote::ssh;
 use crate::workspace::{self, FileText, TreeNode};
 
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
@@ -260,6 +260,15 @@ impl WorkspaceTarget {
         }
     }
 
+    /// Append a path to the repository's `.gitignore` (and untrack it when it
+    /// was already in the index) so it stops being committed.
+    pub fn git_ignore(&self, rel: &str) -> Result<git::IgnoreOutcome, String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::ignore(root, rel),
+            WorkspaceTarget::Remote(r) => remote_git_ignore(r, rel),
+        }
+    }
+
     pub fn git_commit_and_push(
         &self,
         message: &str,
@@ -291,6 +300,30 @@ impl WorkspaceTarget {
         }
     }
 
+    /// 本地分支名（当前分支排最前），给状态栏的分支下拉菜单列出来。读不到就是空
+    /// 列表 —— 菜单里只有「新建分支」提示条。
+    pub fn git_branches(&self) -> Vec<String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::list_branches(root),
+            WorkspaceTarget::Remote(r) => remote_git_run(r, &["branch", "--format=%(refname:short)"])
+                .map(|out| {
+                    out.lines()
+                        .map(|line| line.trim().to_string())
+                        .filter(|name| !name.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// 切换分支（`git checkout <name>`）：工作区有冲突时 git 会拒绝，错误原样返回。
+    pub fn git_switch_branch(&self, name: &str) -> Result<String, String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::switch_branch(root, name),
+            WorkspaceTarget::Remote(r) => remote_git_run(r, &["checkout", name]),
+        }
+    }
+
     pub fn git_checkout_all(&self) -> Result<String, String> {
         match self {
             WorkspaceTarget::Local(root) => git::run_git_raw(root, &["checkout", "--", "."]),
@@ -298,23 +331,43 @@ impl WorkspaceTarget {
         }
     }
 
-    /// Git status keyed by workspace-relative paths, so the explorer tree also
-    /// highlights files that live in a sub-folder repository (the Git panel and
-    /// its commands keep using repository-relative paths).
-    pub fn tree_status_map(&self, status: &GitStatus) -> HashMap<String, char> {
-        let base = status.status_map();
-        let prefix = match self {
+    /// 当前仓库相对工作区根的前缀（`aiapp-client` 这样的子目录名）：工作区根本身
+    /// 就是仓库时是空串。
+    ///
+    /// Git 面板 / 状态 / 差异里的路径都是**仓库相对**的，而工作区的树、打开过的
+    /// 文件、检查点记的都是**工作区相对**的，两边靠这段前缀换算。
+    pub fn repo_prefix(&self) -> String {
+        match self {
             WorkspaceTarget::Local(root) => git::resolve_repo(root)
                 .strip_prefix(root)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default(),
             WorkspaceTarget::Remote(r) => resolve_remote_repo_rel(r),
-        };
+        }
+    }
+
+    /// 仓库相对路径 → 工作区相对路径（读文件、开编辑器、比对检查点用）。
+    pub fn workspace_rel(&self, repo_rel: &str) -> String {
+        join_rel(&self.repo_prefix(), repo_rel)
+    }
+
+    /// 工作区相对路径 → 当前仓库里的仓库相对路径（查 Git 状态 / 差异用）。不在
+    /// 这个仓库下的路径返回 `None`：它不会出现在当前仓库的改动列表里。
+    pub fn repo_rel(&self, workspace_rel: &str) -> Option<String> {
+        strip_rel(&self.repo_prefix(), workspace_rel)
+    }
+
+    /// Git status keyed by workspace-relative paths, so the explorer tree also
+    /// highlights files that live in a sub-folder repository (the Git panel and
+    /// its commands keep using repository-relative paths).
+    pub fn tree_status_map(&self, status: &GitStatus) -> HashMap<String, char> {
+        let base = status.status_map();
+        let prefix = self.repo_prefix();
         if prefix.is_empty() {
             return base;
         }
         base.into_iter()
-            .map(|(path, letter)| (format!("{prefix}/{path}"), letter))
+            .map(|(path, letter)| (join_rel(&prefix, &path), letter))
             .collect()
     }
 
@@ -418,7 +471,7 @@ fn remote_dir_name(dir: &str) -> String {
 }
 
 /// Join a remote directory and a relative path (empty rel = the dir itself).
-fn join_remote_dir(dir: &str, rel: &str) -> String {
+pub(crate) fn join_remote_dir(dir: &str, rel: &str) -> String {
     if rel.is_empty() {
         return dir.to_string();
     }
@@ -428,6 +481,30 @@ fn join_remote_dir(dir: &str, rel: &str) -> String {
     } else {
         format!("{base}/{rel}")
     }
+}
+
+/// 把仓库前缀和相对路径接起来（`/` 分隔）：空前缀、空路径都不多打一个斜杠。
+fn join_rel(prefix: &str, rel: &str) -> String {
+    let rel = rel.trim_start_matches("./");
+    if prefix.is_empty() {
+        rel.to_string()
+    } else if rel.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}/{rel}")
+    }
+}
+
+/// [`join_rel`] 的反向：剥掉仓库前缀得到仓库相对路径。前缀为空时原样返回；
+/// 路径不在这个仓库下（`other/src/a.rs`）或是仓库目录本身时返回 `None`，免得
+/// 把别的仓库的路径当成当前仓库的文件。
+fn strip_rel(prefix: &str, rel: &str) -> Option<String> {
+    let rel = rel.trim_start_matches("./");
+    if prefix.is_empty() {
+        return Some(rel.to_string());
+    }
+    let rest = rel.strip_prefix(prefix)?.strip_prefix('/')?;
+    (!rest.is_empty()).then(|| rest.to_string())
 }
 
 fn cached_remote_repos(r: &RemoteTarget) -> Option<(Vec<String>, Option<String>)> {
@@ -564,7 +641,7 @@ fn remote_scan_tree(
 
 fn remote_read_text_file(r: &RemoteTarget, rel: &str) -> Result<FileText, String> {
     if rel.split('/').any(|p| p == "..") {
-        return Err(crate::i18n::tr(
+        return Err(crate::ui::i18n::tr(
             "拒绝访问工作区之外的路径",
             "Access denied: path outside the workspace",
         )
@@ -701,7 +778,7 @@ fn remote_git_status(r: &RemoteTarget) -> GitStatus {
         if rels.is_empty() {
             return GitStatus {
                 error: Some(
-                    crate::i18n::tr(
+                    crate::ui::i18n::tr(
                         "当前工作区没有找到 Git 仓库（每个子文件夹可以是一个仓库）",
                         "No Git repository found in this workspace (each sub folder may be its own repository)",
                     )
@@ -806,6 +883,61 @@ fn remote_git_unstage(r: &RemoteTarget, paths: &[String]) -> Result<(), String> 
     }
 }
 
+fn remote_git_ignore(r: &RemoteTarget, rel: &str) -> Result<git::IgnoreOutcome, String> {
+    let rel = rel.trim().trim_start_matches("./").trim_start_matches('/');
+    if rel.is_empty() {
+        return Err(crate::ui::i18n::tr(
+            "无法忽略空路径",
+            "Cannot ignore an empty path",
+        )
+        .into());
+    }
+    let repo_rel = resolve_remote_repo_rel(r);
+    let repo_dir = join_remote_dir(&r.dir, &repo_rel);
+    let gitignore_rel = if repo_rel.is_empty() {
+        ".gitignore".to_string()
+    } else {
+        format!("{repo_rel}/.gitignore")
+    };
+    let entry = git::gitignore_pattern(rel);
+    // Missing `.gitignore` is the normal case for a fresh repository; the
+    // `if` keeps the exit status at 0 so only real SSH failures lose content.
+    let existing = ssh::exec_stdout(
+        &r.host,
+        r.pw(),
+        &repo_dir,
+        "if [ -f .gitignore ]; then cat .gitignore; fi",
+    )
+    .unwrap_or_default();
+    let added_entry = match git::append_gitignore_entry(&existing, &entry) {
+        Some(next) => {
+            ssh::write_remote_file(&r.host, r.pw(), &r.dir, &gitignore_rel, &next)?;
+            true
+        }
+        None => false,
+    };
+    let mut untracked = false;
+    let mut removed_from_repo = false;
+    if remote_git_run(r, &["ls-files", "--", rel]).is_ok_and(|text| !text.trim().is_empty()) {
+        remote_git_run(
+            r,
+            &["rm", "-q", "--cached", "-r", "-f", "--ignore-unmatch", "--", rel],
+        )?;
+        untracked = true;
+        removed_from_repo = remote_git_run(
+            r,
+            &["ls-tree", "-r", "--name-only", "HEAD", "--", rel],
+        )
+        .is_ok_and(|text| !text.trim().is_empty());
+    }
+    Ok(git::IgnoreOutcome {
+        entry,
+        added_entry,
+        untracked,
+        removed_from_repo,
+    })
+}
+
 fn remote_git_commit_and_push(
     r: &RemoteTarget,
     message: &str,
@@ -815,7 +947,7 @@ fn remote_git_commit_and_push(
 ) -> Result<String, String> {
     let message = message.trim();
     if message.is_empty() {
-        return Err(crate::i18n::tr("请填写提交信息", "Please enter a commit message").into());
+        return Err(crate::ui::i18n::tr("请填写提交信息", "Please enter a commit message").into());
     }
     if check_secrets && prefs.check_secrets {
         let staged = remote_git_run(r, &["diff", "--cached", "--no-color", "--no-ext-diff"])
@@ -871,7 +1003,7 @@ pub fn diff_stats(text: &str) -> DiffStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prefs::HostConfig;
+    use crate::core::prefs::HostConfig;
 
     fn host(name: &str) -> HostConfig {
         HostConfig {
@@ -949,7 +1081,7 @@ mod tests {
 
         // Explorer tree paths are workspace-relative, so the repo prefix shows up.
         let mut status = GitStatus::default();
-        status.unstaged.push(crate::git::GitFile {
+        status.unstaged.push(crate::workspace::git::GitFile {
             path: "src/main.rs".to_string(),
             status: 'M',
         });
@@ -975,7 +1107,7 @@ mod tests {
         std::fs::create_dir_all(base.join("beta/.git")).unwrap();
         let target = WorkspaceTarget::local(&base);
         let mut status = GitStatus::default();
-        status.staged.push(crate::git::GitFile {
+        status.staged.push(crate::workspace::git::GitFile {
             path: "src/main.rs".to_string(),
             status: 'A',
         });
@@ -983,6 +1115,42 @@ mod tests {
         let map = target.tree_status_map(&status);
         assert_eq!(map.get("alpha/src/main.rs"), Some(&'A'));
         assert!(!map.contains_key("src/main.rs"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn repo_prefix_converts_between_repo_and_workspace_paths() {
+        let base = std::env::temp_dir().join(format!("aiapp-repo-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("alpha/.git")).unwrap();
+        std::fs::create_dir_all(base.join("beta/.git")).unwrap();
+        let target = WorkspaceTarget::local(&base);
+        assert_eq!(target.repo_prefix(), "alpha");
+
+        // 变更列表里的仓库相对路径 → 读文件用的工作区相对路径。
+        assert_eq!(target.workspace_rel("src/main.rs"), "alpha/src/main.rs");
+        // 反过来：对话 / 检查点记的工作区相对路径 → 仓库相对路径。
+        assert_eq!(
+            target.repo_rel("alpha/src/main.rs").as_deref(),
+            Some("src/main.rs")
+        );
+        // 记录里带 `./` 前缀也认。
+        assert_eq!(
+            target.repo_rel("./alpha/src/main.rs").as_deref(),
+            Some("src/main.rs")
+        );
+        // 别的仓库、以及仓库目录本身都不是这个仓库里的文件。
+        assert_eq!(target.repo_rel("beta/src/main.rs"), None);
+        assert_eq!(target.repo_rel("alpha"), None);
+
+        // 工作区根就是仓库：前缀为空，两边路径一样。
+        let single = WorkspaceTarget::local(&base.join("alpha"));
+        assert_eq!(single.repo_prefix(), "");
+        assert_eq!(single.workspace_rel("src/main.rs"), "src/main.rs");
+        assert_eq!(
+            single.repo_rel("src/main.rs").as_deref(),
+            Some("src/main.rs")
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -26,4 +26,6 @@ class Strings(private val lang: String) {
     val storeFailed: String get() = if (zh) "商店加载失败" else "Failed to load store"
     val cancel: String get() = if (zh) "取消" else "Cancel"
     val apply: String get() = if (zh) "保存" else "Apply"
+    val copy: String get() = if (zh) "复制" else "Copy"
+    val copied: String get() = if (zh) "已复制" else "Copied"
 }

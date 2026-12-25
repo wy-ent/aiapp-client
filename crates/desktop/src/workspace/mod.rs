@@ -1,11 +1,29 @@
 //! Local workspace filesystem helpers: file tree, text read/write and the
 //! starter demo project.
+//!
+//! 目录结构：
+//! * 本文件：本地文件树、文本读写与入门示例工程
+//! * [`target`]：本地 / 远程统一的工作区目标（文件、树、git、终端都经由它）
+//! * [`git`]：Git CLI 集成（状态、diff、暂存、提交、推送、日志、提交前密钥扫描）
+//! * [`fs_guard`]：多个对话同时改同一个文件时的并发保护（原子写 + 路径锁）
+//! * [`project_gate`]：同一项目里多对话的协调（验证命令互斥、失败归因、编辑租约）
+//! * [`checkpoint`]：每轮写前保存文件前镜像，随时回到某一轮之前
+//! * [`conv_branch`]：对话级影子分支：本次对话的改动独立成一条分支，可导出补丁 / 接受 / 丢弃
+//! * [`text_diff`]：纯文本统一差异（「文件预览 → 更改」只显示这条对话动过的部分）
+
+pub mod checkpoint;
+pub mod conv_branch;
+pub mod fs_guard;
+pub mod git;
+pub mod project_gate;
+pub mod target;
+pub mod text_diff;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::prefs::home_dir;
+use crate::core::prefs::home_dir;
 
 const MAX_ENTRIES: usize = 600;
 const MAX_DEPTH: usize = 7;
@@ -42,12 +60,12 @@ pub fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let rel = rel.replace('\\', "/");
     let candidate = Path::new(&rel);
     if candidate.is_absolute() {
-        return Err(crate::i18n::tr("拒绝访问工作区之外的绝对路径", "Access denied: absolute path outside the workspace").into());
+        return Err(crate::ui::i18n::tr("拒绝访问工作区之外的绝对路径", "Access denied: absolute path outside the workspace").into());
     }
     for component in candidate.components() {
         match component {
             Component::Normal(_) | Component::CurDir => {}
-            _ => return Err(crate::i18n::tr("拒绝访问工作区之外的路径", "Access denied: path outside the workspace").into()),
+            _ => return Err(crate::ui::i18n::tr("拒绝访问工作区之外的路径", "Access denied: path outside the workspace").into()),
         }
     }
     Ok(root.join(candidate))
@@ -134,6 +152,96 @@ pub fn list_files(root: &Path, max_files: usize) -> Vec<String> {
     out
 }
 
+/// 一个目录下一层的条目（相对工作区根的路径，文件夹带尾部 `/`）：文件夹在前、
+/// 文件在后，各自按名字排序。输入框 `@` 的文件浏览按层用它，每进一级只读一层，
+/// 不再一次把整个工作区拍平。
+///
+/// `rel` 是相对根的目录（空 = 根）；读不到就当空目录，不报错。
+pub fn dir_entries(root: &Path, rel: &str, max_entries: usize) -> Vec<String> {
+    let dir = if rel.trim().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    let Ok(read_dir) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(bool, String)> = Vec::new();
+    for entry in read_dir.filter_map(|e| e.ok()) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || IGNORED_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let is_dir = entry.path().is_dir();
+        items.push((is_dir, name));
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    items.truncate(max_entries);
+    let prefix = rel.trim().trim_matches('/');
+    items
+        .into_iter()
+        .map(|(is_dir, name)| {
+            let path = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if is_dir { format!("{path}/") } else { path }
+        })
+        .collect()
+}
+
+/// 工作区里的文件与文件夹（相对路径，文件夹带尾部 `/`），供输入框 `@` 提及的
+/// 候选列表使用。和 [`list_files`] 一样跳过隐藏目录与常见构建产物，只是把文件夹
+/// 也列出来、并递归到 [`MAX_DEPTH`] 层（不依赖文件树是否展开）。
+pub fn mention_entries(root: &Path, max_entries: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_mention_entries(root, root, 0, max_entries, &mut out);
+    out
+}
+
+fn collect_mention_entries(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    max_entries: usize,
+    out: &mut Vec<String>,
+) {
+    if depth > MAX_DEPTH || out.len() >= max_entries {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = read_dir.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| {
+        let path = e.path();
+        let is_dir = path.is_dir();
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        (!is_dir, name)
+    });
+    for entry in entries {
+        if out.len() >= max_entries {
+            return;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || IGNORED_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let path = entry.path();
+        let rel = relative_string(root, &path);
+        if rel.is_empty() {
+            continue;
+        }
+        if path.is_dir() {
+            out.push(format!("{rel}/"));
+            collect_mention_entries(root, &path, depth + 1, max_entries, out);
+        } else {
+            out.push(rel);
+        }
+    }
+}
+
 fn collect_files(root: &Path, dir: &Path, depth: usize, max_files: usize, out: &mut Vec<String>) {
     if depth > MAX_DEPTH || out.len() >= max_files {
         return;
@@ -186,7 +294,11 @@ pub fn write_text_file(root: &Path, rel: &str, content: &str) -> Result<(), Stri
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| crate::trf!("无法创建目录：{e}", "Unable to create directory: {e}"))?;
     }
-    fs::write(&path, content).map_err(|e| crate::trf!("无法保存 {rel}：{e}", "Unable to save {rel}: {e}"))
+    // Atomic write (unique temp file + rename): a concurrent conversation
+    // reading the file never sees a half-written state, and two writers cannot
+    // interleave inside the same file.
+    crate::workspace::fs_guard::atomic_write(&path, content.as_bytes())
+        .map_err(|e| crate::trf!("无法保存 {rel}：{e}", "Unable to save {rel}: {e}"))
 }
 
 /// Display name for a workspace: `app.json` name if present, otherwise folder name.
@@ -352,10 +464,10 @@ td { padding: 12px 14px; border-bottom: 1px solid var(--line); font-size: 13px; 
 
     // Initialize a real git repository so the Git panel works out of the box.
     if !root.join(".git").exists() {
-        let _ = crate::git::run_git_raw(root, &["init", "-q"]);
-        let _ = crate::git::run_git_raw(root, &["checkout", "-q", "-B", "main"]);
-        let _ = crate::git::run_git_raw(root, &["add", "-A"]);
-        let _ = crate::git::run_git_raw(
+        let _ = crate::workspace::git::run_git_raw(root, &["init", "-q"]);
+        let _ = crate::workspace::git::run_git_raw(root, &["checkout", "-q", "-B", "main"]);
+        let _ = crate::workspace::git::run_git_raw(root, &["add", "-A"]);
+        let _ = crate::workspace::git::run_git_raw(
             root,
             &[
                 "-c",
@@ -365,7 +477,7 @@ td { padding: 12px 14px; border-bottom: 1px solid var(--line); font-size: 13px; 
                 "commit",
                 "-q",
                 "-m",
-                crate::i18n::tr("chore: 初始化客户跟进系统", "chore: initialize customer follow-up app"),
+                crate::ui::i18n::tr("chore: 初始化客户跟进系统", "chore: initialize customer follow-up app"),
             ],
         );
     }
@@ -379,7 +491,7 @@ pub fn apply_demo_ai_change(root: &Path) -> Result<bool, String> {
     if workspace_title(root) != "客户跟进系统" || !root.join(".git").exists() {
         return Ok(false);
     }
-    let status = crate::git::status(root);
+    let status = crate::workspace::git::status(root);
     if !status.is_repo || !status.staged.is_empty() || !status.unstaged.is_empty() {
         return Ok(false);
     }
@@ -521,6 +633,28 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn dir_entries_lists_one_level_folders_first() {
+        let root = temp_dir("dir-entries");
+        fs::create_dir_all(root.join("src/app")).unwrap();
+        fs::write(root.join("README.md"), "hi").unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(root.join(".hidden"), "x").unwrap();
+
+        // 根目录这一层：文件夹在前、文件在后，隐藏文件不列。
+        assert_eq!(
+            dir_entries(&root, "", 50),
+            vec!["src/".to_string(), "README.md".to_string()]
+        );
+        // 进下一级：相对路径带着前缀，文件夹带尾部 `/`。
+        assert_eq!(
+            dir_entries(&root, "src", 50),
+            vec!["src/app/".to_string(), "src/main.rs".to_string()]
+        );
+        // 读不到的目录 = 空目录，不报错。
+        assert!(dir_entries(&root, "nope/deeper", 50).is_empty());
     }
 
     #[test]

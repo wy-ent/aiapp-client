@@ -9,13 +9,22 @@
 //!   files can be modified without rewriting the whole file.
 //! - `write_file` refuses to overwrite a large existing file with shorter
 //!   content unless that file has been read completely in this run.
+//!
+//! Concurrency: several conversations can edit the same project at once. Every
+//! write goes through [`crate::workspace::fs_guard`] (per-path lock + atomic rename) and
+//! is checked against the content fingerprint the model last saw, so a
+//! concurrent edit is rejected instead of silently overwriting the other
+//! conversation's change.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
 use crate::chat::{ChatMode, PermissionMode};
-use crate::target::WorkspaceTarget;
+use crate::workspace::fs_guard::{self, FileStamp};
+use crate::workspace::target::WorkspaceTarget;
 use crate::workspace;
 
 pub const MAX_READ_CHARS: usize = 32_000;
@@ -99,16 +108,54 @@ fn normalize_path(path: &str) -> String {
     path.trim().replace('\\', "/")
 }
 
-/// Per-turn read tracking used by the `write_file` truncation guard.
-#[derive(Clone, Debug, Default)]
+/// Per-turn read tracking used by the `write_file` truncation guard, plus the
+/// conversation scope that keys the cross-turn "what the model saw" registry.
+#[derive(Clone, Debug)]
 pub struct ToolState {
     read_ranges: HashMap<String, Vec<(usize, usize)>>,
     fully_read: HashSet<String>,
+    /// Conversation id shared by every turn of the same chat. An unscoped
+    /// state (tests, one-off calls) gets a fresh id so it cannot collide with
+    /// another turn's fingerprints.
+    scope: String,
+}
+
+impl Default for ToolState {
+    fn default() -> Self {
+        Self {
+            read_ranges: HashMap::new(),
+            fully_read: HashSet::new(),
+            scope: fresh_scope(),
+        }
+    }
 }
 
 impl ToolState {
+    /// Build a state whose read fingerprints survive across turns of the same
+    /// conversation (`scope` = conversation id). An empty scope falls back to a
+    /// fresh per-state id so unscoped calls never share fingerprints.
+    pub fn with_scope(scope: &str) -> Self {
+        let scope = if scope.is_empty() {
+            fresh_scope()
+        } else {
+            scope.to_string()
+        };
+        Self {
+            read_ranges: HashMap::new(),
+            fully_read: HashSet::new(),
+            scope,
+        }
+    }
+
     pub fn is_fully_read(&self, path: &str) -> bool {
         self.fully_read.contains(&normalize_path(path))
+    }
+
+    /// The conversation scope this state belongs to (the conversation id for a
+    /// scoped state, a fresh per-state id otherwise). Used by the command tool
+    /// to attribute concurrent edits as well.
+    pub fn scope(&self) -> &str {
+        &self.scope
     }
 
     /// The file content changed on disk (edit); old line coverage is stale.
@@ -157,6 +204,157 @@ impl ToolState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Cross-turn "what the model saw" registry (optimistic concurrency)
+// ---------------------------------------------------------------------------
+
+/// A fresh scope id for an unscoped [`ToolState`].
+fn fresh_scope() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "turn-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// (scope, absolute path) -> content fingerprint the model last saw there.
+///
+/// Kept process-wide so the read in one turn and the edit in a later turn (or
+/// in a confirmation continuation) see the same record. Different conversations
+/// use different scopes, so one chat's read can never vouch for another chat's
+/// stale edit.
+static SEEN_STAMPS: OnceLock<Mutex<HashMap<(String, String), FileStamp>>> = OnceLock::new();
+
+fn seen_registry() -> &'static Mutex<HashMap<(String, String), FileStamp>> {
+    SEEN_STAMPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Registry key for a workspace-relative path. `None` for remote targets: their
+/// content lives over SSH and cannot be fingerprinted locally.
+fn seen_key(scope: &str, target: &WorkspaceTarget, path: &str) -> Option<(String, String)> {
+    let root = target.local_path()?;
+    let abs = root.join(normalize_path(path));
+    Some((scope.to_string(), abs.to_string_lossy().to_string()))
+}
+
+/// Remember the content the model just saw (after a read, or after its own
+/// successful write).
+fn record_seen(state: &ToolState, target: &WorkspaceTarget, path: &str, content: &str) {
+    let Some(key) = seen_key(&state.scope, target, path) else {
+        return;
+    };
+    if let Ok(mut registry) = seen_registry().lock() {
+        if registry.len() > 4096 {
+            registry.clear();
+        }
+        registry.insert(key, FileStamp::of(content));
+    }
+}
+
+/// Compare the file's current content with the fingerprint the model last read.
+/// Returns a user-facing error when they differ — i.e. another conversation (or
+/// an external tool) changed the file in between, so applying this edit would
+/// silently drop that change.
+fn stale_reason(
+    state: &ToolState,
+    target: &WorkspaceTarget,
+    path: &str,
+    current: &str,
+) -> Option<String> {
+    let key = seen_key(&state.scope, target, path)?;
+    let seen = *seen_registry().lock().ok()?.get(&key)?;
+    let now = FileStamp::of(current);
+    if seen == now {
+        return None;
+    }
+    Some(crate::trf!(
+        "{path} 已被其他对话或外部工具修改（你上次看到 {seen_len} 字符，现在磁盘上是 {now_len} 字符）。为避免覆盖别人的改动，本次修改已拒绝；请先 read_file 重新查看最新内容后再改。",
+        "{path} was changed by another conversation or an external tool (you last saw {seen_len} chars, the file now has {now_len}). Refusing this write so the other change is not clobbered; read the file again with read_file and retry.",
+        path = path,
+        seen_len = seen.len,
+        now_len = now.len
+    ))
+}
+
+/// Drop the recorded fingerprint for a path in this scope (used when a write is
+/// rejected so the model has to re-read before trying again).
+fn forget_seen(state: &ToolState, target: &WorkspaceTarget, path: &str) {
+    let Some(key) = seen_key(&state.scope, target, path) else {
+        return;
+    };
+    if let Ok(mut registry) = seen_registry().lock() {
+        registry.remove(&key);
+    }
+}
+
+/// Lock the workspace path for the duration of a read-modify-write. `None` for
+/// remote targets (no local inode to lock).
+fn lock_target(target: &WorkspaceTarget, path: &str) -> Option<fs_guard::PathLock> {
+    let root = target.local_path()?;
+    Some(fs_guard::lock_path(&root.join(normalize_path(path))))
+}
+
+/// Record that this conversation just wrote `path`, renewing its edit lease
+/// (see [`crate::workspace::project_gate`]). This is what lets another
+/// conversation tell that a failing build ran while *this* one was mid-edit,
+/// instead of blaming its own change.
+///
+/// 顺带把这个文件登记到本对话的影分支上（[`crate::workspace::conv_branch`]），
+/// 于是对话结束时可以说清楚「这条对话一共改了哪几个文件」。
+fn record_edit_in(target: &WorkspaceTarget, state: &ToolState, path: &str) {
+    let Some(root) = target.local_path() else {
+        return;
+    };
+    crate::workspace::project_gate::record_edit(root, path, &state.scope);
+    crate::workspace::conv_branch::register_write(root, &state.scope, path);
+}
+
+/// **写之前**调用：把 `path` 现在的内容存成「这一轮之前」的前镜像，供
+/// [`crate::workspace::checkpoint`] 的一键回滚使用。
+///
+/// 同一轮里重复写同一个文件只会抓第一次（那才是这一轮开始前的状态），所以
+/// 在这里多调几次是免费的。远程工作区没有本地路径，跳过。
+fn note_checkpoint_before_write(target: &WorkspaceTarget, state: &ToolState, path: &str) {
+    let Some(root) = target.local_path() else {
+        return;
+    };
+    crate::workspace::checkpoint::note_write(root, &state.scope, path);
+}
+
+/// Refuse to touch a file another conversation is actively working on: it wrote
+/// that file within the last [`crate::workspace::project_gate::EDIT_LEASE`]
+/// seconds *and* is still running a turn.
+///
+/// Without this two conversations ping-pong the same file — each write
+/// invalidates the other's read fingerprint, so every bounce costs a model round
+/// just to be told "read it again". The lease self-heals: once the other
+/// conversation finishes its turn (or its lease expires) the write goes through.
+fn other_writer_reason(
+    target: &WorkspaceTarget,
+    state: &ToolState,
+    path: &str,
+) -> Option<String> {
+    let root = target.local_path()?;
+    let (other, secs) = crate::workspace::project_gate::other_active_writer(
+        root,
+        path,
+        &state.scope,
+        crate::workspace::project_gate::EDIT_LEASE,
+    )?;
+    let tail: String = other
+        .chars()
+        .skip(other.chars().count().saturating_sub(8))
+        .collect();
+    Some(crate::trf!(
+        "{path} 正由另一对话（…{tail}）修改（{secs} 秒前刚写入）。本次修改已拒绝，避免两边互相覆盖；请先做与该文件无关的部分，或等它这一轮结束后再改。",
+        "{path} is being edited by another conversation (…{tail}, wrote it {secs}s ago). Refusing this write so the two do not overwrite each other; work on something else meanwhile and retry once that turn has finished.",
+        path = path,
+        tail = tail,
+        secs = secs
+    ))
+}
+
 fn parse_json_object(arguments: &str) -> Result<Value, String> {
     let value: Value = serde_json::from_str(arguments).map_err(|err| {
         crate::trf!(
@@ -165,7 +363,7 @@ fn parse_json_object(arguments: &str) -> Result<Value, String> {
         )
     })?;
     if !value.is_object() {
-        return Err(crate::i18n::tr(
+        return Err(crate::ui::i18n::tr(
             "工具参数必须是 JSON 对象",
             "Tool arguments must be a JSON object",
         )
@@ -181,7 +379,7 @@ fn required_path(value: &Value) -> Result<String, String> {
         .map(str::trim)
         .filter(|path| !path.is_empty())
         .map(str::to_string)
-        .ok_or_else(|| crate::i18n::tr("缺少 path 参数", "Missing path argument").to_string())
+        .ok_or_else(|| crate::ui::i18n::tr("缺少 path 参数", "Missing path argument").to_string())
 }
 
 fn parse_line_number(value: Option<&Value>, key: &str) -> Result<Option<usize>, String> {
@@ -224,7 +422,7 @@ fn parse_read_args(arguments: &str) -> Result<ReadArgs, String> {
     let end_line = parse_line_number(value.get("end_line"), "end_line")?;
     if let (Some(start), Some(end)) = (start_line, end_line) {
         if end < start {
-            return Err(crate::i18n::tr(
+            return Err(crate::ui::i18n::tr(
                 "end_line 必须大于等于 start_line",
                 "end_line must be greater than or equal to start_line",
             )
@@ -270,12 +468,15 @@ pub fn read_file_detailed(
     let file = target.read_text_file(&args.path)?;
     let content = file.content;
     let path = args.path.as_str();
+    // Remember the version the model is about to see; a later write/edit in
+    // this conversation is only allowed while the file still matches it.
+    record_seen(state, target, path, &content);
     let total_chars = content.chars().count();
     if content.is_empty() {
         state.mark_read(path, 1, 1, 0);
         return Ok(ReadOutcome {
             path: path.to_string(),
-            text: crate::i18n::tr("（空文件）", "(empty file)").to_string(),
+            text: crate::ui::i18n::tr("（空文件）", "(empty file)").to_string(),
             start_line: 1,
             end_line: 1,
             total_lines: 0,
@@ -295,7 +496,7 @@ pub fn read_file_detailed(
     }
     let want_end = args.end_line.unwrap_or(total_lines).min(total_lines);
     if want_end < start {
-        return Err(crate::i18n::tr(
+        return Err(crate::ui::i18n::tr(
             "end_line 必须大于等于 start_line",
             "end_line must be greater than or equal to start_line",
         )
@@ -379,7 +580,7 @@ pub fn read_file_detailed(
         ));
         out.push('\n');
     }
-    out.push_str(&crate::i18n::tr(
+    out.push_str(&crate::ui::i18n::tr(
         "提示：大文件请用 edit_file 局部替换，不要用 write_file 整文件覆盖。",
         "Tip: for large files use edit_file for targeted replacements instead of overwriting with write_file.",
     ));
@@ -591,7 +792,7 @@ pub fn parse_write_args(arguments: &str) -> Result<(String, String), String> {
     let content = value
         .get("content")
         .and_then(Value::as_str)
-        .ok_or_else(|| crate::i18n::tr("缺少 content 参数", "Missing content argument").to_string())?
+        .ok_or_else(|| crate::ui::i18n::tr("缺少 content 参数", "Missing content argument").to_string())?
         .to_string();
     Ok((path, content))
 }
@@ -638,7 +839,7 @@ fn parse_edit_args(arguments: &str) -> Result<EditArgs, String> {
         .get("old_text")
         .and_then(Value::as_str)
         .ok_or_else(|| {
-            crate::i18n::tr(
+            crate::ui::i18n::tr(
                 "缺少 old_text 参数（字符串）",
                 "Missing old_text argument (string)",
             )
@@ -646,13 +847,13 @@ fn parse_edit_args(arguments: &str) -> Result<EditArgs, String> {
         })?
         .to_string();
     if old_text.is_empty() {
-        return Err(crate::i18n::tr("old_text 不能为空", "old_text cannot be empty").to_string());
+        return Err(crate::ui::i18n::tr("old_text 不能为空", "old_text cannot be empty").to_string());
     }
     let new_text = value
         .get("new_text")
         .and_then(Value::as_str)
         .ok_or_else(|| {
-            crate::i18n::tr(
+            crate::ui::i18n::tr(
                 "缺少 new_text 参数（字符串，可为空）",
                 "Missing new_text argument (string, may be empty)",
             )
@@ -678,6 +879,9 @@ struct ComputedEdit {
     added: usize,
     removed: usize,
     new_content: String,
+    /// The file content the replacement was computed against (for the
+    /// concurrency check under the lock).
+    base_content: String,
     /// Unified-diff style preview of the replaced snippet.
     diff: String,
 }
@@ -697,6 +901,12 @@ pub struct EditOutcome {
 
 fn compute_edit(target: &WorkspaceTarget, arguments: &str) -> Result<ComputedEdit, String> {
     let args = parse_edit_args(arguments)?;
+    compute_edit_with_args(target, &args)
+}
+
+/// Compute the edit from already-parsed arguments, so the caller can take the
+/// path lock before the file is read (read → check → write must be one step).
+fn compute_edit_with_args(target: &WorkspaceTarget, args: &EditArgs) -> Result<ComputedEdit, String> {
     let file = target.read_text_file(&args.path)?;
     let content = file.content;
     let occurrences = content.match_indices(&args.old_text).count();
@@ -723,11 +933,12 @@ fn compute_edit(target: &WorkspaceTarget, arguments: &str) -> Result<ComputedEdi
     let (added, removed) = line_diff_stats(&args.old_text, &args.new_text);
     let diff = diff_preview(&args.old_text, &args.new_text, DIFF_PREVIEW_MAX_LINES);
     Ok(ComputedEdit {
-        path: args.path,
+        path: args.path.clone(),
         replacements: if args.replace_all { occurrences } else { 1 },
         added,
         removed,
         new_content,
+        base_content: content,
         diff,
     })
 }
@@ -760,8 +971,34 @@ pub fn edit_file(target: &WorkspaceTarget, arguments: &str) -> Result<(String, S
 /// Like [`edit_file`] but also reports the changed line counts and the diff
 /// preview of the replacement.
 pub fn edit_file_detailed(target: &WorkspaceTarget, arguments: &str) -> Result<EditOutcome, String> {
-    let computed = compute_edit(target, arguments)?;
+    let mut state = ToolState::default();
+    edit_file_detailed_in(target, arguments, &mut state)
+}
+
+/// Like [`edit_file_detailed`], but serialised against other conversations:
+/// read → concurrency check → write run under the per-path lock, and the write
+/// is refused when the file changed since this conversation last read it.
+pub fn edit_file_detailed_in(
+    target: &WorkspaceTarget,
+    arguments: &str,
+    state: &mut ToolState,
+) -> Result<EditOutcome, String> {
+    let args = parse_edit_args(arguments)?;
+    let _lock = lock_target(target, &args.path);
+    if let Some(reason) = other_writer_reason(target, state, &args.path) {
+        return Err(reason);
+    }
+    let computed = compute_edit_with_args(target, &args)?;
+    if let Some(reason) = stale_reason(state, target, &computed.path, &computed.base_content) {
+        // The model has to re-read before retrying: drop the stale fingerprint.
+        forget_seen(state, target, &computed.path);
+        return Err(reason);
+    }
+    note_checkpoint_before_write(target, state, &computed.path);
     target.write_text_file(&computed.path, &computed.new_content)?;
+    state.invalidate(&computed.path);
+    record_seen(state, target, &computed.path, &computed.new_content);
+    record_edit_in(target, state, &computed.path);
     let note = crate::trf!(
         "已编辑 {path}：替换 {replacements} 处（+{added} −{removed}）",
         "Edited {path}: {replacements} replacement(s) (+{added} −{removed})",
@@ -777,6 +1014,74 @@ pub fn edit_file_detailed(target: &WorkspaceTarget, arguments: &str) -> Result<E
         removed: computed.removed,
         diff: computed.diff,
     })
+}
+
+/// Outcome of a `write_file` tool call.
+#[derive(Clone, Debug)]
+pub struct WriteOutcome {
+    pub path: String,
+    pub note: String,
+    pub added: usize,
+    pub removed: usize,
+    pub chars: usize,
+    /// The content that was written (drives the transcript preview).
+    pub content: String,
+}
+
+/// Apply a whole-file `write_file` under the same concurrency rules as
+/// [`edit_file_detailed_in`]: the truncation guard runs first, then the
+/// per-path lock, then the "did someone else change it" check, then an atomic
+/// write.
+pub fn write_file_tool(
+    target: &WorkspaceTarget,
+    arguments: &str,
+    state: &mut ToolState,
+) -> Result<WriteOutcome, String> {
+    let (path, content) = parse_write_args(arguments)?;
+    if let Some(reason) = write_block_reason(target, &path, &content, state) {
+        return Err(strip_error_prefix(reason));
+    }
+    let _lock = lock_target(target, &path);
+    if let Some(reason) = other_writer_reason(target, state, &path) {
+        return Err(reason);
+    }
+    let existing = target
+        .read_text_file(&path)
+        .map(|file| file.content)
+        .unwrap_or_default();
+    if let Some(reason) = stale_reason(state, target, &path, &existing) {
+        forget_seen(state, target, &path);
+        return Err(reason);
+    }
+    let (added, removed) = line_diff_stats(&existing, &content);
+    note_checkpoint_before_write(target, state, &path);
+    target.write_text_file(&path, &content)?;
+    state.mark_written(&path);
+    record_seen(state, target, &path, &content);
+    record_edit_in(target, state, &path);
+    let chars = content.chars().count();
+    let note = crate::trf!(
+        "已写入 {path}（{} 字符）",
+        "Wrote {path} ({} chars)",
+        chars
+    );
+    Ok(WriteOutcome {
+        path,
+        note,
+        added,
+        removed,
+        chars,
+        content,
+    })
+}
+
+/// `write_block_reason` already carries the `Error: ` prefix used in tool
+/// results; callers that wrap errors themselves would double it.
+fn strip_error_prefix(reason: String) -> String {
+    reason
+        .strip_prefix("Error: ")
+        .map(str::to_string)
+        .unwrap_or(reason)
 }
 
 #[cfg(test)]
@@ -1060,6 +1365,157 @@ mod tests {
     }
 
     #[test]
+    fn edit_from_a_second_conversation_is_rejected_when_the_file_changed() {
+        let root = temp_dir("cas-edit");
+        workspace::write_text_file(&root, "a.txt", "alpha\nbeta\n").unwrap();
+        let target = WorkspaceTarget::local(root.clone());
+
+        // Two conversations both read the same version.
+        let mut a = ToolState::with_scope("conv-a");
+        let mut b = ToolState::with_scope("conv-b");
+        read_file(&target, r#"{"path":"a.txt"}"#, &mut a);
+        read_file(&target, r#"{"path":"a.txt"}"#, &mut b);
+
+        // B edits one line and succeeds.
+        let ok = edit_file_detailed_in(
+            &target,
+            r#"{"path":"a.txt","old_text":"beta","new_text":"BETA"}"#,
+            &mut b,
+        )
+        .unwrap();
+        assert_eq!(ok.path, "a.txt");
+
+        // A's edit still matches `alpha`, but the file is no longer the version
+        // A read — it is refused instead of silently building on B's change.
+        let err = edit_file_detailed_in(
+            &target,
+            r#"{"path":"a.txt","old_text":"alpha","new_text":"ALPHA"}"#,
+            &mut a,
+        )
+        .unwrap_err();
+        assert!(err.contains("a.txt"), "unexpected error: {err}");
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).unwrap(),
+            "alpha\nBETA\n"
+        );
+
+        // After re-reading, the same edit goes through.
+        read_file(&target, r#"{"path":"a.txt"}"#, &mut a);
+        edit_file_detailed_in(
+            &target,
+            r#"{"path":"a.txt","old_text":"alpha","new_text":"ALPHA"}"#,
+            &mut a,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).unwrap(),
+            "ALPHA\nBETA\n"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn write_file_tool_refuses_a_stale_overwrite_from_another_conversation() {
+        let root = temp_dir("cas-write");
+        workspace::write_text_file(&root, "a.txt", "v1").unwrap();
+        let target = WorkspaceTarget::local(root.clone());
+
+        let mut a = ToolState::with_scope("conv-a");
+        let mut b = ToolState::with_scope("conv-b");
+        read_file(&target, r#"{"path":"a.txt"}"#, &mut a);
+        read_file(&target, r#"{"path":"a.txt"}"#, &mut b);
+
+        // B overwrites with v2.
+        let ok = write_file_tool(
+            &target,
+            r#"{"path":"a.txt","content":"v2"}"#,
+            &mut b,
+        )
+        .unwrap();
+        assert_eq!(ok.path, "a.txt");
+        assert_eq!(ok.chars, 2);
+
+        // A's whole-file overwrite was based on v1: refused, v2 survives.
+        let err = write_file_tool(
+            &target,
+            r#"{"path":"a.txt","content":"v3-from-a"}"#,
+            &mut a,
+        )
+        .unwrap_err();
+        assert!(err.contains("a.txt"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "v2");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn write_file_tool_then_edit_in_the_same_conversation_keeps_working() {
+        let root = temp_dir("cas-own");
+        let target = WorkspaceTarget::local(root.clone());
+        let mut state = ToolState::with_scope("conv-solo");
+
+        // A brand-new file: no fingerprint yet, the write is allowed and
+        // records the new version.
+        write_file_tool(&target, r#"{"path":"new.txt","content":"one\n"}"#, &mut state).unwrap();
+        // A second write from the same conversation sees its own version.
+        write_file_tool(&target, r#"{"path":"new.txt","content":"one\ntwo\n"}"#, &mut state)
+            .unwrap();
+        // And an edit right after works against that version.
+        let outcome = edit_file_detailed_in(
+            &target,
+            r#"{"path":"new.txt","old_text":"two","new_text":"TWO"}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(outcome.path, "new.txt");
+        assert_eq!(
+            fs::read_to_string(root.join("new.txt")).unwrap(),
+            "one\nTWO\n"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn edit_is_refused_while_another_active_conversation_owns_the_file() {
+        let _serial = crate::workspace::project_gate::ACTIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = temp_dir("lease-edit");
+        workspace::write_text_file(&root, "a.txt", "alpha\n").unwrap();
+        let target = WorkspaceTarget::local(root.clone());
+
+        // Another conversation is mid-turn and has just written the file.
+        crate::workspace::project_gate::set_active_scopes(["conv-busy-1".to_string()]);
+        crate::workspace::project_gate::record_edit(&root, "a.txt", "conv-busy-1");
+
+        let mut mine = ToolState::with_scope("conv-mine");
+        read_file(&target, r#"{"path":"a.txt"}"#, &mut mine);
+        let err = edit_file_detailed_in(
+            &target,
+            r#"{"path":"a.txt","old_text":"alpha","new_text":"ALPHA"}"#,
+            &mut mine,
+        )
+        .unwrap_err();
+        assert!(err.contains("a.txt"), "unexpected error: {err}");
+        assert!(
+            err.contains("另一对话") || err.contains("another conversation"),
+            "the reason must name the other conversation: {err}"
+        );
+        // Nothing was written.
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "alpha\n");
+
+        // The other conversation finished its turn: the edit goes through.
+        crate::workspace::project_gate::set_active_scopes(Vec::<String>::new());
+        edit_file_detailed_in(
+            &target,
+            r#"{"path":"a.txt","old_text":"alpha","new_text":"ALPHA"}"#,
+            &mut mine,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "ALPHA\n");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn diff_preview_shows_changed_lines_with_context() {
         let old = "alpha\nbeta\ngamma\ndelta\nepsilon\n";
         let new = "alpha\nbeta\nGAMMA\ndelta\nepsilon\n";
@@ -1102,5 +1558,36 @@ mod tests {
         let lines: Vec<&str> = capped.lines().collect();
         assert_eq!(lines.len(), 11);
         assert!(lines.last().unwrap().starts_with('…'));
+    }
+
+    /// 写工具 → 检查点 → 回滚 的端到端链路：写入前抓到的前镜像，就是「这一轮
+    /// 之前」的内容；回滚能把文件（以及本轮新建的文件）恢复成那个样子。
+    #[test]
+    fn a_tool_write_is_captured_as_a_turn_checkpoint_and_can_be_rolled_back() {
+        // 检查点落在 `config_dir()` 下：与临时改这个环境变量的测试串起来。
+        let _guard = crate::core::prefs::lock_config_dir();
+        let root = temp_dir("checkpoint");
+        workspace::write_text_file(&root, "a.txt", "v0").unwrap();
+        let target = WorkspaceTarget::local(root.clone());
+        let mut state = ToolState::with_scope("conv-ckpt-e2e");
+        crate::workspace::checkpoint::begin_turn(&root, "conv-ckpt-e2e", 7, "改 a.txt");
+
+        read_file(&target, r#"{"path":"a.txt"}"#, &mut state);
+        write_file_tool(&target, r#"{"path":"a.txt","content":"v1"}"#, &mut state).unwrap();
+        write_file_tool(&target, r#"{"path":"b.txt","content":"new"}"#, &mut state).unwrap();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "v1");
+
+        let checkpoint = crate::workspace::checkpoint::end_turn(&root, "conv-ckpt-e2e", 7)
+            .expect("写过文件的轮次应当留下检查点");
+        assert_eq!(checkpoint.files.len(), 2);
+
+        crate::workspace::checkpoint::rollback(&root, &checkpoint.id).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).unwrap(),
+            "v0",
+            "回滚应当把文件恢复成这一轮动手之前的内容"
+        );
+        assert!(!root.join("b.txt").exists(), "本轮新建的文件应当被删除");
+        let _ = fs::remove_dir_all(root);
     }
 }

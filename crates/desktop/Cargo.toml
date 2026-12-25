@@ -19,12 +19,25 @@ path = "src/main.rs"
 snapshot = ["gpui-kit/test-support", "dep:image"]
 
 [dependencies]
-gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
+# `syntect`: the component library's syntax highlighting backend. Without it the
+# code editor keeps a no-op highlighter factory and source files render flat.
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "syntect"] }
 gpui-webview = { version = "1.1.0", default-features = false, features = ["gpui-fast"] }
 wry = "0.57.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 语言服务：LSP 的数据类型（与 gpui-base 编辑器用的是同一个版本），以及
+# 三个 provider trait 要求的 `anyhow::Result`。
+anyhow = "1"
+lsp-types = "0.97"
+calamine = { version = "0.28", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+
+[dev-dependencies]
+# Only for the language-mapping tests: it is the same syntax set the editor's
+# syntect highlighter looks languages up in, so a test can prove every name the
+# mapping produces actually resolves instead of silently rendering plain text.
+two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
 
 [target.'cfg(unix)'.dependencies]
 # `kill` for terminating a command's whole process group on timeout/cancel.

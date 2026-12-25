@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// "Store" — the marketplace catalog served by `GET /api/market`.
 struct StoreView: View {
@@ -25,8 +26,15 @@ struct StoreView: View {
                         Text(s.storeFailed).font(.headline)
                         Text(error).font(.caption).foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
+                            .textSelection(.enabled)
                         Button(s.retry) { Task { await store.loadMarket() } }
                             .buttonStyle(.borderedProminent)
+                        Button {
+                            UIPasteboard.general.string = error
+                        } label: {
+                            Label(s.copy, systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(.bordered)
                     }
                     .padding(32)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

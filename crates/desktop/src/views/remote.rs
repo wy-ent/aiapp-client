@@ -9,9 +9,9 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::app::{App, LineKind, RemoteMainTab, RemoteScreen};
-use crate::ssh::TestReport;
-use crate::prefs::{AuthMethod, HostConfig};
-use crate::theme;
+use crate::remote::ssh::TestReport;
+use crate::core::prefs::{AuthMethod, HostConfig};
+use crate::ui::theme;
 use crate::ui::{self, c};
 
 pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
@@ -107,7 +107,7 @@ fn new_host_list(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> A
         .items_center()
         .border_b_1()
         .border_color(c(theme::LINE))
-        .child(ui::tb(crate::i18n::tr("主机", "Hosts"), 11.5, theme::INK_3, ui::ui_medium()))
+        .child(ui::tb(crate::ui::i18n::tr("主机", "Hosts"), 11.5, theme::INK_3, ui::ui_medium()))
         .child(div().flex_1())
         .child(
             div()
@@ -122,7 +122,7 @@ fn new_host_list(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> A
                 .font_weight(ui::ui_medium())
                 .text_color(c(theme::BRAND_600))
                 .hover(|s| s.bg(c(theme::BRAND_50)))
-                .child(crate::i18n::tr("+ 添加", "+ Add"))
+                .child(crate::ui::i18n::tr("+ 添加", "+ Add"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.remote_select_host(None, window, cx);
                 })),
@@ -173,9 +173,9 @@ fn new_host_list(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> A
         list = list.child(
             div().px(px(14.)).py(px(8.)).child(ui::t(
                 if filter.is_empty() {
-                    crate::i18n::tr("还没有保存的主机", "No saved hosts yet")
+                    crate::ui::i18n::tr("还没有保存的主机", "No saved hosts yet")
                 } else {
-                    crate::i18n::tr("没有匹配的主机", "No matching hosts")
+                    crate::ui::i18n::tr("没有匹配的主机", "No matching hosts")
                 },
                 11.,
                 theme::INK_4,
@@ -240,10 +240,10 @@ fn new_host_list(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> A
                     ),
             )
             .when(available, |s| {
-                s.child(ui::pill(crate::i18n::tr("可用", "Available"), theme::GREEN_50, theme::GREEN_INK))
+                s.child(ui::pill(crate::ui::i18n::tr("可用", "Available"), theme::GREEN_50, theme::GREEN_INK))
             })
             .when(!available, |s| {
-                s.child(ui::pill(crate::i18n::tr("空闲", "Idle"), theme::SURFACE_SOFT, theme::INK_3))
+                s.child(ui::pill(crate::ui::i18n::tr("空闲", "Idle"), theme::SURFACE_SOFT, theme::INK_3))
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.remote_select_host(Some(name.clone()), window, cx);
@@ -293,8 +293,8 @@ fn new_host_list(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> A
                     .flex_1()
                     .min_w_0()
                     .gap(px(1.))
-                    .child(ui::tb(crate::i18n::tr("新建连接", "New connection"), 12.5, theme::INK, ui::ui_medium()))
-                    .child(ui::t(crate::i18n::tr("SSH · 密钥或密码", "SSH · key or password"), 10.5, theme::INK_4)),
+                    .child(ui::tb(crate::ui::i18n::tr("新建连接", "New connection"), 12.5, theme::INK, ui::ui_medium()))
+                    .child(ui::t(crate::ui::i18n::tr("SSH · 密钥或密码", "SSH · key or password"), 10.5, theme::INK_4)),
             )
             .on_click(cx.listener(|this, _, window, cx| {
                 this.remote_select_host(None, window, cx);
@@ -316,10 +316,10 @@ fn new_host_list(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> A
                 .gap(px(5.))
                 .items_center()
                 .child(ui::icon(IconName::KeyRound, 12., theme::BRAND_600))
-                .child(ui::tb(crate::i18n::tr("SSH 密钥", "SSH key"), 11.5, theme::INK, ui::ui_medium())),
+                .child(ui::tb(crate::ui::i18n::tr("SSH 密钥", "SSH key"), 11.5, theme::INK, ui::ui_medium())),
         )
         .child(ui::mono("~/.ssh/id_ed25519", 10., theme::INK_3))
-        .child(ui::t(crate::i18n::tr("已加载 ssh-agent", "ssh-agent loaded"), 10.5, theme::INK_4));
+        .child(ui::t(crate::ui::i18n::tr("已加载 ssh-agent", "ssh-agent loaded"), 10.5, theme::INK_4));
 
     let _ = window;
     v_flex()
@@ -412,13 +412,13 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
             v_flex()
                 .gap(px(3.))
                 .child(ui::tb(
-                    crate::i18n::tr("新建 SSH 连接", "New SSH connection"),
+                    crate::ui::i18n::tr("新建 SSH 连接", "New SSH connection"),
                     17.,
                     theme::INK,
                     ui::ui_semibold(),
                 ))
                 .child(ui::t(
-                    crate::i18n::tr("连接到远程 Linux，把项目目录、终端与 Git 工作区放到远端运行。", "Connect to a remote Linux host and run project files, terminal and Git workspace remotely."),
+                    crate::ui::i18n::tr("连接到远程 Linux，把项目目录、终端与 Git 工作区放到远端运行。", "Connect to a remote Linux host and run project files, terminal and Git workspace remotely."),
                     12.,
                     theme::INK_3,
                 )),
@@ -429,7 +429,7 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                 .gap(px(12.))
                 .items_start()
                 .child(labeled_field(
-                    crate::i18n::tr("连接名称", "Connection name"),
+                    crate::ui::i18n::tr("连接名称", "Connection name"),
                     None,
                     ui::field(
                         &app.remote.name,
@@ -441,8 +441,8 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                     ),
                 ))
                 .child(labeled_field(
-                    crate::i18n::tr("主机地址", "Host address"),
-                    Some(crate::i18n::tr("IP 或域名", "IP or domain")),
+                    crate::ui::i18n::tr("主机地址", "Host address"),
+                    Some(crate::ui::i18n::tr("IP 或域名", "IP or domain")),
                     ui::field(
                         &app.remote.host,
                         "remote-host",
@@ -454,7 +454,7 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                 ))
                 .child(
                     div().w(px(92.)).child(labeled_field(
-                        crate::i18n::tr("端口", "Port"),
+                        crate::ui::i18n::tr("端口", "Port"),
                         None,
                         ui::field(
                             &app.remote.port,
@@ -473,7 +473,7 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                 .gap(px(12.))
                 .items_start()
                 .child(labeled_field(
-                    crate::i18n::tr("用户名", "Username"),
+                    crate::ui::i18n::tr("用户名", "Username"),
                     None,
                     ui::field(
                         &app.remote.user,
@@ -485,7 +485,7 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                     ),
                 ))
                 .child(labeled_field(
-                    crate::i18n::tr("远程工作目录", "Remote working directory"),
+                    crate::ui::i18n::tr("远程工作目录", "Remote working directory"),
                     None,
                     ui::field(
                         &app.remote.dir,
@@ -509,13 +509,13 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                     .items_center()
                     .justify_between()
                     .child(ui::tb(
-                        crate::i18n::tr("认证方式", "Authentication"),
+                        crate::ui::i18n::tr("认证方式", "Authentication"),
                         11.5,
                         theme::INK_2,
                         ui::ui_medium(),
                     ))
                     .child(ui::t(
-                        crate::i18n::tr("密钥优先；密码只保存在本机凭据库", "Key preferred; passwords are stored only in the local credential store"),
+                        crate::ui::i18n::tr("密钥优先；密码只保存在本机凭据库", "Key preferred; passwords are stored only in the local credential store"),
                         10.5,
                         theme::INK_4,
                     )),
@@ -558,8 +558,8 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                     .gap(px(8.))
                     .items_end()
                     .child(labeled_field(
-                        crate::i18n::tr("私钥路径", "Private key path"),
-                        Some(crate::i18n::tr("不随项目代码提交", "Not committed with project code")),
+                        crate::ui::i18n::tr("私钥路径", "Private key path"),
+                        Some(crate::ui::i18n::tr("不随项目代码提交", "Not committed with project code")),
                         ui::field(
                             &app.remote.key_path,
                             "remote-key-path",
@@ -587,7 +587,7 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                             .text_color(c(theme::INK_2))
                             .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
                             .child(ui::icon(IconName::KeyRound, 12., theme::INK_3))
-                            .child(crate::i18n::tr("选择文件", "Choose file")),
+                            .child(crate::ui::i18n::tr("选择文件", "Choose file")),
                     ),
             );
         }
@@ -598,8 +598,8 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                     .gap(px(12.))
                     .items_start()
                     .child(labeled_field(
-                        crate::i18n::tr("密码", "password"),
-                        Some(crate::i18n::tr("仅保存在本机凭据库", "Stored only in the local credential store")),
+                        crate::ui::i18n::tr("密码", "password"),
+                        Some(crate::ui::i18n::tr("仅保存在本机凭据库", "Stored only in the local credential store")),
                         ui::field(
                             &app.remote.password,
                             "remote-password",
@@ -621,7 +621,7 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                     .border_1()
                     .border_color(c(theme::LINE))
                     .child(ui::t(
-                        crate::i18n::tr("ssh-agent：请先在本机执行 ssh-add ~/.ssh/id_ed25519，连接时会复用已加载的密钥。", "ssh-agent: run ssh-add ~/.ssh/id_ed25519 locally first; the loaded key will be reused on connect."),
+                        crate::ui::i18n::tr("ssh-agent：请先在本机执行 ssh-add ~/.ssh/id_ed25519，连接时会复用已加载的密钥。", "ssh-agent: run ssh-add ~/.ssh/id_ed25519 locally first; the loaded key will be reused on connect."),
                         11.5,
                         theme::INK_3,
                     )),
@@ -650,7 +650,7 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                     theme::BRAND_600,
                 ))
                 .child(ui::tb(
-                    crate::i18n::tr("正在测试连接…", "Testing connection…"),
+                    crate::ui::i18n::tr("正在测试连接…", "Testing connection…"),
                     12.,
                     theme::INK_2,
                     ui::ui_medium(),
@@ -658,9 +658,9 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
         );
     } else if let Some(report) = &report {
         let auth_label = match auth {
-            AuthMethod::Key => crate::i18n::tr("密钥认证", "Key authentication"),
-            AuthMethod::Password => crate::i18n::tr("密码认证", "Password authentication"),
-            AuthMethod::Agent => crate::i18n::tr("ssh-agent 认证", "ssh-agent authentication"),
+            AuthMethod::Key => crate::ui::i18n::tr("密钥认证", "Key authentication"),
+            AuthMethod::Password => crate::ui::i18n::tr("密码认证", "Password authentication"),
+            AuthMethod::Agent => crate::ui::i18n::tr("ssh-agent 认证", "ssh-agent authentication"),
         };
         let mut chips = h_flex().w_full().gap(px(6.)).items_center().flex_wrap();
         for chip in &report.chips {
@@ -698,9 +698,9 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                     .w_full()
                     .gap(px(12.))
                     .items_center()
-                    .child(test_step(crate::i18n::tr("SSH 握手", "SSH handshake")))
+                    .child(test_step(crate::ui::i18n::tr("SSH 握手", "SSH handshake")))
                     .child(test_step(auth_label))
-                    .child(test_step(crate::i18n::tr("环境检测", "Environment check"))),
+                    .child(test_step(crate::ui::i18n::tr("环境检测", "Environment check"))),
             )
             .child(chips);
     } else if let Some(err) = &error {
@@ -718,7 +718,12 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                         .line_height(relative(1.45))
                         .text_color(c(theme::RED_INK))
                         .child(err.clone()),
-                ),
+                )
+                .child(crate::chat::live::feedback_copy_chip(
+                    "remote-test-error-copy",
+                    err.clone(),
+                    cx,
+                )),
         );
     } else {
         test_card = test_card.child(
@@ -727,7 +732,7 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                 .items_center()
                 .child(ui::icon(IconName::Info, 13., theme::INK_4))
                 .child(ui::t(
-                    crate::i18n::tr("填写主机信息后点击「测试连接」，通过后才能保存并连接。", "Fill in the host details and click Test connection; you can save and connect after it passes."),
+                    crate::ui::i18n::tr("填写主机信息后点击「测试连接」，通过后才能保存并连接。", "Fill in the host details and click Test connection; you can save and connect after it passes."),
                     11.5,
                     theme::INK_4,
                 )),
@@ -741,26 +746,38 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
             Err(m) => (theme::RED_50, theme::RED_INK, m.clone()),
         };
         form = form.child(
-            div()
+            h_flex()
                 .w_full()
+                .items_start()
+                .gap(px(6.))
                 .p(px(9.))
                 .rounded(px(8.))
                 .bg(c(bg))
-                .text_size(px(11.5))
-                .line_height(relative(1.45))
-                .text_color(c(fg))
-                .child(msg),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .line_height(relative(1.45))
+                        .text_color(c(fg))
+                        .child(msg.clone()),
+                )
+                .child(crate::chat::live::feedback_copy_chip(
+                    "remote-new-result-copy",
+                    msg,
+                    cx,
+                )),
         );
     }
 
     // Actions.
     let can_connect = report.is_some();
     let test_label = if testing {
-        crate::i18n::tr("测试中…", "Testing…")
+        crate::ui::i18n::tr("测试中…", "Testing…")
     } else if report.is_some() {
-        crate::i18n::tr("重新测试", "Retest")
+        crate::ui::i18n::tr("重新测试", "Retest")
     } else {
-        crate::i18n::tr("测试连接", "Test connection")
+        crate::ui::i18n::tr("测试连接", "Test connection")
     };
     let mut connect = div()
         .id("remote-connect")
@@ -775,7 +792,7 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
         .text_size(px(12.5))
         .line_height(relative(1.))
         .font_weight(ui::ui_medium())
-        .child(crate::i18n::tr("保存并连接", "Save & connect"));
+        .child(crate::ui::i18n::tr("保存并连接", "Save & connect"));
     if can_connect {
         connect = connect
             .bg(c(theme::BRAND))
@@ -844,24 +861,24 @@ fn test_step(label: &str) -> AnyElement {
 fn new_info_aside() -> AnyElement {
     let cards: [(&str, IconName, &str); 4] = [
         (
-            crate::i18n::tr("读写远程目录", "Read/write remote files"),
+            crate::ui::i18n::tr("读写远程目录", "Read/write remote files"),
             IconName::FolderOpen,
-            crate::i18n::tr("文件树直接浏览远端工作目录，保存即写回远端。", "Browse the remote working directory in the file tree; saving writes back to remote."),
+            crate::ui::i18n::tr("文件树直接浏览远端工作目录，保存即写回远端。", "Browse the remote working directory in the file tree; saving writes back to remote."),
         ),
         (
-            crate::i18n::tr("远程终端", "Remote terminal"),
+            crate::ui::i18n::tr("远程终端", "Remote terminal"),
             IconName::Terminal,
-            crate::i18n::tr("在主窗口底部打开远端 Shell，断开连接自动结束会话。", "Opens a remote shell at the bottom of the main window; disconnecting ends the session."),
+            crate::ui::i18n::tr("在主窗口底部打开远端 Shell，断开连接自动结束会话。", "Opens a remote shell at the bottom of the main window; disconnecting ends the session."),
         ),
         (
-            crate::i18n::tr("远端 Git", "Remote Git"),
+            crate::ui::i18n::tr("远端 Git", "Remote Git"),
             IconName::GitBranch,
-            crate::i18n::tr("暂存、提交与推送都在远程 Linux 上执行，不需要本地克隆。", "Stage, commit and push run on the remote Linux host; no local clone needed."),
+            crate::ui::i18n::tr("暂存、提交与推送都在远程 Linux 上执行，不需要本地克隆。", "Stage, commit and push run on the remote Linux host; no local clone needed."),
         ),
         (
-            crate::i18n::tr("端口转发与按需预览", "Port forwarding & on-demand preview"),
+            crate::ui::i18n::tr("端口转发与按需预览", "Port forwarding & on-demand preview"),
             IconName::Monitor,
-            crate::i18n::tr("远程服务端口转发到本机；预览窗口只在打开时启动 WebView，关闭即释放内存。", "Forward remote service ports locally; preview windows start WebView only while open and free memory on close."),
+            crate::ui::i18n::tr("远程服务端口转发到本机；预览窗口只在打开时启动 WebView，关闭即释放内存。", "Forward remote service ports locally; preview windows start WebView only while open and free memory on close."),
         ),
     ];
 
@@ -924,11 +941,11 @@ fn new_info_aside() -> AnyElement {
                         .text_size(px(11.))
                         .line_height(relative(1.45))
                         .text_color(c(theme::GREEN_INK))
-                        .child(crate::i18n::tr("私钥与密码仅保存在本机，不会上传到 aiapp 服务器。", "Keys and passwords stay local and are never uploaded to aiapp servers.")),
+                        .child(crate::ui::i18n::tr("私钥与密码仅保存在本机，不会上传到 aiapp 服务器。", "Keys and passwords stay local and are never uploaded to aiapp servers.")),
                 ),
         )
         .child(ui::t(
-            crate::i18n::tr("连接信息可同步写入 ~/.ssh/config（可选）；工作区元数据保存在本机 ~/.config/aiapp。", "Connection info can optionally be written to ~/.ssh/config; workspace metadata is stored locally in ~/.config/aiapp."),
+            crate::ui::i18n::tr("连接信息可同步写入 ~/.ssh/config（可选）；工作区元数据保存在本机 ~/.config/aiapp。", "Connection info can optionally be written to ~/.ssh/config; workspace metadata is stored locally in ~/.config/aiapp."),
             10.5,
             theme::INK_4,
         ));
@@ -950,7 +967,7 @@ fn new_info_aside() -> AnyElement {
                 .border_color(c(theme::LINE))
                 .child(ui::icon(IconName::Globe, 14., theme::BRAND_600))
                 .child(ui::tb(
-                    crate::i18n::tr("远程工作区将自动完成", "Remote workspace will be ready automatically"),
+                    crate::ui::i18n::tr("远程工作区将自动完成", "Remote workspace will be ready automatically"),
                     12.5,
                     theme::INK,
                     ui::ui_semibold(),
@@ -1012,7 +1029,7 @@ fn remote_explorer(app: &mut App, window: &mut Window, cx: &mut Context<App>) ->
                 .border_b_1()
                 .border_color(c(theme::LINE))
                 .child(ui::tb(
-                    crate::i18n::tr("远程资源管理器", "Remote explorer"),
+                    crate::ui::i18n::tr("远程资源管理器", "Remote explorer"),
                     11.5,
                     theme::INK_3,
                     ui::ui_medium(),
@@ -1090,7 +1107,7 @@ fn remote_explorer(app: &mut App, window: &mut Window, cx: &mut Context<App>) ->
                     .overflow_hidden()
                     .child(ui::tb(folder, 12.5, theme::INK, ui::ui_medium())),
             )
-            .child(ui::pill(crate::i18n::tr("远程", "Remote"), theme::SURFACE_SOFT, theme::INK_3)),
+            .child(ui::pill(crate::ui::i18n::tr("远程", "Remote"), theme::SURFACE_SOFT, theme::INK_3)),
     );
 
     let mut tree = v_flex()
@@ -1102,19 +1119,19 @@ fn remote_explorer(app: &mut App, window: &mut Window, cx: &mut Context<App>) ->
         .py(px(2.));
 
     if let Some(err) = &entries_error {
-        tree = tree.child(
-            div().px(px(12.)).py(px(6.)).child(
-                div()
-                    .text_size(px(11.))
-                    .line_height(relative(1.45))
-                    .text_color(c(theme::RED_INK))
-                    .child(err.clone()),
+        tree = tree.child(div().px(px(12.)).py(px(6.)).child(
+            crate::chat::live::copyable_text(
+                "remote-entries-error-copy",
+                err.clone(),
+                11.,
+                theme::RED_INK,
+                cx,
             ),
-        );
+        ));
     }
     if entries.is_empty() && entries_error.is_none() {
         tree = tree.child(
-            div().px(px(12.)).py(px(6.)).child(ui::t(crate::i18n::tr("目录为空或尚未加载", "Directory is empty or not loaded yet"), 11., theme::INK_4)),
+            div().px(px(12.)).py(px(6.)).child(ui::t(crate::ui::i18n::tr("目录为空或尚未加载", "Directory is empty or not loaded yet"), 11., theme::INK_4)),
         );
     }
 
@@ -1189,7 +1206,7 @@ fn remote_explorer(app: &mut App, window: &mut Window, cx: &mut Context<App>) ->
                     .gap(px(5.))
                     .items_center()
                     .child(ui::icon(IconName::Globe, 12., theme::BRAND_600))
-                    .child(ui::tb(crate::i18n::tr("工作区路径", "Workspace path"), 11.5, theme::INK, ui::ui_medium())),
+                    .child(ui::tb(crate::ui::i18n::tr("工作区路径", "Workspace path"), 11.5, theme::INK, ui::ui_medium())),
             )
             .child(
                 div()
@@ -1250,7 +1267,7 @@ fn remote_main(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> Any
                 },
             ))
             .child(ui::t(
-                crate::i18n::tr("终端", "Terminal"),
+                crate::ui::i18n::tr("终端", "Terminal"),
                 12.,
                 if term_active {
                     theme::BRAND_600
@@ -1334,15 +1351,22 @@ fn remote_main(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> Any
         .border_b_1()
         .border_color(c(theme::LINE))
         .child(ui::icon(IconName::Globe, 12., theme::INK_4))
-        .child(ui::tb(crate::i18n::tr("端口转发", "Port forwarding"), 11.5, theme::INK_3, ui::ui_medium()));
+        .child(ui::tb(crate::ui::i18n::tr("端口转发", "Port forwarding"), 11.5, theme::INK_3, ui::ui_medium()));
     if forwards.is_empty() {
-        portbar = portbar.child(ui::t(
-            forward_note
-                .clone()
-                .unwrap_or_else(|| crate::i18n::tr("尚未转发端口 · 远端服务打印 localhost 端口时自动登记", "No forwarded ports yet · localhost ports printed by remote services are registered automatically").to_string()),
-            11.,
-            theme::INK_4,
-        ));
+        let note_text = forward_note.clone().unwrap_or_else(|| crate::ui::i18n::tr("尚未转发端口 · 远端服务打印 localhost 端口时自动登记", "No forwarded ports yet · localhost ports printed by remote services are registered automatically").to_string());
+        portbar = portbar.child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.))
+                .items_start()
+                .child(div().min_w_0().child(ui::t(note_text.clone(), 11., theme::INK_4)))
+                .child(crate::chat::live::feedback_copy_chip(
+                    "remote-forward-note-copy",
+                    note_text,
+                    cx,
+                )),
+        );
     } else {
         let joined = forwards
             .iter()
@@ -1357,7 +1381,7 @@ fn remote_main(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> Any
                     .overflow_hidden()
                     .child(ui::mono(joined, 11., theme::INK_2)),
             )
-            .child(active_pill(crate::i18n::tr("活跃", "Active")));
+            .child(active_pill(crate::ui::i18n::tr("活跃", "Active")));
     }
     if forwards.is_empty() {
         portbar = portbar.child(div().flex_1());
@@ -1397,8 +1421,13 @@ fn remote_main(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> Any
                         .text_size(px(11.5))
                         .line_height(relative(1.4))
                         .text_color(c(fg))
-                        .child(msg),
+                        .child(msg.clone()),
                 )
+                .child(crate::chat::live::feedback_copy_chip(
+                    "remote-session-result-copy",
+                    msg,
+                    cx,
+                ))
                 .into_any_element(),
         );
     }
@@ -1456,7 +1485,7 @@ fn remote_main(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> Any
                         .line_height(relative(1.))
                         .font_weight(ui::ui_medium())
                         .text_color(c(theme::TERM_TEXT))
-                        .child(crate::i18n::tr("远程终端", "Remote terminal")),
+                        .child(crate::ui::i18n::tr("远程终端", "Remote terminal")),
                 )
                 .child(
                     div()
@@ -1466,7 +1495,7 @@ fn remote_main(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> Any
                         .items_center()
                         .text_size(px(11.5))
                         .text_color(c(theme::TERM_DIM))
-                        .child(crate::i18n::tr("输出", "Output")),
+                        .child(crate::ui::i18n::tr("输出", "Output")),
                 )
                 .child(
                     div()
@@ -1476,7 +1505,7 @@ fn remote_main(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> Any
                         .items_center()
                         .text_size(px(11.5))
                         .text_color(c(theme::TERM_DIM))
-                        .child(crate::i18n::tr("问题", "Problems")),
+                        .child(crate::ui::i18n::tr("问题", "Problems")),
                 )
                 .child(div().flex_1())
                 .child(
@@ -1565,9 +1594,10 @@ fn remote_main(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> Any
                 }
                 None => {
                     file_body = file_body
-                        .child(ui::t(crate::i18n::tr("尚未读取远程文件", "No remote file loaded yet"), 12., theme::INK_4));
+                        .child(ui::t(crate::ui::i18n::tr("尚未读取远程文件", "No remote file loaded yet"), 12., theme::INK_4));
                 }
             }
+            let copy_text = file_content.clone().unwrap_or_default();
             v_flex()
                 .flex_1()
                 .min_h_0()
@@ -1591,7 +1621,14 @@ fn remote_main(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> Any
                                 .overflow_hidden()
                                 .child(ui::mono(path, 11.5, theme::INK_2)),
                         )
-                        .child(ui::t(crate::i18n::tr("只读 · 来自远程", "Read-only · from remote"), 10.5, theme::INK_4)),
+                        .when(!copy_text.is_empty(), |s| {
+                            s.child(crate::chat::live::feedback_copy_chip(
+                                "remote-file-content-copy",
+                                copy_text,
+                                cx,
+                            ))
+                        })
+                        .child(ui::t(crate::ui::i18n::tr("只读 · 来自远程", "Read-only · from remote"), 10.5, theme::INK_4)),
                 )
                 .child(file_body)
                 .into_any_element()
@@ -1692,12 +1729,12 @@ fn remote_session_aside(
 
     // Connection info.
     body = body
-        .child(section_title(crate::i18n::tr("连接信息", "Connection info")))
-        .child(sess_row(crate::i18n::tr("主机", "Hosts"), endpoint, true))
-        .child(sess_row(crate::i18n::tr("系统", "System"), system, false))
-        .child(sess_row(crate::i18n::tr("延迟", "Latency"), latency, false))
-        .child(sess_row(crate::i18n::tr("架构", "Architecture"), arch, false))
-        .child(sess_row(crate::i18n::tr("内存", "Memory"), "—".to_string(), false))
+        .child(section_title(crate::ui::i18n::tr("连接信息", "Connection info")))
+        .child(sess_row(crate::ui::i18n::tr("主机", "Hosts"), endpoint, true))
+        .child(sess_row(crate::ui::i18n::tr("系统", "System"), system, false))
+        .child(sess_row(crate::ui::i18n::tr("延迟", "Latency"), latency, false))
+        .child(sess_row(crate::ui::i18n::tr("架构", "Architecture"), arch, false))
+        .child(sess_row(crate::ui::i18n::tr("内存", "Memory"), "—".to_string(), false))
         .child(
             h_flex()
                 .id("remote-open-project")
@@ -1715,7 +1752,7 @@ fn remote_session_aside(
                 .font_weight(ui::ui_medium())
                 .text_color(c(theme::SURFACE))
                 .child(ui::icon(IconName::FolderPlus, 12., theme::SURFACE))
-                .child(crate::i18n::tr("打开为项目", "Open as project"))
+                .child(crate::ui::i18n::tr("打开为项目", "Open as project"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.remote_open_as_project(window, cx);
                 })),
@@ -1724,13 +1761,21 @@ fn remote_session_aside(
     // Port forwarding.
     let mut pf = v_flex().w_full().gap(px(6.));
     if forwards.is_empty() {
-        pf = pf.child(ui::t(
-            forward_note
-                .clone()
-                .unwrap_or_else(|| crate::i18n::tr("暂无端口转发", "No port forwarding yet").to_string()),
-            11.5,
-            theme::INK_4,
-        ));
+        let note_text = forward_note
+            .clone()
+            .unwrap_or_else(|| crate::ui::i18n::tr("暂无端口转发", "No port forwarding yet").to_string());
+        pf = pf.child(
+            h_flex()
+                .w_full()
+                .gap(px(4.))
+                .items_start()
+                .child(div().flex_1().min_w_0().child(ui::t(note_text.clone(), 11.5, theme::INK_4)))
+                .child(crate::chat::live::feedback_copy_chip(
+                    "remote-aside-forward-note-copy",
+                    note_text,
+                    cx,
+                )),
+        );
     } else {
         for (local, remote) in &forwards {
             pf = pf.child(
@@ -1744,7 +1789,7 @@ fn remote_session_aside(
                         11.,
                         theme::INK_2,
                     ))
-                    .child(active_pill(crate::i18n::tr("活跃", "Active"))),
+                    .child(active_pill(crate::ui::i18n::tr("活跃", "Active"))),
             );
         }
     }
@@ -1755,7 +1800,7 @@ fn remote_session_aside(
                 .text_size(px(11.))
                 .line_height(relative(1.45))
                 .text_color(c(theme::INK_4))
-                .child(crate::i18n::tr("预览是独立窗口：打开时才启动 WebView，关闭窗口即释放内存。", "Preview runs in a detached window: WebView starts on open and memory is freed on close.")),
+                .child(crate::ui::i18n::tr("预览停靠在内容区右侧：打开时才启动 WebView，关闭即释放内存。", "The preview docks on the right of the content area: the WebView starts on open and memory is freed on close.")),
         )
         .child(
             h_flex()
@@ -1774,22 +1819,22 @@ fn remote_session_aside(
                 .font_weight(ui::ui_medium())
                 .text_color(c(theme::BRAND_600))
                 .child(ui::icon(IconName::ExternalLink, 12., theme::BRAND_600))
-                .child(crate::i18n::tr("在独立窗口预览", "Preview in detached window"))
+                .child(crate::ui::i18n::tr("在右侧预览", "Preview docked right"))
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_detached_preview(window, cx);
+                    this.open_preview(window, cx);
                 })),
         );
     body = body
-        .child(section_title(crate::i18n::tr("端口转发", "Port forwarding")))
+        .child(section_title(crate::ui::i18n::tr("端口转发", "Port forwarding")))
         .child(pf);
 
     // Git section.
     let sync_text = if !has_git {
-        crate::i18n::tr("未检测到仓库", "No repository detected").to_string()
+        crate::ui::i18n::tr("未检测到仓库", "No repository detected").to_string()
     } else if ahead > 0 {
         crate::trf!("↑{ahead} 待推送", "↑{ahead} to push")
     } else {
-        crate::i18n::tr("已与远端同步", "In sync with remote").to_string()
+        crate::ui::i18n::tr("已与远端同步", "In sync with remote").to_string()
     };
     let sync_color = if !has_git {
         theme::INK_4
@@ -1800,7 +1845,7 @@ fn remote_session_aside(
     };
     body = body
         .child(section_title("Git"))
-        .child(sess_row(crate::i18n::tr("分支", "Branch"), branch, true))
+        .child(sess_row(crate::ui::i18n::tr("分支", "Branch"), branch, true))
         .child(
             h_flex()
                 .w_full()
@@ -1808,7 +1853,7 @@ fn remote_session_aside(
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
-                .child(ui::t(crate::i18n::tr("同步", "Sync"), 11.5, theme::INK_3))
+                .child(ui::t(crate::ui::i18n::tr("同步", "Sync"), 11.5, theme::INK_3))
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -1827,7 +1872,7 @@ fn remote_session_aside(
                 .text_color(c(theme::INK_2))
                 .hover(|s| s.text_color(c(theme::BRAND_600)))
                 .child(ui::icon(IconName::GitBranch, 12., theme::INK_3))
-                .child(crate::i18n::tr("打开 Git 面板", "Open Git panel"))
+                .child(crate::ui::i18n::tr("打开 Git 面板", "Open Git panel"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.dev_tab = crate::app::DevTab::Git;
                     this.activity = crate::app::Activity::Git;
@@ -1852,8 +1897,8 @@ fn remote_session_aside(
                 .border_b_1()
                 .border_color(c(theme::LINE))
                 .child(ui::icon(IconName::Cpu, 14., theme::BRAND_600))
-                .child(ui::tb(crate::i18n::tr("远程会话", "Remote session"), 12.5, theme::INK, ui::ui_semibold()))
-                .child(active_pill(crate::i18n::tr("正常", "Normal"))),
+                .child(ui::tb(crate::ui::i18n::tr("远程会话", "Remote session"), 12.5, theme::INK, ui::ui_semibold()))
+                .child(active_pill(crate::ui::i18n::tr("正常", "Normal"))),
         )
         .child(body)
         .into_any_element()

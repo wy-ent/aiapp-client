@@ -144,12 +144,12 @@ pub fn is_file_backend() -> bool {
 /// Short description shown under the API Key field in settings.
 pub fn storage_hint() -> String {
     match backend() {
-        Backend::Keychain => crate::i18n::tr(
+        Backend::Keychain => crate::ui::i18n::tr(
             "保存在系统钥匙串（不写入 prefs.json），重启后自动加载",
             "Stored in the system keychain (not prefs.json), loaded on startup",
         )
         .to_string(),
-        Backend::LocalFile => crate::i18n::tr(
+        Backend::LocalFile => crate::ui::i18n::tr(
             "保存在本机凭据文件 credentials.json（权限 0600，不写入 prefs.json），重启后自动加载",
             "Stored in the user-only credentials.json file (0600, not prefs.json), loaded on startup",
         )
@@ -158,11 +158,11 @@ pub fn storage_hint() -> String {
 }
 
 fn credentials_file_path() -> PathBuf {
-    crate::prefs::config_dir().join(CREDENTIALS_FILE)
+    crate::core::prefs::config_dir().join(CREDENTIALS_FILE)
 }
 
 fn legacy_dev_file_path() -> PathBuf {
-    crate::prefs::config_dir().join(LEGACY_DEV_CREDENTIALS_FILE)
+    crate::core::prefs::config_dir().join(LEGACY_DEV_CREDENTIALS_FILE)
 }
 
 /// Stable key for one model configuration inside the file stores.
@@ -173,6 +173,17 @@ pub fn credential_url(model_id: &str) -> String {
 /// Stable key for a saved SSH host's password inside the file stores.
 pub fn ssh_credential_url(host_name: &str) -> String {
     format!("aiapp://ssh/{host_name}")
+}
+
+/// 连接器凭据在凭据库里的账号键：与模型 API Key 共用同一套存储，按前缀区分。
+pub fn connector_account(id: &str) -> String {
+    format!("connector:{id}")
+}
+
+/// 读回一个连接器的凭据（没连上 / 还没填时是 `None`）。
+pub fn read_connector_secret(id: &str) -> Result<Option<String>, String> {
+    let stored = read_secret(&connector_account(id))?;
+    Ok(stored.filter(|secret| !secret.trim().is_empty()))
 }
 
 fn ssh_keychain_account(host_name: &str) -> String {
@@ -218,7 +229,7 @@ fn read_file_store(path: &Path) -> Result<FileStore, String> {
 fn write_file_store(path: &Path, store: &FileStore) -> Result<(), String> {
     let parent = path
         .parent()
-        .ok_or_else(|| crate::i18n::tr("凭据文件路径无效", "Invalid credentials file path").to_string())?;
+        .ok_or_else(|| crate::ui::i18n::tr("凭据文件路径无效", "Invalid credentials file path").to_string())?;
     fs::create_dir_all(parent).map_err(|err| {
         crate::trf!(
             "无法创建凭据目录 {path}：{err}",
@@ -329,7 +340,7 @@ mod keychain {
         let options = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account);
         match generic_password(options) {
             Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| {
-                crate::i18n::tr(
+                crate::ui::i18n::tr(
                     "系统钥匙串中保存的 API Key 编码无效",
                     "The API key stored in the system keychain is not valid UTF-8",
                 )
@@ -361,7 +372,7 @@ mod keychain {
     }
 
     pub fn write(_account: &str, _secret: &str) -> Result<(), String> {
-        Err(crate::i18n::tr(
+        Err(crate::ui::i18n::tr(
             "当前平台不支持系统钥匙串",
             "The system keychain is not available on this platform",
         )
@@ -511,7 +522,7 @@ pub fn load_model_secrets(tasks: &[ModelSecretTask]) -> Vec<ModelSecretResult> {
 
 /// Apply resolved secrets to `models`, returning human-readable errors.
 pub fn apply_model_secrets(
-    models: &mut [crate::prefs::ModelConfig],
+    models: &mut [crate::core::prefs::ModelConfig],
     results: Vec<ModelSecretResult>,
 ) -> Vec<String> {
     let mut errors = Vec::new();
@@ -533,7 +544,7 @@ pub fn apply_model_secrets(
 }
 
 /// Snapshot the secrets that startup needs to resolve.
-pub fn model_secret_tasks(models: &[crate::prefs::ModelConfig]) -> Vec<ModelSecretTask> {
+pub fn model_secret_tasks(models: &[crate::core::prefs::ModelConfig]) -> Vec<ModelSecretTask> {
     models
         .iter()
         .filter(|model| !model.id.trim().is_empty())
@@ -548,14 +559,14 @@ pub fn model_secret_tasks(models: &[crate::prefs::ModelConfig]) -> Vec<ModelSecr
 /// `api_key` values that are still in `prefs.json` into the secure store.
 ///
 /// Returns human-readable errors; error messages never contain the secret.
-pub fn sync_models(models: &mut [crate::prefs::ModelConfig]) -> Vec<String> {
+pub fn sync_models(models: &mut [crate::core::prefs::ModelConfig]) -> Vec<String> {
     let tasks = model_secret_tasks(models);
     let results = load_model_secrets(&tasks);
     apply_model_secrets(models, results)
 }
 
 #[cfg(test)]
-fn sync_models_with<R, W>(models: &mut [crate::prefs::ModelConfig], read: R, write: W) -> Vec<String>
+fn sync_models_with<R, W>(models: &mut [crate::core::prefs::ModelConfig], read: R, write: W) -> Vec<String>
 where
     R: Fn(&str) -> Result<Option<String>, String>,
     W: Fn(&str, &str) -> Result<(), String>,
@@ -568,7 +579,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prefs::ModelConfig;
+    use crate::core::prefs::ModelConfig;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

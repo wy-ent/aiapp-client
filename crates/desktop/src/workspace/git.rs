@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-use crate::prefs::Prefs;
+use crate::core::prefs::Prefs;
 
 /// Folders that never contain a project repository we care about.
 const SKIP_DIRS: [&str; 8] = [
@@ -165,6 +165,47 @@ pub fn discover_repos(root: &Path) -> Vec<RepoEntry> {
         }
     }
     repos
+}
+
+/// 仓库的当前分支名；detached HEAD 退回短 hash，读不到（不是仓库 / 没有提交）
+/// 就是空串。「打开子项目」弹窗里给每个仓库标一下，只跑一次 git。
+pub fn branch_name(repo: &Path) -> String {
+    let out = run_git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+    let name = out.trim();
+    if !name.is_empty() && name != "HEAD" {
+        return name.to_string();
+    }
+    run_git(repo, &["rev-parse", "--short", "HEAD"])
+        .map(|hash| hash.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// 本地分支名列表（当前分支排在最前面，其次是其它分支，按 git 的输出顺序）。
+/// 读不到（不是仓库 / git 报错）就是空列表 —— 状态栏的分支菜单里只列得出这些。
+pub fn list_branches(root: &Path) -> Vec<String> {
+    let Ok(out) = run_git(root, &["branch", "--format=%(refname:short)"]) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = out
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let current = branch_name(root);
+    if let Some(pos) = names.iter().position(|name| *name == current) {
+        names.remove(pos);
+        names.insert(0, current);
+    }
+    names
+}
+
+/// 切换分支（`git checkout <name>`）。工作区有冲突时 git 会拒绝，错误原样返回给
+/// 调用方提示，不改任何状态。
+pub fn switch_branch(root: &Path, name: &str) -> Result<String, String> {
+    if name.trim().is_empty() {
+        return Err(crate::ui::i18n::tr("分支名不能为空", "Branch name cannot be empty").to_string());
+    }
+    run_git(root, &["checkout", name])
 }
 
 /// Remember the repository the Git panel works on. `None` restores auto mode.
@@ -453,7 +494,7 @@ pub fn status(root: &Path) -> GitStatus {
     if repos.is_empty() && !is_repo_dir(root) {
         return GitStatus {
             error: Some(
-                crate::i18n::tr(
+                crate::ui::i18n::tr(
                     "当前工作区没有找到 Git 仓库（每个子文件夹可以是一个仓库）",
                     "No Git repository found in this workspace (each sub folder may be its own repository)",
                 )
@@ -507,6 +548,90 @@ pub fn diff(root: &Path, rel: &str, staged: bool) -> Result<String, String> {
 /// therefore the input of the pre-commit secret scan.
 pub fn staged_diff_all(root: &Path) -> String {
     run_git(root, &["diff", "--cached", "--no-color", "--no-ext-diff"]).unwrap_or_default()
+}
+
+/// `+ / -` line counts per path for the whole worktree (`staged == false`) or
+/// for the index (`staged == true`), from a **single** `git diff --numstat`
+/// process.
+///
+/// [`super::super::app::git::patches_from_status`] used to run one `git diff`
+/// per changed file (two when the worktree diff came back empty). A repo with
+/// 78 dirty files therefore spawned up to 156 git processes — about two
+/// seconds of blocked UI thread right at the end of every turn that wrote
+/// files. `--numstat` reports the same added / removed counts for every path
+/// in one process.
+///
+/// `--no-renames` keeps renames as plain delete + add paths so the keys match
+/// the paths `git status --porcelain` reports. Untracked files never appear in
+/// `git diff` output; the caller counts them with [`untracked_stats`].
+pub fn numstat(root: &Path, staged: bool) -> HashMap<String, DiffStats> {
+    let mut args = vec!["diff", "--numstat", "--no-renames", "--no-ext-diff"];
+    if staged {
+        args.push("--cached");
+    }
+    match run_git(root, &args) {
+        Ok(text) => parse_numstat(&text),
+        Err(_) => HashMap::new(),
+    }
+}
+
+/// Parse `git diff --numstat` output into per-path stats.
+///
+/// A line is `added\tremoved\tpath`. Binary files are printed as `-\t-\tpath`
+/// and skipped: their diff text has no `+` / `-` lines either, so
+/// [`diff_stats`] reported zero for them as well.
+pub fn parse_numstat(text: &str) -> HashMap<String, DiffStats> {
+    let mut stats = HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(added), Ok(removed)) = (
+            added.trim().parse::<usize>(),
+            removed.trim().parse::<usize>(),
+        ) else {
+            continue;
+        };
+        if added == 0 && removed == 0 {
+            continue;
+        }
+        let path = decode_git_path(path);
+        if path.is_empty() {
+            continue;
+        }
+        stats.insert(path, DiffStats { added, removed });
+    }
+    stats
+}
+
+/// `+ / -` counts of one untracked file: every line counts as added, the same
+/// numbers `diff` synthesises for it. The file is streamed instead of read
+/// into a `String`, so a large untracked file cannot balloon the heap.
+pub fn untracked_stats(root: &Path, rel: &str) -> Option<DiffStats> {
+    use std::io::BufRead;
+
+    let path = resolve_repo(root).join(rel);
+    let file = std::fs::File::open(&path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut reader = std::io::BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut lines = 0usize;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => lines += 1,
+            Err(_) => return None,
+        }
+    }
+    Some(DiffStats {
+        added: lines,
+        removed: 0,
+    })
 }
 
 pub fn diff_stats(text: &str) -> DiffStats {
@@ -591,6 +716,124 @@ pub fn unstage_all(root: &Path) -> Result<(), String> {
     }
 }
 
+/// What adding a path to `.gitignore` actually changed, so the Git panel can
+/// report it instead of a generic "done".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IgnoreOutcome {
+    /// The pattern that was appended (or that was already listed).
+    pub entry: String,
+    /// `.gitignore` did not list the path before.
+    pub added_entry: bool,
+    /// The path was in the index and got dropped from it: a `.gitignore` entry
+    /// never stops git from committing a file it already tracks.
+    pub untracked: bool,
+    /// The path was part of `HEAD`, so untracking it shows up as a deletion in
+    /// the next commit (the file itself stays on disk).
+    pub removed_from_repo: bool,
+}
+
+/// `.gitignore` pattern matching exactly `rel` (a repo-relative path as the
+/// change list shows it): anchored at the repository root, with every glob
+/// character escaped so a file literally called `a[1].txt` is matched by its
+/// own name only. A directory entry keeps its trailing `/`, which ignores the
+/// whole folder.
+pub fn gitignore_pattern(rel: &str) -> String {
+    let rel = rel.trim().trim_start_matches("./").trim_start_matches('/');
+    let mut out = String::from("/");
+    for ch in rel.chars() {
+        if matches!(ch, '*' | '?' | '[' | ']' | '\\' | '#' | '!') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Append `entry` to the text of a `.gitignore`, keeping the file newline
+/// terminated. Returns `None` when the entry is already listed (so no write is
+/// needed).
+pub fn append_gitignore_entry(existing: &str, entry: &str) -> Option<String> {
+    if existing.lines().any(|line| line.trim_end() == entry) {
+        return None;
+    }
+    let mut out = existing.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(entry);
+    out.push('\n');
+    Some(out)
+}
+
+fn index_has(root: &Path, rel: &str) -> bool {
+    run_git(root, &["ls-files", "--", rel])
+        .map(|text| !text.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn head_has(root: &Path, rel: &str) -> bool {
+    has_head(root)
+        && run_git(root, &["ls-tree", "-r", "--name-only", "HEAD", "--", rel])
+            .map(|text| !text.trim().is_empty())
+            .unwrap_or(false)
+}
+
+/// Add `rel` to the repository's `.gitignore` and drop it from the index when
+/// it was tracked, so it stops being offered for commit.
+pub fn ignore(root: &Path, rel: &str) -> Result<IgnoreOutcome, String> {
+    let rel = rel.trim().trim_start_matches("./").trim_start_matches('/');
+    if rel.is_empty() {
+        return Err(crate::ui::i18n::tr(
+            "无法忽略空路径",
+            "Cannot ignore an empty path",
+        )
+        .into());
+    }
+    let repo = resolve_repo(root);
+    let entry = gitignore_pattern(rel);
+    let file = repo.join(".gitignore");
+    let existing = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => {
+            return Err(crate::trf!(
+                "无法读取 .gitignore：{err}",
+                "Unable to read .gitignore: {err}"
+            ))
+        }
+    };
+    let added_entry = match append_gitignore_entry(&existing, &entry) {
+        Some(next) => {
+            std::fs::write(&file, next).map_err(|err| {
+                crate::trf!(
+                    "无法写入 .gitignore：{err}",
+                    "Unable to write .gitignore: {err}"
+                )
+            })?;
+            true
+        }
+        None => false,
+    };
+    let mut untracked = false;
+    let mut removed_from_repo = false;
+    if index_has(root, rel) {
+        // `-f` because the index copy may differ from the worktree file;
+        // `--cached` keeps the file itself on disk.
+        run_git(
+            root,
+            &["rm", "-q", "--cached", "-r", "-f", "--ignore-unmatch", "--", rel],
+        )?;
+        untracked = true;
+        removed_from_repo = head_has(root, rel);
+    }
+    Ok(IgnoreOutcome {
+        entry,
+        added_entry,
+        untracked,
+        removed_from_repo,
+    })
+}
+
 /// Commit with the configured author. Returns the new HEAD short hash.
 pub fn commit(root: &Path, message: &str, prefs: &Prefs) -> Result<String, String> {
     commit_checked(root, message, prefs, true)
@@ -606,7 +849,7 @@ pub fn commit_checked(
 ) -> Result<String, String> {
     let message = message.trim();
     if message.is_empty() {
-        return Err(crate::i18n::tr("请填写提交信息", "Please enter a commit message").into());
+        return Err(crate::ui::i18n::tr("请填写提交信息", "Please enter a commit message").into());
     }
     if check_secrets && prefs.check_secrets {
         let findings = secret_findings(&staged_diff_all(root));
@@ -693,7 +936,7 @@ pub fn version() -> String {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .map(|s| s.replace("git version ", "Git "))
-        .unwrap_or_else(|| crate::i18n::tr("Git 不可用", "Git unavailable").to_string())
+        .unwrap_or_else(|| crate::ui::i18n::tr("Git 不可用", "Git unavailable").to_string())
 }
 
 /// One suspicious added line found by the pre-commit secret scan.
@@ -801,7 +1044,7 @@ pub fn scan_secrets(diff_text: &str) -> Vec<String> {
 /// Error text for a blocked commit: names the kinds of secrets and up to three
 /// `file:line` places so the user knows what to remove.
 pub fn secret_block_message(findings: &[SecretFinding]) -> String {
-    let sep = if crate::i18n::is_en() { ", " } else { "、" };
+    let sep = if crate::ui::i18n::is_en() { ", " } else { "、" };
     let mut labels: Vec<&str> = Vec::new();
     for f in findings {
         if !labels.contains(&f.label.as_str()) {
@@ -875,7 +1118,7 @@ fn line_findings(line: &str) -> Vec<&'static str> {
     }
 
     if line.contains(BEGIN_MARK) && lower.contains(PRIVATE_KEY_WORD) {
-        add(&mut found, crate::i18n::tr("私钥", "private key"));
+        add(&mut found, crate::ui::i18n::tr("私钥", "private key"));
     }
     if has_known_token(line) {
         add(&mut found, "API Key / Token");
@@ -891,13 +1134,13 @@ fn line_findings(line: &str) -> Vec<&'static str> {
                 continue;
             };
             if looks_like_secret(&literal) {
-                add(&mut found, crate::i18n::tr(zh, en));
+                add(&mut found, crate::ui::i18n::tr(zh, en));
                 break;
             }
         }
     }
     if has_local_path(line) {
-        add(&mut found, crate::i18n::tr("本地路径", "local path"));
+        add(&mut found, crate::ui::i18n::tr("本地路径", "local path"));
     }
     found
 }
@@ -1132,6 +1375,47 @@ mod tests {
     }
 
     #[test]
+    fn lists_and_switches_local_branches() {
+        let root = temp_dir("branches");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+        };
+        if git(&["init", "-q"]).is_err() {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(root.join("tracked.txt"), "v1\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        git(&["branch", "feature/x"]);
+        set_active_repo(None);
+
+        let current = branch_name(&root);
+        let names = list_branches(&root);
+        // 当前分支排最前，其它本地分支跟着。
+        assert_eq!(names.first().map(String::as_str), Some(current.as_str()));
+        assert!(names.iter().any(|name| name == "feature/x"), "{names:?}");
+
+        switch_branch(&root, "feature/x").unwrap();
+        assert_eq!(branch_name(&root), "feature/x");
+        // 切回去之后列表头还是当前分支。
+        switch_branch(&root, &current).unwrap();
+        assert_eq!(branch_name(&root), current);
+
+        // 不存在的分支 / 空分支名：报错且分支不动。
+        assert!(switch_branch(&root, "no-such-branch").is_err());
+        assert!(switch_branch(&root, "  ").is_err());
+        assert_eq!(branch_name(&root), current);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn discovers_repos_in_subfolders() {
         let root = temp_dir("repos");
         std::fs::create_dir_all(root.join("alpha").join(".git")).unwrap();
@@ -1298,6 +1582,84 @@ mod tests {
     }
 
     #[test]
+    fn parses_numstat_output() {
+        // `added\tremoved\tpath`; binary entries (`-\t-`) and empty ones are
+        // dropped, quoted non-ASCII paths are decoded, and renames arrive as
+        // plain paths because `--no-renames` is passed to git.
+        let text = concat!(
+            "3\t1\tsrc/app.js\n",
+            "-\t-\tassets/logo.png\n",
+            "0\t0\tdocs/empty.md\n",
+            "5\t0\t\"src/\\351\\241\\265/a.vue\"\n",
+            "malformed line without tabs\n",
+        );
+        let stats = parse_numstat(text);
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats["src/app.js"], DiffStats { added: 3, removed: 1 });
+        assert_eq!(stats["src/页/a.vue"], DiffStats { added: 5, removed: 0 });
+        assert!(!stats.contains_key("assets/logo.png"));
+        assert!(!stats.contains_key("docs/empty.md"));
+    }
+
+    #[test]
+    fn numstat_matches_per_file_diffs() {
+        // End-to-end: the per-path counts must agree with what `diff_stats` on
+        // the per-file diff text reported, which is what the change summary
+        // used to compute (one git process per file).
+        let root = temp_dir("numstat");
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+        };
+        if run(&["init", "-q"]).is_err() {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "t"]);
+        std::fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(root.join("b.txt"), "keep\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "init"]);
+        // ac: worktree edit; b.txt: staged edit; c.txt: untracked.
+        std::fs::write(root.join("a.txt"), "one\nTWO\nthree\nfour\n").unwrap();
+        std::fs::write(root.join("b.txt"), "changed\n").unwrap();
+        run(&["add", "b.txt"]);
+        std::fs::write(root.join("c.txt"), "x\ny\n").unwrap();
+        set_active_repo(None);
+
+        let status = status(&root);
+        let unstaged = numstat(&root, false);
+        let staged = numstat(&root, true);
+        assert_eq!(unstaged.get("a.txt"), Some(&DiffStats { added: 2, removed: 1 }));
+        assert!(unstaged.get("b.txt").is_none(), "b.txt is staged, not dirty");
+        assert_eq!(staged.get("b.txt"), Some(&DiffStats { added: 1, removed: 1 }));
+        // Untracked files are in neither numstat run: the caller counts them.
+        assert!(unstaged.get("c.txt").is_none());
+        assert!(staged.get("c.txt").is_none());
+        assert_eq!(untracked_stats(&root, "c.txt"), Some(DiffStats { added: 2, removed: 0 }));
+        // Same numbers as the per-file path the old code took, for every file
+        // that has worktree changes or is untracked. For a staged-only file the
+        // old path fell into the untracked fallback of `diff` (it rendered the
+        // whole file as added lines), so its counts are compared against the
+        // staged diff instead — that mismatch is what the numstat path fixes.
+        for file in status.unstaged.iter() {
+            let stats = match unstaged.get(&file.path).copied() {
+                Some(stats) => stats,
+                None => untracked_stats(&root, &file.path).unwrap_or_default(),
+            };
+            let patch = diff(&root, &file.path, false).unwrap_or_default();
+            assert_eq!(stats, diff_stats(&patch), "counts differ for {}", file.path);
+        }
+        let patch = diff(&root, "b.txt", true).unwrap_or_default();
+        assert_eq!(staged.get("b.txt").copied().unwrap_or_default(), diff_stats(&patch));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn secret_scan_flags_passwords_and_local_paths() {
         let diff = "+const password = \"hunter2\";\n+const path = \"/Users/alice/dev\";\n+const ok = 1;\n"; // secret-scan-ignore
         let found = scan_secrets(diff);
@@ -1414,6 +1776,177 @@ mod tests {
         assert!(!hash.trim().is_empty());
         let clean = status(&root);
         assert_eq!(clean.changed_count(), 0, "{:?}", clean.error);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commits_only_the_files_ticked_in_the_change_list() {
+        // The checkboxes drive the index: ticking one of two changed files and
+        // committing must leave the other one out of the commit and still in
+        // the worktree, so a hand-picked selection is honoured.
+        let root = temp_dir("tickpick");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+        };
+        if git(&["init", "-q"]).is_err() {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.txt"), "one\n").unwrap();
+        std::fs::write(root.join("src/b.txt"), "one\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        set_active_repo(None);
+
+        std::fs::write(root.join("src/a.txt"), "two\n").unwrap();
+        std::fs::write(root.join("src/b.txt"), "two\n").unwrap();
+
+        // Tick only src/a.txt — what `git_toggle_file` does for one row.
+        stage(&root, &["src/a.txt".to_string()]).unwrap();
+        let after = status(&root);
+        let staged: Vec<&str> = after.staged.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(staged, vec!["src/a.txt"], "{:?}", after.error);
+
+        commit_checked(&root, "only a", &Prefs::default(), true).unwrap();
+
+        // The commit carries src/a.txt only ...
+        let out = git(&["show", "--name-only", "--pretty=format:", "HEAD"]).unwrap();
+        let files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.trim().to_string())
+            .collect();
+        assert_eq!(files, vec!["src/a.txt"], "{:?}", files);
+
+        // ... and src/b.txt is still an uncommitted change.
+        let rest = status(&root);
+        let unstaged: Vec<&str> = rest.unstaged.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(unstaged, vec!["src/b.txt"], "{:?}", rest.error);
+        assert!(rest.staged.is_empty(), "{:?}", rest.staged);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gitignore_patterns_escape_glob_characters() {
+        // Ordinary paths are anchored at the repository root.
+        assert_eq!(gitignore_pattern("src/app.js"), "/src/app.js");
+        assert_eq!(gitignore_pattern("./src/app.js"), "/src/app.js");
+        // A directory entry keeps its slash so the whole folder is ignored.
+        assert_eq!(gitignore_pattern("dist/"), "/dist/");
+        // Glob metacharacters are escaped: a file called `a[1].txt` must be
+        // matched by its own name, not act as a character class.
+        assert_eq!(gitignore_pattern("a[1].txt"), "/a\\[1\\].txt");
+        assert_eq!(gitignore_pattern("q?.md"), "/q\\?.md");
+        assert_eq!(gitignore_pattern("star*.txt"), "/star\\*.txt");
+        // Non-ASCII names (the octal-escaped paths the change list decodes)
+        // pass through untouched.
+        assert_eq!(gitignore_pattern("src/页面/列表.vue"), "/src/页面/列表.vue");
+    }
+
+    #[test]
+    fn gitignore_entry_is_appended_once_and_keeps_newlines() {
+        assert_eq!(
+            append_gitignore_entry("", "/a.log").as_deref(),
+            Some("/a.log\n")
+        );
+        assert_eq!(
+            append_gitignore_entry("node_modules\n", "/a.log").as_deref(),
+            Some("node_modules\n/a.log\n")
+        );
+        // An existing file without a trailing newline still gets a clean entry.
+        assert_eq!(
+            append_gitignore_entry("dist", "/a.log").as_deref(),
+            Some("dist\n/a.log\n")
+        );
+        // Already listed (trailing whitespace included) — nothing to write.
+        assert_eq!(append_gitignore_entry("dist\n/a.log\n", "/a.log"), None);
+        assert_eq!(append_gitignore_entry("/a.log   \n", "/a.log"), None);
+    }
+
+    #[test]
+    fn ignoring_a_file_writes_gitignore_and_untracks_it() {
+        let root = temp_dir("ignore");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+        };
+        if git(&["init", "-q"]).is_err() {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(root.join("tracked.txt"), "v1\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        set_active_repo(None);
+
+        // (a) Untracked file: the ignore entry alone hides it.
+        std::fs::write(root.join("debug.log"), "noise\n").unwrap();
+        let outcome = ignore(&root, "debug.log").unwrap();
+        assert_eq!(outcome.entry, "/debug.log");
+        assert!(outcome.added_entry);
+        assert!(!outcome.untracked);
+        assert!(!outcome.removed_from_repo);
+        assert_eq!(
+            std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+            "/debug.log\n"
+        );
+        let after = status(&root);
+        let listed: Vec<&str> = after.unstaged.iter().map(|f| f.path.as_str()).collect();
+        // debug.log is gone; only the new `.gitignore` itself is a change.
+        assert_eq!(listed, vec![".gitignore"], "{:?}", after.error);
+
+        // (b) Tracked file: an ignore entry never hides a tracked file, so it
+        // has to leave the index as well.
+        std::fs::write(root.join("tracked.txt"), "v2\n").unwrap();
+        let outcome = ignore(&root, "tracked.txt").unwrap();
+        assert!(outcome.added_entry);
+        assert!(outcome.untracked);
+        assert!(outcome.removed_from_repo);
+        assert_eq!(
+            std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+            "/debug.log\n/tracked.txt\n"
+        );
+        // The file stays on disk, it is only dropped from the index.
+        assert!(root.join("tracked.txt").exists());
+        let after = status(&root);
+        assert_eq!(
+            after.staged,
+            vec![GitFile {
+                path: "tracked.txt".into(),
+                status: 'D'
+            }],
+            "{:?}",
+            after.error
+        );
+
+        // Commit the new `.gitignore` together with the deletion: afterwards
+        // neither file is tracked any more and the worktree is clean, so
+        // neither can be committed again.
+        stage(&root, &[".gitignore".to_string()]).unwrap();
+        commit_checked(&root, "ignore noise", &Prefs::default(), true).unwrap();
+        let tracked = git(&["ls-files"]).unwrap();
+        let names: Vec<String> = String::from_utf8_lossy(&tracked.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .collect();
+        assert_eq!(names, vec![".gitignore"], "{:?}", names);
+        // The ignored files stayed on disk.
+        assert!(root.join("tracked.txt").exists());
+        assert!(root.join("debug.log").exists());
+        let clean = status(&root);
+        assert_eq!(clean.changed_count(), 0, "{:?} {:?}", clean.staged, clean.unstaged);
         let _ = std::fs::remove_dir_all(&root);
     }
 
