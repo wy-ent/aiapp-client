@@ -19,7 +19,7 @@ use crate::app::{
     NormalSettingsTab, RightDockTab, TeamReach, ToolTrace,
 };
 use crate::chat::{AgentRound, CapabilityKind, CaptureNotice, CaptureStatus, ToolKind};
-use crate::core::prefs::{LaunchOptions, Prefs, UiMode};
+use crate::core::prefs::{LaunchOptions, Prefs, ThemeMode, UiMode};
 
 fn ready<T: 'static>(task: Task<T>) -> T {
     let mut task = pin!(task);
@@ -67,6 +67,19 @@ pub fn run() {
     };
     let mut prefs = Prefs::default();
     prefs.mode = mode;
+    // `AIAPP_SNAPSHOT_THEME` 指定截图用的主题：light（默认）/ dark / deepblue /
+    // green / system。README 里的截图统一用 dark。
+    prefs.theme = match std::env::var("AIAPP_SNAPSHOT_THEME")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "dark" => ThemeMode::Dark,
+        "deepblue" | "deep-blue" | "deep_blue" => ThemeMode::DeepBlue,
+        "green" => ThemeMode::Green,
+        "system" => ThemeMode::System,
+        _ => ThemeMode::Light,
+    };
     let launch = LaunchOptions {
         show_mode_select: scenario == "mode-select",
         forced_mode: Some(mode),
@@ -603,6 +616,15 @@ pub fn run() {
                     state.project_menu_archived.insert(path);
                     cx.notify();
                 }
+                // 多项目 + 子项目：侧栏按项目分组列对话；多仓库工作区里的仓库挂在
+                // 总项目下当子项目（缩进一级、分支图标），当前停在子项目上（页头写成
+                // 「总项目 › 子项目」），工作区里还没打开的仓库给一个入口。
+                // 场景名以 normal 开头才会落在 AI 页（UiMode::Normal）：只有 AI 页的
+                // 左栏才是「项目分组 + 对话列表」，代码页左栏是文件树。
+                "normal-multi-project" => {
+                    state.dev_tab = DevTab::Workbench;
+                    seed_multi_project(state, window, cx);
+                }
                 "project-detail" => {
                     let path = state.active_project.clone();
                     state.open_project_detail(
@@ -807,6 +829,128 @@ impl App {
         self.team_login.user = Some(snapshot_user());
         self.team_login.context = Some(snapshot_context());
     }
+}
+
+/// 快照场景 `normal-multi-project`：在临时目录里摆一个多仓库工作区，按真实结构出
+/// 「多个顶层项目 + 一个总项目下的两个子项目 + 一个还没打开的仓库」。
+///
+/// 目录是真的（仓库扫描只认 `.git` 存不存在，见 `workspace::git::is_repo_dir`），
+/// 所以侧栏的「打开子项目」计数、子项目缩进、页头的「总项目 › 子项目」都是界面
+/// 自己算出来的，不是硬写的样子。
+fn seed_multi_project(state: &mut App, window: &mut Window, cx: &mut Context<App>) {
+    let now = crate::chat::now_ms();
+    let minute = 60_000u64;
+    let base = std::env::temp_dir().join("aiapp-snapshot-workspace");
+    // 上一次快照留下的目录要清掉：仓库扫描只认 `.git`，残一个旧的总项目 `.git`
+    // 会让它把总项目自己当成仓库，子项目就一个都扫不出来。
+    let _ = std::fs::remove_dir_all(&base);
+
+    let repo = |rel: &str| {
+        let dir = base.join(rel);
+        let _ = std::fs::create_dir_all(dir.join(".git"));
+        crate::chat::canonical_key(&dir)
+    };
+
+    let crm = {
+        // 总项目自己不是仓库：它是「多个仓库放在一个工作区里」的那个工作区，
+        // 仓库扫描才会往下找出 crm-web / crm-api / mobile-app。
+        let dir = base.join("crm-app");
+        let _ = std::fs::create_dir_all(&dir);
+        crate::chat::canonical_key(&dir)
+    };
+    let crm_web = repo("crm-app/crm-web");
+    let crm_api = repo("crm-app/crm-api");
+    // 这个仓库故意不打开：侧栏会给一个「打开子项目」入口，后面跟着还剩几个。
+    let _mobile = repo("crm-app/mobile-app");
+    let site = repo("company-site");
+    let expense = repo("expense-report");
+
+    // 启动时按默认示例工作目录建的那个项目不参与这张图（侧栏只留多项目工作区）。
+    let demo_key = crate::chat::canonical_key(&crate::workspace::default_workspace_dir());
+    state.chat.remove_project(&demo_key);
+    state.dev_notice = None;
+
+    let crm_index = state.chat.ensure_project(&crm, "crm-app", now - 40 * minute);
+    let web_index = state.chat.ensure_project(&crm_web, "crm-web", now - 30 * minute);
+    let api_index = state.chat.ensure_project(&crm_api, "crm-api", now - 25 * minute);
+    let site_index = state.chat.ensure_project(&site, "company-site", now - 20 * minute);
+    let expense_index = state.chat.ensure_project(&expense, "expense-report", now - 18 * minute);
+    state.chat.attach_sub_project(&crm, &crm_web);
+    state.chat.attach_sub_project(&crm, &crm_api);
+
+    seed_conversation(
+        &mut state.chat,
+        crm_index,
+        "报价单模板调整",
+        "报价单里加一栏含税总价，按税率自动算",
+        "已加「含税总价」一栏：按每行税率算出税额，合计跟着一起变。",
+        now - 5 * minute,
+    );
+    let web_conv = seed_conversation(
+        &mut state.chat,
+        web_index,
+        "客户列表加导出按钮",
+        "给客户列表加一个导出按钮，按成交金额倒序导出当前筛选结果",
+        "已加导出按钮：导出 CSV，按成交金额倒序，只导出当前筛选结果。",
+        now - 2 * minute,
+    );
+    seed_conversation(
+        &mut state.chat,
+        web_index,
+        "移动端表格横向滚动",
+        "手机上客户列表挤成一团，表格能不能横向滚动",
+        "表格外层加了横向滚动，窄屏下各列不再折行。",
+        now - 26 * minute,
+    );
+    seed_conversation(
+        &mut state.chat,
+        api_index,
+        "导出接口支持排序",
+        "导出接口加个排序参数，按成交金额倒序",
+        "接口加了 sort 参数：`?sort=amount:desc`，默认仍是创建时间倒序。",
+        now - 8 * minute,
+    );
+    seed_conversation(
+        &mut state.chat,
+        site_index,
+        "官网首页改版",
+        "首页首屏换成产品截图，联系方式放到底部",
+        "首屏换成产品截图，联系方式挪到页脚，顺带压缩了图片体积。",
+        now - 35 * minute,
+    );
+    seed_conversation(
+        &mut state.chat,
+        expense_index,
+        "报销单加附件上传",
+        "报销单支持上传发票照片，最多 5 张",
+        "报销单加了附件上传，最多 5 张，超出的会提示删掉几张。",
+        now - 50 * minute,
+    );
+
+    // 停在子项目的一条对话上：页头写成「crm-app › crm-web」，侧栏高亮挂在子项目里。
+    state.switch_to_project_key(&crm_web, window, cx);
+    state.chat.set_active_conversation(&web_conv);
+    state.refresh_repo_candidates(cx);
+    cx.notify();
+}
+
+/// 快照用：给某个项目塞一条一问一答的对话（时间戳自己给，用来排侧栏顺序）。
+fn seed_conversation(
+    chat: &mut crate::chat::ChatStore,
+    project_index: usize,
+    title: &str,
+    prompt: &str,
+    reply: &str,
+    at: u64,
+) -> String {
+    chat.create_conversation(
+        project_index,
+        title,
+        crate::chat::PermissionMode::default(),
+        crate::chat::ChatMode::default(),
+        vec![AiMessage::user(prompt), AiMessage::ai(reply)],
+        at,
+    )
 }
 
 /// 快照里的示例空间列表（`GET /api/context` 的结构）。

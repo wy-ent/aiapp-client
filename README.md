@@ -13,22 +13,35 @@
 
 ## Screenshots
 
-<table>
-  <tr>
-    <td width="50%"><img src="assets/screenshots/ai-home.png" alt="The AI page: just say what you want"><br><b>AI page</b> · just say what you want; projects and chats on the left</td>
-    <td width="50%"><img src="assets/screenshots/code-mode.png" alt="CODE mode: workbench and chat side by side"><br><b>CODE mode</b> · file tree, editor, terminals, chat docked on the right</td>
-  </tr>
-  <tr>
-    <td width="50%"><img src="assets/screenshots/ai-team.png" alt="AI team group chat"><br><b>AI team</b> · several members in one group, each with their own plan</td>
-    <td width="50%"><img src="assets/screenshots/team-market.png" alt="Team market"><br><b>Team market</b> · one-click install of apps inside the organisation</td>
-  </tr>
-  <tr>
-    <td width="50%"><img src="assets/screenshots/my-apps.png" alt="My apps"><br><b>My apps</b> · open, keep editing, export a backup</td>
-    <td width="50%"><img src="assets/screenshots/project-detail.png" alt="Project detail"><br><b>Project detail</b> · team, memory, requirements and artifacts on one page</td>
-  </tr>
-</table>
+<img src="assets/screenshots/ai-home.png" alt="The AI page: just say what you want">
 
-<sub>Screenshots are rendered offscreen by the desktop client itself (`AIAPP_SNAPSHOT_SCENARIO=<scenario> cargo run --features snapshot -- --snapshot`) — the real UI, not mockups.</sub>
+**AI page** · just say what you want; projects and chats on the left
+
+<img src="assets/screenshots/multi-project.png" alt="Multiple projects and sub-projects">
+
+**Multiple projects and sub-projects** · several repositories in one workspace, each repository opened as a sub-project under the main project with its own chats
+
+<img src="assets/screenshots/code-mode.png" alt="CODE mode: workbench and chat side by side">
+
+**CODE mode** · file tree, editor, terminals, chat docked on the right
+
+<img src="assets/screenshots/ai-team.png" alt="AI team group chat">
+
+**AI team** · several members in one group, each with their own plan
+
+<img src="assets/screenshots/team-market.png" alt="Team market">
+
+**Team market** · one-click install of apps inside the organisation
+
+<img src="assets/screenshots/my-apps.png" alt="My apps">
+
+**My apps** · open, keep editing, export a backup
+
+<img src="assets/screenshots/project-detail.png" alt="Project detail">
+
+**Project detail** · team, memory, requirements and artifacts on one page
+
+<sub>Screenshots are rendered offscreen by the desktop client itself, in the dark theme (`AIAPP_SNAPSHOT_THEME=dark AIAPP_SNAPSHOT_SCENARIO=<scenario> cargo run --features snapshot -- --snapshot`) — the real UI, not mockups.</sub>
 
 ---
 
