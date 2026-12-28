@@ -545,6 +545,23 @@ pub fn default_composer_rows() -> f32 {
     COMPOSER_ROWS_MIN as f32
 }
 
+/// 对话字号（px）：默认值与设置界面里的可调区间。默认 12 就是对话正文一直用的
+/// 字号，改它只缩放对话正文（markdown 块、用户气泡、思考面板、输入框），界面上的
+/// 标签 / 按钮 / 状态栏保持原样。
+pub const CHAT_FONT_SIZE_DEFAULT: f32 = 12.0;
+pub const CHAT_FONT_SIZE_MIN: f32 = 10.0;
+pub const CHAT_FONT_SIZE_MAX: f32 = 20.0;
+
+/// 把任意字号钳回可选区间；非数字（NaN / Infinity）落回默认值——渲染时拿它算尺寸，
+/// 不能让一个坏值算出 NaN 的字体大小。`Prefs::chat_font_size_clamped` 与
+/// [`crate::ui::set_chat_font_size`] 共用这一份规则。
+pub fn clamp_chat_font_size(size: f32) -> f32 {
+    if !size.is_finite() {
+        return CHAT_FONT_SIZE_DEFAULT;
+    }
+    size.clamp(CHAT_FONT_SIZE_MIN, CHAT_FONT_SIZE_MAX)
+}
+
 /// 聊天列表每个项目最多保留的对话条数：默认值与设置界面里的可调区间。
 /// 超过这个条数时更早的对话会被丢弃（项目和工作目录里的文件不受影响）。
 pub const CHAT_HISTORY_LIMIT_DEFAULT: usize = 50;
@@ -565,6 +582,161 @@ pub struct ConnectorLink {
 pub const AGENT_HUES: [u32; 6] = [
     0x2563EB, 0x10B981, 0x7C3AED, 0xF59E0B, 0xEF4444, 0x64748B,
 ];
+
+/// 一个常用外部 CLI 智能体的预设：设置 → 智能体 页顶部「常用外部智能体」那一排。
+///
+/// 预设不进 `prefs.json`，只是「添加」时用的模板：选一个就把参数填好的 CLI 档案写进
+/// `prefs.agents`，之后它就是一份普通的档案，名字、参数、工作目录都可以继续改。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentPreset {
+    /// 预设的稳定标识。
+    pub id: &'static str,
+    /// 档案的默认名字（产品名，不翻译）。
+    pub name: &'static str,
+    /// 档案的默认标识色（[`AGENT_HUES`] 里的色值）。
+    pub hue: u32,
+    /// 简介（中文 / 英文）。
+    desc: (&'static str, &'static str),
+    /// 可执行文件名：在 PATH 里找的就是它。
+    pub program: &'static str,
+    /// 参数行；写 `{prompt}` 时替换成这条消息（见 [`crate::agent::cli`]）。
+    pub args: &'static str,
+    /// 本机没找到可执行文件时给的安装命令提示（中文 / 英文）。
+    install: (&'static str, &'static str),
+}
+
+/// 内置的常用外部 CLI 预设（顺序就是设置页里的展示顺序）。
+pub const AGENT_PRESETS: [AgentPreset; 6] = [
+    AgentPreset {
+        id: "codex",
+        name: "Codex",
+        hue: 0x2563EB,
+        desc: (
+            "OpenAI 官方编码智能体，擅长重构、修 bug 与补测试",
+            "OpenAI's coding agent: refactors, bug fixes and tests",
+        ),
+        program: "codex",
+        // codex 0.1xx 之后删掉了 `--full-auto`（新版直接以退出码 2 报
+        // 「unexpected argument '--full-auto'」），换成等价的沙箱开关；
+        // `exec` 还要求工作区在 git 仓库里（否则退出码 1 报
+        // 「Not inside a trusted directory」），补上 `--skip-git-repo-check`。
+        args: "exec --skip-git-repo-check -s workspace-write {prompt}",
+        install: (
+            "npm i -g @openai/codex",
+            "npm i -g @openai/codex",
+        ),
+    },
+    AgentPreset {
+        id: "claude-code",
+        name: "Claude Code",
+        hue: 0xF59E0B,
+        desc: (
+            "Anthropic 的命令行编码智能体，能读改整个仓库",
+            "Anthropic's command-line coding agent for whole repos",
+        ),
+        program: "claude",
+        args: "-p {prompt}",
+        install: (
+            "npm i -g @anthropic-ai/claude-code",
+            "npm i -g @anthropic-ai/claude-code",
+        ),
+    },
+    AgentPreset {
+        id: "gemini-cli",
+        name: "Gemini CLI",
+        hue: 0x7C3AED,
+        desc: (
+            "Google 的命令行智能体，自带大上下文与联网检索",
+            "Google's command-line agent with a large context window",
+        ),
+        program: "gemini",
+        args: "-p {prompt}",
+        install: (
+            "npm i -g @google/gemini-cli",
+            "npm i -g @google/gemini-cli",
+        ),
+    },
+    AgentPreset {
+        id: "cursor-cli",
+        name: "Cursor CLI",
+        hue: 0x64748B,
+        desc: (
+            "Cursor 的命令行智能体，终端里直接用它的编辑能力",
+            "Cursor's command-line agent, its editing in the terminal",
+        ),
+        program: "cursor-agent",
+        args: "-p {prompt} --force",
+        install: (
+            "curl https://cursor.com/install -fsS | bash",
+            "curl https://cursor.com/install -fsS | bash",
+        ),
+    },
+    AgentPreset {
+        id: "aider",
+        name: "Aider",
+        hue: 0x10B981,
+        desc: (
+            "开源终端编码助手，擅长按文件改代码并提交",
+            "Open-source terminal coding assistant that edits files and commits",
+        ),
+        program: "aider",
+        args: "--message {prompt} --yes",
+        install: (
+            "python3 -m pip install aider-chat",
+            "python3 -m pip install aider-chat",
+        ),
+    },
+    AgentPreset {
+        id: "qwen-code",
+        name: "Qwen Code",
+        hue: 0xEF4444,
+        desc: (
+            "通义千问的命令行编码智能体",
+            "Qwen's command-line coding agent",
+        ),
+        program: "qwen",
+        args: "-p {prompt}",
+        install: (
+            "npm i -g @qwen-code/qwen-code",
+            "npm i -g @qwen-code/qwen-code",
+        ),
+    },
+];
+
+impl AgentPreset {
+    pub fn desc(self) -> &'static str {
+        crate::ui::i18n::tr(self.desc.0, self.desc.1)
+    }
+
+    /// 本机找不到可执行文件时显示的安装命令提示。
+    pub fn install_hint(self) -> &'static str {
+        crate::ui::i18n::tr(self.install.0, self.install.1)
+    }
+
+    /// 按这个预设拼出一份新的外部 CLI 档案（`id` 由调用方用
+    /// [`Prefs::fresh_agent_id`] 起）。
+    pub fn profile(self, id: String) -> AgentProfile {
+        AgentProfile {
+            id,
+            name: self.name.to_string(),
+            hue: self.hue,
+            desc: self.desc().to_string(),
+            kind: AgentKind::Cli,
+            cli: CliConfig {
+                program: self.program.to_string(),
+                args: self.args.to_string(),
+                ..CliConfig::default()
+            },
+            ..AgentProfile::default()
+        }
+    }
+
+    /// 这份档案是不是就是这个预设加进来的：按运行方式与可执行文件对上
+    /// （用户改了可执行文件就不算，可以再按预设添加一份）。
+    pub fn matches(self, agent: &AgentProfile) -> bool {
+        agent.kind == AgentKind::Cli && agent.program() == self.program
+    }
+}
 
 /// 智能体怎么跑：内置的模型循环，或本机的一个外部 CLI（Codex、Claude Code…）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -704,8 +876,14 @@ pub struct Prefs {
     pub default_branch: String,
     pub check_secrets: bool,
     pub pull_rebase: bool,
+    /// 本应用自己改过的文件（AI 写文件、编辑器保存）自动加入暂存区（`git add`），
+    /// 本地与远程工作区都生效：Git 面板里直接就能提交，不用先点「暂存」。
+    pub auto_stage_ai: bool,
     pub auto_save: bool,
     pub code_font_size: f32,
+    /// 对话界面的字号（px）：正文（markdown 块、用户气泡、思考面板、输入框）都按它
+    /// 排。老数据缺字段 = [`CHAT_FONT_SIZE_DEFAULT`]。
+    pub chat_font_size: f32,
     pub terminal_line_height: f32,
     /// 开发者模式左侧栏（聊天列表 / 文件树）宽度，可拖动调整。
     pub dev_sidebar_width: f32,
@@ -728,10 +906,32 @@ pub struct Prefs {
     /// 下限是窗口最小尺寸 1040×680）。
     pub window_w: f32,
     pub window_h: f32,
+    /// 主窗口左上角：拖窗口改位置后写回，重启按这个位置开窗。`None` = 还没记过，
+    /// 开窗用默认的 (70, 50)。坐标相对窗口所在的那块屏幕（x 向右、y 向下），与
+    /// `Window::bounds().origin` 一致。
+    pub window_x: Option<f32>,
+    pub window_y: Option<f32>,
+    /// 主窗口所在屏幕的标识（显示器 uuid）：重启时那块屏还在就开回它上面，
+    /// 拔掉了就落回主屏。
+    pub window_display: Option<String>,
+    /// 退出时主窗口是不是最大化 / 占满整屏：是的话重启按最大化打开，`window_x/y/w/h`
+    /// 留的是取消最大化后还原回来的位置与尺寸（最大化时窗口占满屏幕，那不是它自己的
+    /// 位置，不能当成普通位置记）。
+    pub window_maximized: bool,
     pub shell: String,
     pub show_indent: bool,
-    /// 语言服务（LSP）：编辑器底部那条「语言服务」条的开关。默认开。
-    pub lsp_enabled: bool,
+    /// 语言服务（LSP）：在详情面板里被关掉的 server（按 id）。默认全开——进 IDE
+    /// 模式时只拉起没被关掉的那几门，退出 IDE 全部停掉。
+    pub lsp_disabled: Vec<String>,
+    /// 语言服务（LSP）：进入 IDE 模式时自动启动开着的那几门，退出 IDE 全部停止。
+    /// 默认开；关掉后进 IDE 不自动起，得在详情面板里点开关 / 「全部重启」手动起。
+    pub lsp_auto_start: bool,
+    /// 轻量模式：不启动任何语言服务，并暂停 Git / 文件树的后台自动刷新与可运行目标
+    /// 的自动扫描（都改成手动刷新）。默认关。
+    pub light_mode: bool,
+    /// 调试模式：开启后预览面板工具栏与界面顶栏都显示「选择元素」按钮（点一下把
+    /// 元素发给对话）。与构建类型无关——正式版里打开它按钮也会出现。默认关。
+    pub debug_mode: bool,
     pub last_workspace: Option<String>,
     pub hosts: Vec<HostConfig>,
     #[serde(default = "default_models")]
@@ -750,9 +950,6 @@ pub struct Prefs {
     pub task_done_sound: bool,
     /// 任务（一个对话回合）结束时发系统通知。
     pub task_done_notification: bool,
-    /// 快捷运行：运行输出里识别到本地地址（http://localhost:…) 时，自动在右侧浏览器
-    /// 面板打开预览。面板底部的开关写这里。
-    pub run_auto_open_preview: bool,
     /// 快捷运行：Node / Vue 项目用 npm 还是 pnpm（只显示这一种命令）。面板底部的切换写这里。
     pub run_node_package_manager: NodePackageManager,
     /// 快捷运行：Rust 目标用 dev 还是 release 构建。面板左上角的下拉写这里。
@@ -767,6 +964,32 @@ pub struct Prefs {
     /// [`crate::app::builtin_agent`] 给），老数据缺字段 = 一个自定义档案都没有。
     #[serde(default)]
     pub agents: Vec<AgentProfile>,
+    /// 最近打开的文件（完整路径，新的在前，最多 [`MAX_RECENT_FILES`] 条）。菜单「最近打开」
+    /// 读的就是这份列表；老数据缺字段 = 一条都没有。
+    #[serde(default)]
+    pub recent_files: Vec<String>,
+    /// 「始终拒绝高危命令」：权限确认卡片上选过「拒绝 · 始终」后置上，之后所有对话里
+    /// 自动编辑模式下本该弹卡片的高危命令直接拒绝、不再询问。把某个对话的权限切到
+    /// 「完全访问」或重新选「始终允许 · 始终」时清掉。老数据缺字段按 `false` 处理。
+    #[serde(default)]
+    pub deny_high_risk_commands: bool,
+}
+
+/// 「最近打开」最多记几条：菜单里再多就翻不动了。
+pub const MAX_RECENT_FILES: usize = 8;
+
+/// 记一条最近打开的文件：新的排最前、同一路径去重、超过上限从末尾裁掉。
+/// 返回 `true` 表示列表真的变了（调用方据此决定要不要落盘）。
+pub fn note_recent_file(recent: &mut Vec<String>, path: &str) -> bool {
+    let path = path.trim();
+    if path.is_empty() {
+        return false;
+    }
+    let before = recent.clone();
+    recent.retain(|item| item != path);
+    recent.insert(0, path.to_string());
+    recent.truncate(MAX_RECENT_FILES);
+    *recent != before
 }
 
 impl Default for Prefs {
@@ -784,8 +1007,10 @@ impl Default for Prefs {
             default_branch: "main".to_string(),
             check_secrets: true,
             pull_rebase: true,
+            auto_stage_ai: true,
             auto_save: true,
             code_font_size: 13.0,
+            chat_font_size: CHAT_FONT_SIZE_DEFAULT,
             terminal_line_height: 1.5,
             dev_sidebar_width: 288.0,
             normal_sidebar_width: 236.0,
@@ -797,9 +1022,16 @@ impl Default for Prefs {
             preview_window_h: 720.0,
             window_w: 1320.0,
             window_h: 860.0,
+            window_x: None,
+            window_y: None,
+            window_display: None,
+            window_maximized: false,
             shell: "跟随系统".to_string(),
             show_indent: true,
-            lsp_enabled: true,
+            lsp_disabled: Vec::new(),
+            lsp_auto_start: true,
+            light_mode: false,
+            debug_mode: false,
             last_workspace: None,
             hosts: Vec::new(),
             models: default_models(),
@@ -810,12 +1042,13 @@ impl Default for Prefs {
             chat_history_limit: CHAT_HISTORY_LIMIT_DEFAULT,
             task_done_sound: true,
             task_done_notification: true,
-            run_auto_open_preview: true,
             run_node_package_manager: NodePackageManager::default(),
             run_cargo_profile: CargoProfile::default(),
             chat_composer_rows: default_composer_rows(),
             connector_links: Vec::new(),
             agents: Vec::new(),
+            recent_files: Vec::new(),
+            deny_high_risk_commands: false,
         }
     }
 }
@@ -873,6 +1106,20 @@ impl Prefs {
         removed
     }
 
+    /// 把老版本写进配置的 CLI 参数改成现在还能跑的样子（读配置时调用，幂等）。
+    ///
+    /// 都是 codex 参数行上的补丁（见 [`normalize_codex_args`]）：旧预设写进
+    /// `prefs.json` 的 `--full-auto` 新版已经不认、`exec` 还要求工作区在
+    /// git 仓库里。用户自己改过的其它参数（比如 `--json`、`{prompt}`）原样留着。
+    fn migrate_legacy_cli_args(&mut self) {
+        for agent in &mut self.agents {
+            if agent.kind != AgentKind::Cli || !is_codex_program(agent.program()) {
+                continue;
+            }
+            agent.cli.args = normalize_codex_args(&agent.cli.args);
+        }
+    }
+
     /// 一个智能体档案（按 id 查）；内置的通用助手不在 `agents` 里，查不到就是 `None`。
     pub fn agent(&self, id: &str) -> Option<&AgentProfile> {
         let id = id.trim();
@@ -919,6 +1166,30 @@ impl Prefs {
         } else {
             self.hosts.push(host);
         }
+    }
+
+    /// 保存一台**已保存主机**的编辑：按 `original`（编辑前的主机名）找到那一条，
+    /// 原位置换成 `host`——连接名称改了也只是改名，不会多出一条。
+    ///
+    /// 新名字已经属于另一台主机时什么都不动，返回 `false`（调用方提示重名）；
+    /// 原来那条已经不在了（编辑期间被删掉）时退回 [`Prefs::upsert_host`]。
+    pub fn replace_host(&mut self, original: &str, host: HostConfig) -> bool {
+        let Some(index) = self.hosts.iter().position(|h| h.name == original) else {
+            self.upsert_host(host);
+            return true;
+        };
+        if host.name != original && self.hosts.iter().any(|h| h.name == host.name) {
+            return false;
+        }
+        self.hosts[index] = host;
+        true
+    }
+
+    /// 删掉一台保存的主机；返回它是不是真的存在过。
+    pub fn remove_host(&mut self, name: &str) -> bool {
+        let before = self.hosts.len();
+        self.hosts.retain(|host| host.name != name);
+        self.hosts.len() != before
     }
 
     pub fn upsert_model(&mut self, model: ModelConfig) {
@@ -978,6 +1249,11 @@ impl Prefs {
             .round()
             .clamp(COMPOSER_ROWS_MIN as f32, COMPOSER_ROWS_MAX as f32) as usize
     }
+
+    /// 生效的对话字号，钳回可选区间（`prefs.json` 被手改过也不会越界；非数字按默认值）。
+    pub fn chat_font_size_clamped(&self) -> f32 {
+        clamp_chat_font_size(self.chat_font_size)
+    }
 }
 
 /// Command line switches.
@@ -992,6 +1268,10 @@ pub struct LaunchOptions {
     /// Load persisted API keys from the credential store on startup. Snapshot
     /// rendering disables this to stay deterministic with default prefs.
     pub load_credentials: bool,
+    /// 其余位置参数：**要打开的文件 / 文件夹**。命令行直接给路径、把文件拖到
+    /// `aiapp-desktop.exe`（或其快捷方式）上、系统的「打开方式」都是把路径塞进 argv，
+    /// 所以这一条同时就是 Windows 那边的「拖到图标上打开」。
+    pub open_paths: Vec<PathBuf>,
 }
 
 impl Default for LaunchOptions {
@@ -1001,6 +1281,7 @@ impl Default for LaunchOptions {
             forced_mode: None,
             workspace: None,
             load_credentials: true,
+            open_paths: Vec::new(),
         }
     }
 }
@@ -1016,7 +1297,9 @@ impl LaunchOptions {
             .into_iter()
             .map(|a| a.as_ref().to_string())
             .collect();
-        let mut index = 0;
+        // `args[0]` 是程序自己（`aiapp-desktop`）：从第一个参数开始看，别把它当成
+        // 「要打开的文件」。
+        let mut index = 1;
         while index < args.len() {
             let arg = &args[index];
             match arg.as_str() {
@@ -1044,6 +1327,11 @@ impl LaunchOptions {
                         }
                     } else if let Some(value) = other.strip_prefix("--workspace=") {
                         options.workspace = Some(PathBuf::from(value));
+                    } else if !other.starts_with('-') {
+                        // 位置参数 = 要打开的文件 / 文件夹（拖动到图标上、系统的
+                        // 「打开方式」都是这样把路径交给进程的）。开关在前、路径在后，
+                        // 不认识 `-` 开头的参数就忽略，别把开关当路径。
+                        options.open_paths.push(PathBuf::from(other));
                     }
                 }
             }
@@ -1156,13 +1444,68 @@ pub fn prefs_path() -> PathBuf {
     config_dir().join("prefs.json")
 }
 
+/// 这个可执行文件是不是 codex：按文件名认，`codex`、`/opt/homebrew/bin/codex`、
+/// Windows 下的 `codex.exe` 都算。
+fn is_codex_program(program: &str) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    name.eq_ignore_ascii_case("codex")
+}
+
+/// 把 codex 参数行补成当前版本还能跑的样子（幂等），两类补丁：
+///
+/// * 带 `--full-auto` 时换成等价的 `-s workspace-write`（新版 codex 删掉了这个
+///   开关，传进去会以退出码 2 报 `unexpected argument '--full-auto'`）；
+/// * 参数行以 `exec` 开头且没有 `--skip-git-repo-check` 时补上它（工作区不在 git
+///   仓库里时 `exec` 会以退出码 1 报 `Not inside a trusted directory and
+///   --skip-git-repo-check was not specified`）。
+///
+/// 其余参数原样保留；参数行本来就不用改时逐字返回原文，免得动用户手写的引号。
+fn normalize_codex_args(args: &str) -> String {
+    let original = crate::agent::cli::split_args(args);
+    let mut tokens: Vec<String> = original
+        .iter()
+        .flat_map(|token| match token.as_str() {
+            "--full-auto" => vec!["-s".to_string(), "workspace-write".to_string()],
+            _ => vec![token.clone()],
+        })
+        .collect();
+    // `--skip-git-repo-check` 是 `exec` 子命令的开关（`exec resume` 也认），
+    // 紧跟在 `exec` 后面，不插到 `{prompt}` 之后。
+    if tokens.first().map(String::as_str) == Some("exec")
+        && !tokens.iter().any(|token| token == "--skip-git-repo-check")
+    {
+        tokens.insert(1, "--skip-git-repo-check".to_string());
+    }
+    if tokens == original {
+        return args.to_string();
+    }
+    tokens
+        .iter()
+        .map(|token| quote_arg(token))
+        .collect::<Vec<String>>()
+        .join(" ")
+}
+
+/// 拆开的单个参数拼回参数行：含空白或引号的用双引号括起来。
+fn quote_arg(token: &str) -> String {
+    if token.is_empty() || token.chars().any(|ch| ch.is_whitespace() || ch == '"') {
+        format!("\"{}\"", token.replace('"', "\\\""))
+    } else {
+        token.to_string()
+    }
+}
+
 pub fn load_prefs_from(path: &Path) -> Prefs {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(_) => return Prefs::default(),
     };
     match serde_json::from_str::<Prefs>(&text) {
-        Ok(prefs) => prefs,
+        Ok(mut prefs) => {
+            prefs.migrate_legacy_cli_args();
+            prefs
+        }
         Err(err) => {
             // Never drop a user's configuration silently: an unreadable file is
             // copied aside before the caller can overwrite it with defaults.
@@ -1266,6 +1609,56 @@ mod tests {
     }
 
     #[test]
+    fn positional_args_are_files_to_open() {
+        // 拖动到图标上 / 系统的「打开方式」都是把路径塞进 argv；开关仍照旧解析，
+        // `-` 开头的不认识开关不会被当成路径。
+        let options = LaunchOptions::parse([
+            "aiapp-desktop",
+            "/tmp/报价单.md",
+            "--mode=developer",
+            "--weird-flag",
+            "/tmp/notes",
+        ]);
+        assert_eq!(
+            options.open_paths,
+            vec![PathBuf::from("/tmp/报价单.md"), PathBuf::from("/tmp/notes")]
+        );
+        assert_eq!(options.forced_mode, Some(UiMode::Developer));
+        assert!(options.open_paths.iter().all(|p| p.is_absolute()));
+        // 只有开关时没有要打开的文件。
+        assert!(LaunchOptions::parse(["aiapp-desktop", "--mode=dev"]).open_paths.is_empty());
+    }
+
+    #[test]
+    fn recent_files_are_deduped_capped_and_newest_first() {
+        let mut recent = Vec::new();
+        assert!(note_recent_file(&mut recent, "/tmp/a.md"));
+        assert!(!note_recent_file(&mut recent, "/tmp/a.md"));
+        assert!(note_recent_file(&mut recent, "/tmp/b.md"));
+        assert_eq!(recent, vec!["/tmp/b.md".to_string(), "/tmp/a.md".to_string()]);
+
+        // 再次打开老条目：提到最前，不留重复。
+        assert!(note_recent_file(&mut recent, "/tmp/a.md"));
+        assert_eq!(recent, vec!["/tmp/a.md".to_string(), "/tmp/b.md".to_string()]);
+
+        // 超过上限从末尾裁掉。
+        for i in 0..12 {
+            note_recent_file(&mut recent, &format!("/tmp/{i}.md"));
+        }
+        assert_eq!(recent.len(), MAX_RECENT_FILES);
+        assert_eq!(recent[0], "/tmp/11.md");
+        // 空路径不记账。
+        assert!(!note_recent_file(&mut recent, "   "));
+    }
+
+    #[test]
+    fn recent_files_default_to_empty_for_old_prefs() {
+        // 老 prefs.json 没有 recent_files 字段：缺字段 = 一条都没有，不是解析失败。
+        let prefs: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(prefs.recent_files.is_empty());
+    }
+
+    #[test]
     fn ai_team_mode_is_a_third_interface_mode() {
         // Third mode sits beside Normal / Developer and is selectable from the
         // command line with any of the spellings below.
@@ -1332,6 +1725,43 @@ mod tests {
         assert_eq!(HostConfig::parse_port(""), None);
         assert_eq!(HostConfig::parse_port("0"), None);
         assert_eq!(HostConfig::parse_port("70000"), None);
+    }
+
+    #[test]
+    fn replace_host_renames_in_place_and_never_adds_a_row() {
+        let mut prefs = Prefs::default();
+        let host = |name: &str, addr: &str| HostConfig {
+            name: name.into(),
+            host: addr.into(),
+            ..Default::default()
+        };
+        prefs.upsert_host(host("dev-box", "10.12.0.8"));
+        prefs.upsert_host(host("other-box", "10.12.0.9"));
+
+        // 编辑已保存的主机：改地址也只是改这一条。
+        assert!(prefs.replace_host("dev-box", host("dev-box", "10.12.0.10")));
+        assert_eq!(prefs.hosts.len(), 2);
+        assert_eq!(prefs.hosts[0].host, "10.12.0.10");
+
+        // 改连接名称：就地改名，不多出一条。
+        assert!(prefs.replace_host("dev-box", host("prod-box", "10.12.0.10")));
+        assert_eq!(prefs.hosts.len(), 2);
+        assert_eq!(prefs.hosts[0].name, "prod-box");
+        assert!(prefs.hosts.iter().all(|h| h.name != "dev-box"));
+
+        // 新名字已经被另一台主机占用：拒绝，什么都不动。
+        assert!(!prefs.replace_host("prod-box", host("other-box", "10.12.0.10")));
+        assert_eq!(prefs.hosts.len(), 2);
+        assert_eq!(prefs.hosts[0].name, "prod-box");
+
+        // 原来那条已经不在了（编辑期间被删掉）：按新增落地，不丢用户输入。
+        assert!(prefs.replace_host("gone-box", host("fresh-box", "10.12.0.11")));
+        assert_eq!(prefs.hosts.len(), 3);
+        assert!(prefs.hosts.iter().any(|h| h.name == "fresh-box"));
+
+        assert!(prefs.remove_host("fresh-box"));
+        assert_eq!(prefs.hosts.len(), 2);
+        assert!(!prefs.remove_host("fresh-box"));
     }
 
     #[test]
@@ -1512,7 +1942,7 @@ mod tests {
             kind: AgentKind::Cli,
             cli: CliConfig {
                 program: "codex".into(),
-                args: "exec --json --full-auto".into(),
+                args: "exec --json -s workspace-write".into(),
                 env: vec!["OPENAI_API_KEY=sk-test".into()],
                 timeout_secs: 600,
                 remember_session: true,
@@ -1539,6 +1969,102 @@ mod tests {
         // 新 id 不会撞上已有档案。
         let fresh = loaded.fresh_agent_id();
         assert!(loaded.agent(&fresh).is_none());
+    }
+
+    #[test]
+    fn agent_presets_build_cli_profiles() {
+        let mut prefs = Prefs::default();
+        let codex = AGENT_PRESETS[0];
+        assert_eq!(codex.id, "codex");
+        let profile = codex.profile(prefs.fresh_agent_id());
+        assert_eq!(profile.kind, AgentKind::Cli);
+        assert_eq!(profile.name, "Codex");
+        assert_eq!(profile.program(), "codex");
+        assert_eq!(
+            profile.cli.args,
+            "exec --skip-git-repo-check -s workspace-write {prompt}"
+        );
+        assert!(profile.cli.remember_session);
+        // 加进去之后能被同一个预设认出来，不会被再添加一份。
+        assert!(codex.matches(&profile));
+        assert!(!AGENT_PRESETS[1].matches(&profile));
+        // 换了可执行文件的档案不再算这个预设的。
+        let mut edited = profile.clone();
+        edited.cli.program = "/opt/homebrew/bin/codex".into();
+        assert!(!codex.matches(&edited));
+        prefs.upsert_agent(profile);
+        assert_eq!(prefs.agents.len(), 1);
+    }
+
+    #[test]
+    fn migrates_legacy_codex_args() {
+        // 旧预设写进 prefs.json 的 `--full-auto`（新版 codex 已经不认了）：读配置时
+        // 换成等价的 `-s workspace-write`；`exec` 还要求工作区在 git 仓库里，补上
+        // `--skip-git-repo-check`。其余参数原样留着。
+        let legacy = r#"{"agents":[
+            {"id":"codex","kind":"cli","cli":{"program":"codex","args":"exec --full-auto {prompt}"}},
+            {"id":"codex-path","kind":"cli","cli":{"program":"/opt/homebrew/bin/codex","args":"exec --json --full-auto -c \"model=o3 mini\""}},
+            {"id":"codex-no-exec","kind":"cli","cli":{"program":"codex","args":"-s workspace-write {prompt}"}},
+            {"id":"claude","kind":"cli","cli":{"program":"claude","args":"-p {prompt} --full-auto"}}
+        ]}"#;
+        let dir = std::env::temp_dir().join(format!(
+            "aiapp-prefs-codex-migrate-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.json");
+        fs::write(&path, legacy).unwrap();
+        let mut prefs = load_prefs_from(&path);
+        assert_eq!(
+            prefs.agent("codex").unwrap().cli.args,
+            "exec --skip-git-repo-check -s workspace-write {prompt}"
+        );
+        assert_eq!(
+            prefs.agent("codex-path").unwrap().cli.args,
+            "exec --skip-git-repo-check --json -s workspace-write -c \"model=o3 mini\""
+        );
+        // 参数行不是以 `exec` 开头的 codex 档案不补 `exec` 专用开关。
+        assert_eq!(
+            prefs.agent("codex-no-exec").unwrap().cli.args,
+            "-s workspace-write {prompt}"
+        );
+        // 不是 codex 的档案不动。
+        assert_eq!(
+            prefs.agent("claude").unwrap().cli.args,
+            "-p {prompt} --full-auto"
+        );
+        // 再迁一次不变（幂等，不重复插开关、不打乱顺序）。
+        prefs.migrate_legacy_cli_args();
+        assert_eq!(
+            prefs.agent("codex").unwrap().cli.args,
+            "exec --skip-git-repo-check -s workspace-write {prompt}"
+        );
+        assert_eq!(
+            prefs.agent("codex-path").unwrap().cli.args,
+            "exec --skip-git-repo-check --json -s workspace-write -c \"model=o3 mini\""
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn normalize_codex_args_keeps_untouched_lines() {
+        // 已经能跑的参数行逐字返回，用户手写的引号风格不动。
+        for args in [
+            "exec --skip-git-repo-check -s workspace-write {prompt}",
+            "exec --json --skip-git-repo-check -c 'model=o3 mini' {prompt}",
+            "-s workspace-write {prompt}",
+        ] {
+            assert_eq!(normalize_codex_args(args), args);
+        }
+        // `exec resume` 也是 exec 子命令，开关跟在 `exec` 后面（resume 也认）。
+        assert_eq!(
+            normalize_codex_args("exec resume --last {prompt}"),
+            "exec --skip-git-repo-check resume --last {prompt}"
+        );
     }
 
     #[test]
@@ -1621,6 +2147,49 @@ mod tests {
         assert!(loaded.preview_detached);
         assert_eq!(loaded.preview_window_w, 1200.0);
         assert_eq!(loaded.preview_window_h, 820.0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn window_position_defaults_to_unset_and_roundtrips() {
+        let defaults = Prefs::default();
+        assert_eq!(defaults.window_x, None);
+        assert_eq!(defaults.window_y, None);
+        assert_eq!(defaults.window_display, None);
+        assert!(!defaults.window_maximized);
+
+        // 只记过尺寸的老 prefs 文件：位置还是没记过，开窗回落到默认位置。
+        let older: Prefs =
+            serde_json::from_str(r#"{"window_w":1200.0,"window_h":800.0}"#).unwrap();
+        assert_eq!(older.window_w, 1200.0);
+        assert_eq!(older.window_x, None);
+        assert_eq!(older.window_y, None);
+        assert_eq!(older.window_display, None);
+        assert!(!older.window_maximized);
+
+        let dir = std::env::temp_dir().join(format!(
+            "aiapp-prefs-window-position-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("prefs.json");
+        let mut prefs = Prefs::default();
+        prefs.window_x = Some(220.5);
+        prefs.window_y = Some(96.0);
+        prefs.window_display = Some("0c4f1a2e-1b6d-3f0a-9a4d-2f7c8b1e5d33".to_string());
+        prefs.window_maximized = true;
+        save_prefs_to(&path, &prefs).unwrap();
+        let loaded = load_prefs_from(&path);
+        assert_eq!(loaded.window_x, Some(220.5));
+        assert_eq!(loaded.window_y, Some(96.0));
+        assert_eq!(
+            loaded.window_display.as_deref(),
+            Some("0c4f1a2e-1b6d-3f0a-9a4d-2f7c8b1e5d33")
+        );
+        assert!(loaded.window_maximized);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1775,12 +2344,47 @@ mod tests {
     }
 
     #[test]
-    fn old_prefs_without_run_auto_open_defaults_to_on() {
-        // 老的 prefs.json 没有 `run_auto_open_preview`：容器上的 `#[serde(default)]`
-        // 用 `Prefs::default()` 补缺字段，所以默认是「开」而不是 bool 的 false。
-        let prefs: Prefs = serde_json::from_str(r#"{"chat_history_limit": 12}"#).unwrap();
-        assert!(prefs.run_auto_open_preview);
+    fn old_prefs_without_lsp_disabled_default_to_all_on() {
+        // 老的 prefs.json 没有 `lsp_disabled`（那时候只有一个总开关 `lsp_enabled`）：
+        // 容器上的 `#[serde(default)]` 用 `Prefs::default()` 补缺字段，缺省是空表 = 全开。
+        let prefs: Prefs =
+            serde_json::from_str(r#"{"chat_history_limit": 12, "lsp_enabled": false}"#).unwrap();
+        assert!(prefs.lsp_disabled.is_empty());
         assert_eq!(prefs.chat_history_limit, 12);
+    }
+
+    #[test]
+    fn old_prefs_without_lsp_auto_start_and_light_mode_use_defaults() {
+        // 老的 prefs.json 没有这两个字段：自动启动默认开、轻量模式默认关。
+        let old: Prefs = serde_json::from_str(r#"{"chat_history_limit": 12}"#).unwrap();
+        assert!(old.lsp_auto_start);
+        assert!(!old.light_mode);
+        assert_eq!(old.chat_history_limit, 12);
+        // 两个开关都要能落盘再读回。
+        let saved = serde_json::to_string(&Prefs {
+            lsp_auto_start: false,
+            light_mode: true,
+            ..Prefs::default()
+        })
+        .unwrap();
+        let loaded: Prefs = serde_json::from_str(&saved).unwrap();
+        assert!(!loaded.lsp_auto_start);
+        assert!(loaded.light_mode);
+    }
+
+    #[test]
+    fn old_prefs_without_debug_mode_defaults_to_off() {
+        // 老的 prefs.json 没有这个字段：调试模式默认关（「选择元素」按钮不出现）。
+        let old: Prefs = serde_json::from_str(r#"{"chat_history_limit": 12}"#).unwrap();
+        assert!(!old.debug_mode);
+        // 打开之后要能落盘再读回。
+        let saved = serde_json::to_string(&Prefs {
+            debug_mode: true,
+            ..Prefs::default()
+        })
+        .unwrap();
+        let loaded: Prefs = serde_json::from_str(&saved).unwrap();
+        assert!(loaded.debug_mode);
     }
 
     #[test]
@@ -1859,6 +2463,37 @@ mod tests {
         let high: Prefs =
             serde_json::from_str(r#"{"chat_composer_rows": 999}"#).unwrap();
         assert_eq!(high.chat_composer_rows_clamped(), COMPOSER_ROWS_MAX);
+    }
+
+    #[test]
+    fn chat_font_size_defaults_to_body_size_and_clamps() {
+        // 老的 prefs.json 没有这个字段：默认 12px（对话正文一直用的字号）。
+        let old: Prefs = serde_json::from_str(r#"{"chat_history_limit": 12}"#).unwrap();
+        assert_eq!(old.chat_font_size_clamped(), CHAT_FONT_SIZE_DEFAULT);
+        // 写出去读回来仍是同一个字号（重启后不丢）。
+        let saved = serde_json::to_string(&Prefs {
+            chat_font_size: 16.0,
+            ..Prefs::default()
+        })
+        .unwrap();
+        let loaded: Prefs = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.chat_font_size_clamped(), 16.0);
+        // 手改过界的值钳回可选区间。
+        let low: Prefs = serde_json::from_str(r#"{"chat_font_size": 2.0}"#).unwrap();
+        assert_eq!(low.chat_font_size_clamped(), CHAT_FONT_SIZE_MIN);
+        let high: Prefs = serde_json::from_str(r#"{"chat_font_size": 999.0}"#).unwrap();
+        assert_eq!(high.chat_font_size_clamped(), CHAT_FONT_SIZE_MAX);
+        // 非数字（NaN / Infinity）按默认值，不能让字号算出 NaN 尺寸。
+        let nan = Prefs {
+            chat_font_size: f32::NAN,
+            ..Prefs::default()
+        };
+        assert_eq!(nan.chat_font_size_clamped(), CHAT_FONT_SIZE_DEFAULT);
+        let inf = Prefs {
+            chat_font_size: f32::INFINITY,
+            ..Prefs::default()
+        };
+        assert_eq!(inf.chat_font_size_clamped(), CHAT_FONT_SIZE_DEFAULT);
     }
 
     #[test]

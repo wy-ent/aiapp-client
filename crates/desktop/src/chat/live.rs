@@ -477,6 +477,12 @@ pub fn jump_card_scroll() -> ScrollHandle {
 
 /// Stable scroll handle for the inner body of a thinking / tool panel.
 fn panel_scroll_handle(key: &str) -> ScrollHandle {
+    keyed_scroll_handle(key)
+}
+
+/// 按 key 缓存的滚动句柄：同一个 key 跨帧拿到同一个句柄。思考 / 工具面板的内层
+/// 列表、终端正文（运行输出要贴着底部看最新一行）都用它。
+pub fn keyed_scroll_handle(key: &str) -> ScrollHandle {
     with_state(|state| {
         if state.panel_scroll.len() >= MAX_PANEL_SCROLLS && !state.panel_scroll.contains_key(key) {
             state.panel_scroll.clear();
@@ -674,7 +680,7 @@ pub fn render_thinking_panel(
                         .child(
                             div()
                                 .w_full()
-                                .text_size(px(11.))
+                                .text_size(px(ui::chat_text_size(11.)))
                                 .line_height(relative(1.5))
                                 .text_color(c(theme::INK_3))
                                 .child(SelectableText::new(body_id, text.clone())),
@@ -1071,7 +1077,7 @@ pub fn render_composer(
                 .bordered(false)
                 .w_full()
                 .p(px(10.))
-                .text_size(px(12.))
+                .text_size(px(ui::chat_font_size()))
                 .text_color(c(theme::INK)),
         );
 

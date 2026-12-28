@@ -573,7 +573,14 @@ fn blocks_cached(text: &str) -> Arc<Vec<Block>> {
 // Rendering
 // -------------------------------------------------------------------------
 
+/// 对话正文里一档字号按当前「对话字号」缩放后的值（见 [`ui::chat_text_size`]）：
+/// 段落、标题、列表、代码块与表格一起按比例变，层级关系保持不变。
+fn scaled(size: f32) -> f32 {
+    ui::chat_text_size(size)
+}
+
 fn styled_text(id: SharedString, text: &str) -> SelectableText {
+
     let parsed = inline_cached(text);
     let text = SelectableText::new(id, parsed.0.clone());
     if parsed.1.is_empty() {
@@ -617,16 +624,16 @@ fn block_children(prefix: &str, blocks: &[Block], muted: bool) -> Vec<AnyElement
         let id = SharedString::from(format!("{prefix}-md-{index}"));
         match block {
             Block::Paragraph(text) => {
-                out.push(paragraph(id, text, 12., body_ink));
+                out.push(paragraph(id, text, scaled(12.), body_ink));
             }
             Block::Heading { level, text } => {
                 // Size and weight carry the hierarchy; only the two top levels
                 // get a hairline so a long answer reads as sections.
                 let (size, rule) = match *level {
-                    1 => (16., true),
-                    2 => (14.5, true),
-                    3 => (13.2, false),
-                    _ => (12.5, false),
+                    1 => (scaled(16.), true),
+                    2 => (scaled(14.5), true),
+                    3 => (scaled(13.2), false),
+                    _ => (scaled(12.5), false),
                 };
                 let mut heading = div()
                     .w_full()
@@ -659,7 +666,7 @@ fn block_children(prefix: &str, blocks: &[Block], muted: bool) -> Vec<AnyElement
                             .w_full()
                             .px(px(9.))
                             .pt(px(5.))
-                            .text_size(px(9.5))
+                            .text_size(px(scaled(9.5)))
                             .line_height(relative(1.2))
                             .text_color(c(theme::INK_4))
                             .child(lang.clone()),
@@ -672,7 +679,7 @@ fn block_children(prefix: &str, blocks: &[Block], muted: bool) -> Vec<AnyElement
                         .px(px(9.))
                         .py(px(7.))
                         .font_family(theme::mono_font())
-                        .text_size(px(11.))
+                        .text_size(px(scaled(11.)))
                         .line_height(relative(1.45))
                         .text_color(c(theme::INK_2))
                         .child(SelectableText::new(id, SharedString::from(code.clone()))),
@@ -695,7 +702,7 @@ fn block_children(prefix: &str, blocks: &[Block], muted: bool) -> Vec<AnyElement
                             div()
                                 .flex_shrink_0()
                                 .min_w(px(14.))
-                                .text_size(px(12.))
+                                .text_size(px(scaled(12.)))
                                 .line_height(relative(1.5))
                                 .text_color(c(theme::INK_3))
                                 .child(marker.clone()),
@@ -707,7 +714,7 @@ fn block_children(prefix: &str, blocks: &[Block], muted: bool) -> Vec<AnyElement
                                 .child(paragraph(
                                     SharedString::from(format!("{id}-li")),
                                     text,
-                                    12.,
+                                    scaled(12.),
                                     body_ink,
                                 )),
                         )
@@ -788,7 +795,7 @@ fn table_row(prefix: String, cells: &[String], cols: usize, header: bool) -> Any
         .w_full()
         .min_w_0()
         .items_start()
-        .text_size(px(if header { 11.5 } else { 12. }))
+        .text_size(px(scaled(if header { 11.5 } else { 12. })))
         .line_height(relative(1.45))
         .text_color(c(if header { theme::INK } else { theme::INK_2 }))
         .when(header, |s| {

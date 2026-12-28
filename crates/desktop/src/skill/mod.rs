@@ -10,18 +10,23 @@
 //!   在 `/` 候选里排最前；文件不存在等于「本项目没有分配技能」。
 //! * **项目自己的技能**：`<项目根>/.aiapp/skills/<id>/SKILL.md`，由「项目能力沉淀」
 //!   写进来（见 [`crate::agent::capture`]）；`.aiapp/skills/` 下的技能包自动属于
-//!   本项目，不需要写 `aiapp.json`。
+//!   本项目，不需要写 `aiapp.json`。远程项目的技能包在远端主机上，SSH 写 / 删 /
+//!   扫一次的结果缓存在这里（见 [`remote_project_skills`]）。
 //!
 //! 候选弹层只在输入框变化时读它，所以本机目录的扫描结果按 (目录, 时间) 缓存，
 //! 不会每敲一个字符就读一次盘。
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::remote::ssh::RemoteSkillFile;
 use crate::ui::i18n::tr;
 use crate::ui::theme;
+use crate::workspace::target::RemoteTarget;
 
 /// 技能从哪来：决定 `/` 候选里的分组与来源徽标。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,8 +86,9 @@ struct BuiltinSkill {
 
 /// 内置规则技能表：不下载也能用的地板。前六条是**规则**（代码规则 / 逻辑优化 /
 /// 命名与边界 / 函数拆分 / 性能自查 / 变更自查），接着四条是设计能力的做法，
-/// 最后一条是排查线上问题时查库的做法：先找 MCP 数据库工具，没有才读 `.env`
-/// 连接串直连（不默认捆绑，`/` 引用或在下拉里勾上才生效）。
+/// 倒数第二条是排查线上问题时查库的做法：先找 MCP 数据库工具，没有才读 `.env`
+/// 连接串直连，最后一条是给预览 WebView 注入脚本并取回结果的客户端做法（这两条
+/// 不默认捆绑，`/` 引用或在下拉里勾上才生效）。
 const BUILTIN_SKILLS: &[BuiltinSkill] = &[
     BuiltinSkill {
         id: "code-rules",
@@ -208,6 +214,40 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
         ),
         hue: theme::AMBER_INK,
     },
+    BuiltinSkill {
+        id: "webview-inject",
+        name: ("WebView 注入脚本", "WebView script injection"),
+        desc: (
+            "给预览 WebView 注入脚本、取回页面数据（gpui-webview / wry 的做法）",
+            "Inject a script into the preview WebView and read page data back (gpui-webview / wry recipe)",
+        ),
+        instruction: (
+            "WebView 注入脚本：aiapp-client/crates/desktop 的预览面板用 gpui-webview 1.1.0（依赖 wry 0.57），\
+             做「选元素 / 读页面 / 操作页面」时按这个来：动手前先读 `src/preview/mod.rs` 里 `WebView::build` 的调用点。\
+             1) 构建时注入与收消息——`gpui_webview::WebView::build(builder, window, cx)` 直接收 `wry::WebViewBuilder`，\
+             可以先 `wry::WebViewBuilder::new().with_initialization_script(js).with_ipc_handler(|req| …)` 再传进去，\
+             页面里用 `window.ipc.postMessage(...)` 发回 Rust（初始化脚本每次导航自动生效）；\
+             2) 运行时执行——`WebView::raw()` 给出 `&wry::WebView`，有 `evaluate_script(&str)` 与\
+             `evaluate_script_with_callback(js, |String|)`（返回值序列化成 JSON 字符串送进 callback，\
+             callback 是 `Fn(String) + Send + 'static`）；\
+             3) desktop 这个 crate 目前没有异步通道依赖，callback 的结果要自己转回 GPUI 的 UI 线程（加一个通道或轮询）；\
+             4) 大 payload（含 outerHTML）走 IPC 时自己做截断；\
+             5) 高亮 / 拾取层必须画在页面内，不要用 GPUI 浮层——原生子视图盖不住。",
+            "WebView injection: the preview panel in aiapp-client/crates/desktop uses gpui-webview 1.1.0 (wry 0.57). \
+             Recipe for element picking / reading / driving a page — start by reading the `WebView::build` call site in \
+             `src/preview/mod.rs`. 1) Inject and receive at build time: `gpui_webview::WebView::build(builder, window, cx)` \
+             takes a `wry::WebViewBuilder`, so build it with \
+             `wry::WebViewBuilder::new().with_initialization_script(js).with_ipc_handler(|req| …)` first; the page posts back \
+             with `window.ipc.postMessage(...)` (the init script re-runs on every navigation). \
+             2) Run at runtime: `WebView::raw()` yields `&wry::WebView`, which has `evaluate_script(&str)` and \
+             `evaluate_script_with_callback(js, |String|)` (the return value arrives as a JSON string; the callback is \
+             `Fn(String) + Send + 'static`). 3) The crate has no async channel dependency today, so hop the callback result \
+             back onto the GPUI UI thread yourself (add a channel or poll). 4) Truncate large payloads (outerHTML) before \
+             sending them over IPC. 5) Draw the highlight / picker overlay inside the page: GPUI overlays cannot cover the \
+             native child view.",
+        ),
+        hue: theme::BRAND,
+    },
 ];
 
 fn builtin_skill(entry: &BuiltinSkill) -> Skill {
@@ -268,6 +308,185 @@ pub fn local_skills() -> LocalScan {
 /// 不必等 2 秒 TTL 过去。
 pub fn project_skills(root: &Path) -> LocalScan {
     cached_scan(&PROJECT_CACHE, project_skills_dir(root), SkillSource::Project)
+}
+
+/// 项目 key 是不是远程项目（`ssh://<host>/<dir>`）。
+pub fn is_remote_project_key(key: &str) -> bool {
+    key.starts_with("ssh://")
+}
+
+/// 项目自己的技能包：`project_key` 是本地项目根（扫 `<根>/.aiapp/skills/`）或远程项目
+/// key（`ssh://<host>/<dir>`，读 SSH 扫一次的缓存）。
+pub fn project_skills_for(project_key: &str) -> LocalScan {
+    if is_remote_project_key(project_key) {
+        return remote_project_skills(project_key);
+    }
+    project_skills(Path::new(project_key))
+}
+
+/// 远程项目的技能包在远端主机上，本地读不到：SSH 扫一次的结果按项目 key 缓存在这里
+/// （远端工作区刷新 / 打开项目详情时扫，沉淀写入与撤销时增量改）。
+static REMOTE_PROJECT_SKILLS: OnceLock<Mutex<HashMap<String, LocalScan>>> = OnceLock::new();
+
+fn remote_cache() -> &'static Mutex<HashMap<String, LocalScan>> {
+    REMOTE_PROJECT_SKILLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 远程项目的项目 key：`ssh://<host_name>/<dir>`（与 `WorkspaceTarget::project_key` 一致）。
+fn remote_project_key(target: &RemoteTarget) -> String {
+    target.project_key()
+}
+
+/// 缓存的远程项目技能包；还没扫过就是空的。
+pub fn remote_project_skills(key: &str) -> LocalScan {
+    remote_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(key).cloned())
+        .unwrap_or_default()
+}
+
+/// 这个远程项目的技能包扫过没有（区分「扫过但没有技能」与「还没扫过」）。
+pub fn remote_project_skills_loaded(key: &str) -> bool {
+    remote_cache()
+        .lock()
+        .map(|cache| cache.contains_key(key))
+        .unwrap_or(false)
+}
+
+/// 记下远程项目的技能包列表（SSH 扫完写进来）。
+pub fn cache_remote_project_skills(key: &str, scan: LocalScan) {
+    if let Ok(mut cache) = remote_cache().lock() {
+        cache.insert(key.to_string(), scan);
+    }
+}
+
+/// 把远端取回的技能包文件（`SKILL.md` / `skill.json`）解析成技能列表：一个目录一份技能，
+/// `SKILL.md` 优先于 `skill.json`；两份都解析不出来就在 `problems` 里点名。
+fn parse_remote_skill_files(files: &[RemoteSkillFile]) -> LocalScan {
+    let mut scan = LocalScan::default();
+    let mut ids: Vec<&str> = Vec::new();
+    for file in files {
+        if !ids.iter().any(|id| *id == file.id.as_str()) {
+            ids.push(file.id.as_str());
+        }
+    }
+    for id in ids {
+        let markdown = files
+            .iter()
+            .find(|file| file.id == id && file.file == "SKILL.md")
+            .and_then(|file| parse_skill_md(id, &file.content));
+        let json = || {
+            files
+                .iter()
+                .find(|file| file.id == id && file.file == "skill.json")
+                .and_then(|file| parse_skill_json(id, &file.content))
+        };
+        match markdown.or_else(json) {
+            Some(skill) => scan.skills.push(Skill {
+                source: SkillSource::Project,
+                ..skill
+            }),
+            None => scan.problems.push(id.to_string()),
+        }
+    }
+    scan
+}
+
+/// 扫远端项目自己的技能包（一次 SSH）并写进缓存。
+pub fn scan_remote_project_skills(target: &RemoteTarget) -> Result<LocalScan, String> {
+    let files = crate::remote::ssh::read_remote_skill_files(
+        &target.host,
+        target.password.as_deref(),
+        &target.dir,
+    )?;
+    let scan = parse_remote_skill_files(&files);
+    cache_remote_project_skills(&remote_project_key(target), scan.clone());
+    Ok(scan)
+}
+
+/// 远端项目的技能包：缓存里没有就先扫一次。扫不到（连不上 / 主机配置没了）就当没有，
+/// 不让技能列表把对话带崩。（没扫成不写缓存，下次调用还会再试。）
+pub fn ensure_remote_project_skills(target: &RemoteTarget) -> LocalScan {
+    let key = remote_project_key(target);
+    if remote_project_skills_loaded(&key) {
+        return remote_project_skills(&key);
+    }
+    scan_remote_project_skills(target).unwrap_or_default()
+}
+
+/// `SKILL.md` 的正文：front-matter（`name` / `description`）+ 做法说明。本地写盘与
+/// 远端写盘共用同一份格式。
+pub fn skill_md_text(name: &str, desc: &str, body: &str) -> String {
+    format!(
+        "---\nname: {}\ndescription: {}\n---\n{}\n",
+        one_line(name),
+        one_line(desc),
+        body.trim()
+    )
+}
+
+/// 技能包目录名 / 远端路径里的一个片段：空的、带路径分隔符或 `.` 开头的一律不收。
+fn validate_skill_id(id: &str) -> Result<&str, String> {
+    let id = id.trim();
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.starts_with('.') {
+        return Err(crate::trf!("无效的技能包名：{id}", "Invalid skill id: {id}"));
+    }
+    Ok(id)
+}
+
+/// 写一个远端项目自己的技能包：`<远端目录>/.aiapp/skills/<id>/SKILL.md`，写完更新缓存。
+pub fn write_remote_project_skill(
+    target: &RemoteTarget,
+    id: &str,
+    name: &str,
+    desc: &str,
+    body: &str,
+) -> Result<(), String> {
+    let id = validate_skill_id(id)?;
+    let rel = format!(".aiapp/skills/{id}/SKILL.md");
+    let text = skill_md_text(name, desc, body);
+    crate::remote::ssh::write_remote_file(
+        &target.host,
+        target.password.as_deref(),
+        &target.dir,
+        &rel,
+        &text,
+    )?;
+    // 远端项目的技能列表是缓存来的：写完不更新，`/` 候选与项目详情还是旧列表。
+    let skill = Skill {
+        id: id.to_string(),
+        name: one_line(name),
+        desc: one_line(desc),
+        instruction: body.trim().to_string(),
+        source: SkillSource::Project,
+        hue: theme::VIOLET,
+    };
+    if let Ok(mut cache) = remote_cache().lock() {
+        let scan = cache.entry(remote_project_key(target)).or_default();
+        scan.skills.retain(|existing| existing.id != id);
+        scan.problems.retain(|problem| problem != id);
+        scan.skills.push(skill);
+    }
+    Ok(())
+}
+
+/// 删掉远端项目的一个技能包目录，删完更新缓存。
+pub fn remove_remote_project_skill(target: &RemoteTarget, id: &str) -> Result<(), String> {
+    let id = validate_skill_id(id)?;
+    crate::remote::ssh::remove_remote_skill_dir(
+        &target.host,
+        target.password.as_deref(),
+        &target.dir,
+        id,
+    )?;
+    if let Ok(mut cache) = remote_cache().lock() {
+        if let Some(scan) = cache.get_mut(&remote_project_key(target)) {
+            scan.skills.retain(|skill| skill.id != id);
+            scan.problems.retain(|problem| problem != id);
+        }
+    }
+    Ok(())
 }
 
 /// 技能目录扫描缓存：`(目录, 目录修改时间, 写入时刻, 代号, 扫描结果)`。
@@ -483,23 +702,26 @@ pub fn lookup(id: &str) -> Option<Skill> {
         .find(|skill| skill.id == id)
 }
 
-/// 带项目上下文的查找：项目自己的技能（`<root>/.aiapp/skills/`）优先，其次内置表，
-/// 最后本机技能目录。`root == None` 时与 [`lookup`] 一致。
-pub fn lookup_in(root: Option<&Path>, id: &str) -> Option<Skill> {
-    if let Some(root) = root {
-        if let Some(skill) = project_skills(root)
-            .skills
-            .into_iter()
-            .find(|skill| skill.id == id)
-        {
-            return Some(skill);
+/// 带项目上下文的查找：项目自己的技能（`<项目 key>/.aiapp/skills/`）优先，其次内置表，
+/// 最后本机技能目录。`project_key == None` 时与 [`lookup`] 一致。
+pub fn lookup_in(project_key: Option<&str>, id: &str) -> Option<Skill> {
+    if let Some(key) = project_key {
+        if !key.trim().is_empty() {
+            if let Some(skill) = project_skills_for(key)
+                .skills
+                .into_iter()
+                .find(|skill| skill.id == id)
+            {
+                return Some(skill);
+            }
         }
     }
     lookup(id)
 }
 
-/// 写一个项目自己的技能包：`<root>/.aiapp/skills/<id>/SKILL.md`
+/// 写一个本地项目自己的技能包：`<root>/.aiapp/skills/<id>/SKILL.md`
 /// （front-matter `name` / `description` + 正文）。写完让扫描缓存失效。
+/// 远程项目的技能包走 [`write_remote_project_skill`]。
 pub fn write_project_skill(
     root: &Path,
     id: &str,
@@ -507,15 +729,18 @@ pub fn write_project_skill(
     desc: &str,
     body: &str,
 ) -> Result<PathBuf, String> {
+    if is_remote_project_key(&root.to_string_lossy()) {
+        return Err(tr(
+            "远程项目的技能包要写到远端，不能写本地目录",
+            "A remote project's skill belongs on the remote host, not a local folder",
+        )
+        .to_string());
+    }
+    let id = validate_skill_id(id)?;
     let dir = project_skills_dir(root).join(id);
     std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
     let path = dir.join("SKILL.md");
-    let text = format!(
-        "---\nname: {}\ndescription: {}\n---\n{}\n",
-        one_line(name),
-        one_line(desc),
-        body.trim()
-    );
+    let text = skill_md_text(name, desc, body);
     std::fs::write(&path, text).map_err(|err| err.to_string())?;
     invalidate();
     Ok(path)
@@ -578,30 +803,35 @@ pub struct SkillCatalog {
 }
 
 /// 组装技能目录：本项目自建的技能包排最前，其次本项目分配，接着内置规则，最后
-/// 本机技能目录。
-pub fn catalog(project_root: Option<&Path>) -> SkillCatalog {
+/// 本机技能目录。`project_key` 是本地项目根或远程项目 key（`ssh://host/dir`）。
+pub fn catalog(project_key: Option<&str>) -> SkillCatalog {
     let mut catalog = SkillCatalog::default();
     let mut seen: Vec<String> = Vec::new();
-    if let Some(root) = project_root {
-        // 项目自己的技能包（`<root>/.aiapp/skills/`）：自动属于本项目，排在
-        // aiapp.json 分配的技能之前。
-        let own = project_skills(root);
-        for skill in own.skills {
-            seen.push(skill.id.clone());
-            catalog.skills.push(skill);
-        }
-        catalog.problems.extend(own.problems);
-        for id in project_skill_ids(root) {
-            if seen.iter().any(|existing| existing == &id) {
-                continue;
+    if let Some(key) = project_key {
+        if !key.trim().is_empty() {
+            // 项目自己的技能包（`<root>/.aiapp/skills/`，远程项目是 SSH 缓存）：
+            // 自动属于本项目，排在 aiapp.json 分配的技能之前。
+            let own = project_skills_for(key);
+            for skill in own.skills {
+                seen.push(skill.id.clone());
+                catalog.skills.push(skill);
             }
-            match lookup(&id) {
-                Some(mut skill) => {
-                    skill.source = SkillSource::Project;
-                    seen.push(skill.id.clone());
-                    catalog.skills.push(skill);
+            catalog.problems.extend(own.problems);
+            // 分配技能写在 `<root>/aiapp.json`：远程项目读不到这份文件，跳过这一段。
+            if !is_remote_project_key(key) {
+                for id in project_skill_ids(Path::new(key)) {
+                    if seen.iter().any(|existing| existing == &id) {
+                        continue;
+                    }
+                    match lookup(&id) {
+                        Some(mut skill) => {
+                            skill.source = SkillSource::Project;
+                            seen.push(skill.id.clone());
+                            catalog.skills.push(skill);
+                        }
+                        None => catalog.problems.push(id),
+                    }
                 }
-                None => catalog.problems.push(id),
             }
         }
     }
@@ -773,6 +1003,33 @@ mod tests {
     }
 
     #[test]
+    fn webview_inject_skill_keeps_the_client_recipe() {
+        let skill = builtin("webview-inject").expect("webview-inject should exist");
+        assert_eq!(skill.source, SkillSource::Builtin);
+        let instruction = skill.instruction();
+        for needle in [
+            "with_initialization_script",
+            "with_ipc_handler",
+            "window.ipc.postMessage",
+            "evaluate_script_with_callback",
+            "WebView::raw()",
+        ] {
+            assert!(
+                instruction.contains(needle),
+                "webview-inject instruction should mention {needle}"
+            );
+        }
+        // 客户端专属做法，不默认捆绑进任何能力：只在 `/` 引用或在下拉里勾上时生效。
+        for capability in [
+            crate::chat::Capability::Design,
+            crate::chat::Capability::Code,
+            crate::chat::Capability::Plain,
+        ] {
+            assert!(!capability.skill_ids().contains(&"webview-inject"));
+        }
+    }
+
+    #[test]
     fn scans_local_skill_packages_and_reports_broken_ones() {
         let dir = temp_dir("skills-ok");
         let good = dir.join("pdf-export");
@@ -858,11 +1115,12 @@ mod tests {
         assert_eq!(skill.source, SkillSource::Project);
 
         // 带项目根的查找找得到它，不带根的查找找不到（它不属于全局技能库）。
-        assert!(lookup_in(Some(root.as_path()), "uniapp-request").is_some());
+        let key = root.to_string_lossy().into_owned();
+        assert!(lookup_in(Some(key.as_str()), "uniapp-request").is_some());
         assert!(lookup("uniapp-request").is_none());
 
         // 目录里已经有本项目自建的技能：目录里排最前，且归 Project。
-        let catalog = catalog(Some(root.as_path()));
+        let catalog = catalog(Some(key.as_str()));
         assert_eq!(catalog.skills.first().map(|s| s.id.as_str()), Some("uniapp-request"));
         assert_eq!(catalog.skills[0].source, SkillSource::Project);
         assert!(catalog.skills.iter().any(|s| s.id == "code-rules"));
@@ -871,7 +1129,7 @@ mod tests {
         remove_project_skill(&root, "uniapp-request").expect("skill removed");
         assert!(!root.join(".aiapp/skills/uniapp-request").exists());
         assert!(project_skills(&root).skills.is_empty());
-        assert!(lookup_in(Some(root.as_path()), "uniapp-request").is_none());
+        assert!(lookup_in(Some(key.as_str()), "uniapp-request").is_none());
         // 删不存在的技能、或带路径的 id：不静默吞掉非法 id。
         assert!(remove_project_skill(&root, "nope").is_ok());
         assert!(remove_project_skill(&root, "../escape").is_err());
@@ -911,6 +1169,55 @@ mod tests {
         assert!(extract_skill_refs("看 https://example.com/x", &catalog).is_empty());
         // 名字后面紧跟别的字不算命中。
         assert!(extract_skill_refs("/代码规则X", &catalog).is_empty());
+    }
+
+    #[test]
+    fn remote_project_skills_come_from_the_ssh_scan_cache() {
+        // 远端项目（`ssh://host/dir`）：技能包读 SSH 扫描缓存，不读本地目录。
+        // （用独有的项目 key：技能缓存是进程级的，别和别的测试撞上。）
+        let key = "ssh://dev-box/home/dev/skill-cache-test";
+        assert!(project_skills_for(key).skills.is_empty());
+        assert!(!remote_project_skills_loaded(key));
+
+        let files = vec![
+            RemoteSkillFile {
+                id: "req".to_string(),
+                file: "SKILL.md".to_string(),
+                content: "---\nname: 请求封装\ndescription: 统一走 utils/request\n---\n统一走 utils/request\n".to_string(),
+            },
+            // 同一目录里的 skill.json 被 SKILL.md 压过一头，不重复成两份技能。
+            RemoteSkillFile {
+                id: "req".to_string(),
+                file: "skill.json".to_string(),
+                content: "{\"name\":\"旧的\",\"instruction\":\"旧的\"}".to_string(),
+            },
+            RemoteSkillFile {
+                id: "broken".to_string(),
+                file: "SKILL.md".to_string(),
+                content: "---\n---\n".to_string(),
+            },
+        ];
+        let scan = parse_remote_skill_files(&files);
+        assert_eq!(scan.skills.len(), 1);
+        assert_eq!(scan.skills[0].id, "req");
+        assert_eq!(scan.skills[0].name, "请求封装");
+        assert_eq!(scan.skills[0].source, SkillSource::Project);
+        assert!(scan.problems.contains(&"broken".to_string()));
+
+        cache_remote_project_skills(key, scan);
+        assert!(remote_project_skills_loaded(key));
+        assert_eq!(project_skills_for(key).skills.len(), 1);
+
+        // 带项目 key 的查找按 id 找得到远端技能；不带 key 找不到（它不属于全局技能库）。
+        assert!(lookup_in(Some(key), "req").is_some());
+        assert!(lookup_in(None, "req").is_none());
+        // `/` 候选里它排在前面，并且归本项目；aiapp.json 分配（本地文件）在远程项目跳过。
+        let catalog = catalog(Some(key));
+        assert_eq!(catalog.skills.first().map(|s| s.id.as_str()), Some("req"));
+        assert_eq!(catalog.skills[0].source, SkillSource::Project);
+        assert!(catalog.skills.iter().any(|s| s.id == "code-rules"));
+        // 远程项目 key 传给本地写盘函数：直接拒，不会在本地建出 `ssh:/...` 目录。
+        assert!(write_project_skill(Path::new(key), "req", "请求封装", "d", "b").is_err());
     }
 
     fn temp_dir(tag: &str) -> PathBuf {

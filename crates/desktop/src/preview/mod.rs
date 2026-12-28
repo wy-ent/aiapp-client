@@ -20,6 +20,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -39,6 +40,11 @@ pub mod drafts;
 
 /// 消息内「产物引用」的识别（纯函数）：正文里出现的产物文件名 → 清单条目。
 pub mod links;
+
+/// 预览页「选择元素」的拾取器：注入脚本与它回传的数据。
+pub mod picker;
+
+pub use picker::PickedElement;
 
 /// 独立预览窗口：把同一个 `BrowserPanel` 放进自己的窗口。
 pub mod window;
@@ -216,8 +222,10 @@ fn handle_connection(stream: &mut TcpStream, root: &Path, artifacts: &Path) {
             let _ = write_body(stream, method, 200, mime, &bytes);
         }
         Err(_) => {
-            let body = format!("404 Not Found: {}", path.display());
-            let _ = write_response(stream, 404, "text/plain; charset=utf-8", body.as_bytes());
+            // 缺文件（删了 / 改名了 / 项目里本来就没有这个页面）：给一张说人话的说明页，
+            // 而不是一行裸的 `404 Not Found: <路径>`。
+            let page = missing_page(&path);
+            let _ = write_response(stream, 404, "text/html; charset=utf-8", page.as_bytes());
         }
     }
     let _ = stream.flush();
@@ -391,6 +399,27 @@ fn error_page(path: &Path, err: &str) -> String {
         &format!(
             "<p class=\"empty\">无法预览该文件：{}</p>",
             escape_html(err)
+        ),
+    )
+}
+
+/// 预览服务找不到文件时的说明页：点名的文件 / 目录 + 一句「可能的原因与下一步」。
+fn missing_page(path: &Path) -> String {
+    let shown = path.display();
+    let missing = crate::trf!(
+        "预览服务在这个位置没找到文件：{shown}",
+        "The preview server found no file at: {shown}"
+    );
+    let hint = crate::ui::i18n::tr(
+        "它可能已经被删除或改名，也可能是这个项目里本来就没有这个页面。在地址栏输入别的路径或网址可以继续浏览。",
+        "It may have been deleted or renamed, or the project has no such page. Enter another path or URL in the address bar to keep browsing.",
+    );
+    html_document(
+        crate::ui::i18n::tr("找不到这个文件", "File not found"),
+        &format!(
+            "<p class=\"empty\">{}</p><p class=\"empty\">{}</p>",
+            escape_html(&missing),
+            escape_html(hint)
         ),
     )
 }
@@ -763,11 +792,59 @@ pub struct BrowserPanel {
     /// 标签条横向滚动的句柄：`scroll_to_item` 的下标数的是滚动容器
     /// （`preview-tab-row`）的直接子元素，所以那里只能放标签块本身。
     tab_scroll: ScrollHandle,
+    /// 「选择元素」拾取模式的开关状态。工具栏按钮靠它保持高亮；不进
+    /// `PanelSnapshot`——换宿主（停靠 ↔ 独立窗）时拾取模式跟着退出，
+    /// 免得重建出来的面板以为自己还在拾取。
+    picking: bool,
+    /// 设置里「调试模式」的当前值：只有开着，工具栏才出现「选择元素」按钮
+    /// （[`Self::set_debug_mode`] 随设置开关同步）。
+    debug_mode: bool,
+    /// 页面回传的消息（选中的元素、Esc 退出、页面加载完）。`wry` 的回调跑在
+    /// WebView 自己的线程上，改不了 GPUI 状态，只能先丢进这里，由
+    /// [`Self::pick_tick`] 在主线程上取。
+    pick_inbox: Receiver<PickerInbox>,
+    /// 拾取轮询是否已经在跑（克隆出来的面板会有好几个 `BrowserPanel`，各自的
+    /// 收件箱互不相干，所以标志跟着面板走）。
+    pick_tick_active: bool,
     _subscriptions: Vec<Subscription>,
 }
 
+/// 收件箱里的东西：来自页面的 IPC 消息，或者「这一页加载完了」。
+///
+/// 后者是必要的：注入脚本每次导航都会重跑一遍，页面里的 `armed` 状态跟着重置，
+/// 所以加载完得按面板当前的开关再下发一次。
+enum PickerInbox {
+    FromPage(String),
+    PageLoaded,
+}
+
+/// 拾取轮询的间隔。人点一下按钮到高亮消失之间有一段响应时间，这个粒度足够，
+/// 又不至于让收件箱空转太久。
+const PICK_TICK_MS: u64 = 80;
+
+/// 给 WebView 挂上拾取器：初始化脚本 + IPC 回传 + 页面加载回调。
+///
+/// `with_initialization_script` 是构建期挂的（运行时改不了），所以脚本跟着
+/// builder 一起走：每个导航都会自动重跑一遍，页面里的 `armed` 由面板按开关下发。
+fn picker_builder(
+    builder: wry::WebViewBuilder,
+    inbox: std::sync::mpsc::Sender<PickerInbox>,
+) -> wry::WebViewBuilder {
+    let ipc_inbox = inbox.clone();
+    builder
+        .with_initialization_script(picker::SCRIPT)
+        .with_ipc_handler(move |request| {
+            let _ = ipc_inbox.send(PickerInbox::FromPage(request.body().clone()));
+        })
+        .with_on_page_load_handler(move |event, _url| {
+            if matches!(event, wry::PageLoadEvent::Finished) {
+                let _ = inbox.send(PickerInbox::PageLoaded);
+            }
+        })
+}
+
 /// What the panel asks its host (the main window, or the detached window) to do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BrowserPanelEvent {
     /// The user closed the last tab, or the strip's close button: the host
     /// drops the panel, which releases the WebView.
@@ -779,6 +856,9 @@ pub enum BrowserPanelEvent {
     ToggleDockRequested,
     /// 独立窗口条纹上的「返回对话」：关掉独立预览窗，主窗口回到对话页。
     BackToChat,
+    /// 「选择元素」选中了页面上的一个元素：宿主把它写成一行描述放进对话。
+    /// 拾取模式在选中那一刻已经退出，宿主不需要再回头关掉什么。
+    ElementPicked(Box<PickedElement>),
 }
 
 impl EventEmitter<BrowserPanelEvent> for BrowserPanel {}
@@ -787,10 +867,11 @@ impl BrowserPanel {
     pub fn new(
         base: String,
         initial: Vec<TabSpec>,
+        debug_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_with(base, initial, None, false, window, cx)
+        Self::new_with(base, initial, None, false, debug_mode, window, cx)
     }
 
     /// Build a panel, optionally restoring the active tab of a snapshot taken
@@ -800,11 +881,15 @@ impl BrowserPanel {
         initial: Vec<TabSpec>,
         active: Option<usize>,
         detached: bool,
+        debug_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // 拾取器的消息从这里进面板：`wry` 的回调在 WebView 自己的线程上跑，
+        // 改不了 GPUI 状态，只能先丢进通道，等 [`Self::pick_tick`] 来取。
+        let (pick_tx, pick_rx) = std::sync::mpsc::channel();
         let webview = cx.new(|cx| {
-            gpui_webview::WebView::build(wry::WebViewBuilder::new(), window, cx)
+            gpui_webview::WebView::build(picker_builder(wry::WebViewBuilder::new(), pick_tx), window, cx)
                 .expect("failed to create WebView")
         });
         let address_input = cx.new(|cx| {
@@ -822,13 +907,19 @@ impl BrowserPanel {
             webview,
             address_input,
             tab_scroll: ScrollHandle::new(),
+            picking: false,
+            debug_mode,
+            pick_inbox: pick_rx,
+            pick_tick_active: false,
             _subscriptions: Vec::new(),
         };
         for spec in initial {
             this.push_tab(spec);
         }
         if this.tabs.is_empty() {
-            this.push_tab(TabSpec::mini_app(&this.base));
+            // 没有指定标签就开一张空白页：默认去加载工作区 `index.html` 会在没有这个
+            // 文件的项目里直接开出一张 404。
+            this.push_tab(TabSpec::blank());
         }
         this.active = active
             .filter(|index| *index < this.tabs.len())
@@ -847,6 +938,15 @@ impl BrowserPanel {
         this.load_active(cx);
         this.sync_address(window, cx);
         this.reveal_active_tab();
+        // 空白页没什么可看的：光标直接落在地址栏，省得用户再点一下。
+        if this
+            .tabs
+            .get(this.active)
+            .is_some_and(|tab| tab.url == "about:blank")
+        {
+            this.address_input
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
         this
     }
 
@@ -1026,6 +1126,108 @@ impl BrowserPanel {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.load_active(cx);
+    }
+
+    /// 「选择元素」：切换拾取模式，按钮保持高亮表示模式还在。
+    ///
+    /// 开关状态在 Rust 这边，页面里的 `armed` 由 `evaluate_script` 下发：注入脚本
+    /// 每次导航都会重跑一遍、`armed` 跟着回到 `false`，所以页面加载完还得按当前
+    /// 开关再下发一次（见 [`Self::pick_tick`] 的 `PageLoaded`）。
+    fn toggle_picking(&mut self, cx: &mut Context<Self>) {
+        self.picking = !self.picking;
+        if self.picking {
+            // 拾取模式关着的这段时间里积下的消息（导航发的 `PageLoaded`）不该被当成
+            // 这一轮的新鲜事，尤其是别拿去重新下发开关。
+            while self.pick_inbox.try_recv().is_ok() {}
+            self.evaluate_page_script(picker::ARM_JS, cx);
+            self.ensure_pick_ticker(cx);
+        } else {
+            self.evaluate_page_script(picker::DISARM_JS, cx);
+        }
+        cx.notify();
+    }
+
+    /// 同步设置里的「调试模式」：关掉时顺带退出拾取模式——按钮会跟着消失，页面里
+    /// 那层高亮也得一起收掉，否则用户找不到退出的入口。
+    pub fn set_debug_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.debug_mode == on {
+            return;
+        }
+        self.debug_mode = on;
+        if !on && self.picking {
+            self.toggle_picking(cx);
+        }
+        cx.notify();
+    }
+
+    /// 在页面里跑一段脚本。页面还没加载完、或者脚本被 CSP 拦下时，脚本自己会短路
+    /// （见 `picker::ARM_JS` 的 `&&`），失败不往上报。
+    fn evaluate_page_script(&mut self, script: &str, cx: &mut Context<Self>) {
+        self.webview.update(cx, |view, _| {
+            let _ = view.evaluate_script(script);
+        });
+    }
+
+    /// 拾取轮询：只在拾取模式开着时才跑，退出后自己停掉（和 `ensure_lsp_ticker`
+    /// 同一个写法）。
+    fn ensure_pick_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.pick_tick_active || !self.picking {
+            return;
+        }
+        self.pick_tick_active = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(PICK_TICK_MS))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        this.pick_tick(cx);
+                        if this.picking {
+                            true
+                        } else {
+                            this.pick_tick_active = false;
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 收这一轮页面回传的消息：选中的元素交给宿主、页面里按 Esc 退出、页面加载完
+    /// 把开关重新下发。
+    fn pick_tick(&mut self, cx: &mut Context<Self>) {
+        let mut picked = None;
+        let mut cancelled = false;
+        let mut page_loaded = false;
+        while let Ok(message) = self.pick_inbox.try_recv() {
+            match message {
+                PickerInbox::FromPage(body) => match picker::parse(&body) {
+                    Some(picker::PageMessage::Pick(element)) => picked = Some(element),
+                    Some(picker::PageMessage::Cancel) => cancelled = true,
+                    None => {}
+                },
+                PickerInbox::PageLoaded => page_loaded = true,
+            }
+        }
+        if page_loaded && self.picking {
+            self.evaluate_page_script(picker::ARM_JS, cx);
+        }
+        if let Some(element) = picked {
+            // 页面那头选中时已经自己 disarm 了：这里跟着退出，按钮不再高亮，再点
+            // 一次就是重新开始拾取。
+            self.picking = false;
+            cx.emit(BrowserPanelEvent::ElementPicked(Box::new(element)));
+            cx.notify();
+        } else if cancelled && self.picking {
+            self.picking = false;
+            cx.notify();
+        }
     }
 
     /// What to carry over when the preview moves to the other placement: the
@@ -1343,6 +1545,51 @@ impl Render for BrowserPanel {
             )
             .child(address_box);
 
+        // 「选择元素」：脚本由 [`picker_builder`] 随 WebView 一起挂上，但按钮只在
+        // 设置里开着「调试模式」时出现（`set_debug_mode` 随开关同步）。
+        let toolbar = toolbar.when(self.debug_mode, |bar| {
+            bar.child(
+                ui::icon_btn(
+                    "preview-select-element",
+                    IconName::SquareDashedMousePointer,
+                    if self.picking {
+                        theme::BRAND_600
+                    } else {
+                        theme::INK_3
+                    },
+                    theme::SURFACE_SOFT,
+                )
+                .size(px(26.))
+                .when(self.picking, |s| {
+                    s.bg(c(theme::BRAND_50))
+                        .border_1()
+                        .border_color(c(theme::BRAND_600))
+                })
+                .tooltip({
+                    let hint: SharedString = if self.picking {
+                        crate::ui::i18n::tr(
+                            "退出选择元素",
+                            "Stop selecting elements",
+                        )
+                        .into()
+                    } else {
+                        crate::ui::i18n::tr(
+                            "选择元素：点页面上的元素发给对话",
+                            "Select an element on the page to send to the chat",
+                        )
+                        .into()
+                    };
+                    move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(hint.clone())
+                            .build(window, cx)
+                    }
+                })
+                .on_click(cx.listener(|this, _, _window, cx| {
+                    this.toggle_picking(cx);
+                })),
+            )
+        });
+
         let footer = ui::h_flex()
             .h(px(30.))
             .px(px(10.))
@@ -1385,8 +1632,8 @@ mod tests {
     // No `use super::*` here: the parent glob-imports `gpui_kit::*`, whose
     // `test` macro would shadow the built-in `#[test]` attribute.
     use super::{
-        csv_to_html, friendly_address, percent_decode, percent_encode, resolve_address,
-        reusable_tab_index, scan_documents, BrowserTab, TabKind,
+        csv_to_html, friendly_address, missing_page, percent_decode, percent_encode,
+        resolve_address, reusable_tab_index, scan_documents, BrowserTab, TabKind,
     };
 
     const BASE: &str = "http://127.0.0.1:4444";
@@ -1479,6 +1726,15 @@ mod tests {
             friendly_address(BASE, "https://example.com"),
             "https://example.com"
         );
+    }
+
+    #[test]
+    fn a_missing_file_gets_a_readable_page_instead_of_a_bare_404() {
+        let page = missing_page(std::path::Path::new("/w/app/<index>.html"));
+        assert!(page.starts_with("<!doctype html>"));
+        // 路径原样点名（作为说明的一部分），但尖括号要转义：那是一张网页。
+        assert!(page.contains("/w/app/&lt;index&gt;.html"));
+        assert!(page.contains("<p class=\"empty\">"));
     }
 
     #[test]

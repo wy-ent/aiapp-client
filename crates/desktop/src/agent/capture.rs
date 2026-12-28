@@ -9,17 +9,19 @@
 //! 落盘分两处：
 //!
 //! * `skill`：写 `<项目根>/.aiapp/skills/<id>/SKILL.md`（后台线程写盘，写完让技能
-//!   扫描缓存失效），随后 `/` 候选的「本项目」分组里就能看到它；
+//!   扫描缓存失效），随后 `/` 候选的「本项目」分组里就能看到它；远程项目
+//!   （`ssh://host/dir`）写在远端主机的同一个路径下，走 SSH（见 [`SkillStore`]）；
 //! * `rule` / `memory`：条目本身由 App 侧写进 `Project::capabilities`（agent 线程拿不到
 //!   chat store），这里只负责产出带 `AutoApplied` 状态的提示条。
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
 
 use crate::chat::{self, CapabilityKind, CaptureNotice, CaptureStatus};
 use crate::ui::i18n::tr;
+use crate::workspace::target::RemoteTarget;
 
 /// 沉淀工具名：模型通过它把一条项目能力交上来。
 pub const CAPTURE_TOOL: &str = "remember_project_capability";
@@ -29,6 +31,35 @@ pub const RULE_CHAR_LIMIT: usize = 200;
 /// 技能正文的字数上限。
 pub const SKILL_CHAR_LIMIT: usize = 1200;
 
+/// 项目技能包写到哪里：本地项目的 `.aiapp/skills/` 目录，或远程项目（SSH）在远端主机上的
+/// 同一个路径。远程项目的技能包同样是一等公民（能被 `/` 引用、能在项目详情里删）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkillStore {
+    /// 本地项目根：`<root>/.aiapp/skills/`。
+    Local(PathBuf),
+    /// 远程项目：`<远端目录>/.aiapp/skills/`，走 SSH 写 / 删。
+    Remote(RemoteTarget),
+}
+
+impl SkillStore {
+    /// 已经有了的技能包 id（挑一个不撞车的 id 用）。远程项目读 SSH 扫描缓存，
+    /// 没扫过就当场扫一次。
+    fn existing_skill_ids(&self) -> Vec<String> {
+        match self {
+            SkillStore::Local(root) => crate::skill::project_skills(root)
+                .skills
+                .into_iter()
+                .map(|skill| skill.id)
+                .collect(),
+            SkillStore::Remote(target) => crate::skill::ensure_remote_project_skills(target)
+                .skills
+                .into_iter()
+                .map(|skill| skill.id)
+                .collect(),
+        }
+    }
+}
+
 /// 一轮开始时这个项目的快照：agent 线程读不到 `App`，所以由 App 把判定需要的东西
 /// 抄一份交过来。`existing` / `existing_skills` 还会在落盘后追加，好让同一轮里重复
 /// 的沉淀也被判为 `duplicate`。
@@ -37,9 +68,9 @@ pub struct CaptureContext {
     /// 对话所属项目的 key（本地是规范路径，远程是 `ssh://<host>/<dir>`）；
     /// `None` = 这条对话还没归到任何项目（不沉淀）。
     pub project_key: Option<String>,
-    /// 项目的本地根目录（远程项目为 `None`）。
-    pub root: Option<std::path::PathBuf>,
-    /// 远程项目：写不了 `<项目根>/.aiapp/skills/`，技能只能走建议条。
+    /// 技能包写到哪里；`None` = 写不了（技能只能走建议条）。
+    pub skill_store: Option<SkillStore>,
+    /// 项目在远程主机上：写不了本地文件，写不了时的提示语要说清楚。
     pub remote: bool,
     /// 项目级「自动沉淀」开关。
     pub auto: bool,
@@ -150,22 +181,33 @@ pub fn remember(ctx: &mut CaptureContext, arguments: &str) -> (String, Option<Ca
             "Over {limit} characters, truncated; confirm before saving"
         ));
     }
-    if kind == CapabilityKind::Skill && ctx.remote {
-        downgrade = Some(
+    // 技能包写不了（远程主机配置没了 / 找不到项目目录）时只能出建议条，让用户改存规则。
+    if kind == CapabilityKind::Skill && ctx.skill_store.is_none() {
+        downgrade = Some(if ctx.remote {
             tr(
-                "远程项目不能写技能文件，可以改存为规则或记忆",
-                "A remote project cannot hold skill files; save it as a rule or memory instead",
+                "找不到这个远程主机的配置，技能文件写不了，可以改存为规则或记忆",
+                "No saved host for this remote project, so the skill file cannot be written; save it as a rule or memory instead",
             )
-            .to_string(),
-        );
-    } else if kind == CapabilityKind::Skill && ctx.root.is_none() {
-        downgrade = Some(
+        } else {
             tr(
                 "找不到这个项目的本地目录，技能文件写不了",
                 "The local directory of this project is unknown, so the skill file cannot be written",
             )
-            .to_string(),
-        );
+        }
+        .to_string());
+    }
+
+    // 远程项目的技能包列表是 SSH 缓存来的：写 / 去重之前先确保拿到最新的一份
+    // （缓存里没有就扫一次），否则同一条技能会被写两遍。
+    if kind == CapabilityKind::Skill {
+        if let Some(SkillStore::Remote(target)) = &ctx.skill_store {
+            let scan = crate::skill::ensure_remote_project_skills(target);
+            ctx.existing_skills = scan
+                .skills
+                .into_iter()
+                .map(|skill| (skill.id, chat::normalize_capture_text(&skill.instruction)))
+                .collect();
+        }
     }
 
     // 去重：同类里已经有同文（规则 / 记忆 / 手写记忆行 / 技能正文）就不再落一次。
@@ -188,18 +230,28 @@ pub fn remember(ctx: &mut CaptureContext, arguments: &str) -> (String, Option<Ca
     if auto {
         match kind {
             CapabilityKind::Skill => {
-                let root = ctx.root.clone().unwrap_or_default();
-                match write_skill(&root, &notice.title, &notice.text) {
-                    Ok(id) => {
-                        notice.status = CaptureStatus::AutoApplied;
-                        notice.target_id = id;
-                    }
-                    Err(err) => {
+                // `downgrade.is_none()` 已经保证了技能有地方可写。
+                match &ctx.skill_store {
+                    Some(store) => match write_skill(store, &notice.title, &notice.text) {
+                        Ok(id) => {
+                            notice.status = CaptureStatus::AutoApplied;
+                            notice.target_id = id;
+                        }
+                        Err(err) => {
+                            notice.status = CaptureStatus::Failed;
+                            notice.reason = crate::trf!(
+                                "写入 SKILL.md 失败：{err}",
+                                "Could not write SKILL.md: {err}"
+                            );
+                        }
+                    },
+                    None => {
                         notice.status = CaptureStatus::Failed;
-                        notice.reason = crate::trf!(
-                            "写入 SKILL.md 失败：{err}",
-                            "Could not write SKILL.md: {err}"
-                        );
+                        notice.reason = tr(
+                            "找不到项目技能的落盘去处，SKILL.md 没写",
+                            "No place to write the project skill, so SKILL.md was not written",
+                        )
+                        .to_string();
                     }
                 }
             }
@@ -252,25 +304,29 @@ pub fn remember(ctx: &mut CaptureContext, arguments: &str) -> (String, Option<Ca
 }
 
 /// 用户点建议条「存为技能」/ 重试时，App 侧照着落盘（与自动落盘走同一个写盘函数）。
-pub fn apply_skill(root: &Path, title: &str, text: &str) -> Result<String, String> {
-    write_skill(root, title, text)
+pub fn apply_skill(store: &SkillStore, title: &str, text: &str) -> Result<String, String> {
+    write_skill(store, title, text)
 }
 
-fn write_skill(root: &Path, title: &str, text: &str) -> Result<String, String> {
-    let id = write_skill_id(root, title, text);
-    crate::skill::write_project_skill(root, &id, title, &skill_desc(text), text)?;
+/// 写一个项目技能包（本地目录 / 远端主机），挑一个不撞车的 id 后返回它。
+fn write_skill(store: &SkillStore, title: &str, text: &str) -> Result<String, String> {
+    let id = pick_skill_id(&store.existing_skill_ids(), title);
+    let desc = skill_desc(text);
+    match store {
+        SkillStore::Local(root) => {
+            crate::skill::write_project_skill(root, &id, title, &desc, text)?;
+        }
+        SkillStore::Remote(target) => {
+            crate::skill::write_remote_project_skill(target, &id, title, &desc, text)?;
+        }
+    }
     Ok(id)
 }
 
 /// 给一个新技能包挑一个不撞车的 id：标题 slug（小写 ASCII 与数字）→ 非 ASCII 退化成
 /// `cap-<n>`；已有同名包就加 `-2`、`-3`…（最多试到 50）。
-fn write_skill_id(root: &Path, title: &str, _text: &str) -> String {
+fn pick_skill_id(existing: &[String], title: &str) -> String {
     let base = skill_slug(title);
-    let existing: Vec<String> = crate::skill::project_skills(root)
-        .skills
-        .into_iter()
-        .map(|skill| skill.id)
-        .collect();
     let mut candidate = base.clone();
     let mut suffix = 1usize;
     while existing.iter().any(|id| id == &candidate) && suffix < 50 {
@@ -459,7 +515,9 @@ mod tests {
     fn sample_ctx() -> CaptureContext {
         CaptureContext {
             project_key: Some("/tmp/demo".to_string()),
-            root: Some(std::env::temp_dir().join("aiapp-capture-unit")),
+            skill_store: Some(SkillStore::Local(
+                std::env::temp_dir().join("aiapp-capture-unit"),
+            )),
             remote: false,
             auto: true,
             conversation_id: "conv1".to_string(),
@@ -557,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn no_project_or_remote_skill_cannot_be_written() {
+    fn no_project_or_unwritable_skill_falls_back_to_a_suggestion() {
         // 没有项目的对话：直接拒收。
         let (content, notice) = remember(
             &mut CaptureContext::off(),
@@ -566,15 +624,49 @@ mod tests {
         assert!(notice.is_none());
         assert!(content.contains("rejected"));
 
-        // 远程项目：技能文件写不了，只能出建议条（用户可以改存规则）。
+        // 远程项目但找不到主机配置（技能没处可写）：只能出建议条，用户可以改存规则。
         let mut ctx = sample_ctx();
         ctx.remote = true;
-        ctx.root = None;
+        ctx.skill_store = None;
         let (content, notice) = remember(&mut ctx, &args("skill", "请求封装", "统一走 utils/request", "high"));
         let notice = notice.expect("offered as a suggestion");
         assert_eq!(notice.status, CaptureStatus::Suggested);
         assert_eq!(notice.kind, CapabilityKind::Skill);
         assert!(content.contains("suggested"));
+    }
+
+    #[test]
+    fn remote_skill_store_picks_a_free_id_against_cached_skills() {
+        // 远端扫描缓存的技能包：已有一个同名 id 时新技能包要换一个 `-2`。
+        let target = crate::workspace::target::RemoteTarget {
+            host_name: "dev-box".to_string(),
+            host: crate::core::prefs::HostConfig {
+                name: "dev-box".to_string(),
+                host: "127.0.0.1".to_string(),
+                user: "dev".to_string(),
+                ..Default::default()
+            },
+            dir: "/home/dev/app".to_string(),
+            password: None,
+        };
+        let key = target.project_key();
+        let store = SkillStore::Remote(target);
+        crate::skill::cache_remote_project_skills(
+            &key,
+            crate::skill::LocalScan {
+                skills: vec![crate::skill::Skill {
+                    id: "req".to_string(),
+                    name: "请求封装".to_string(),
+                    desc: "统一走 utils/request".to_string(),
+                    instruction: "统一走 utils/request".to_string(),
+                    source: crate::skill::SkillSource::Project,
+                    hue: crate::ui::theme::VIOLET,
+                }],
+                problems: Vec::new(),
+            },
+        );
+        assert_eq!(store.existing_skill_ids(), vec!["req".to_string()]);
+        assert_eq!(pick_skill_id(&store.existing_skill_ids(), "Req"), "req-2");
     }
 
     #[test]
@@ -596,7 +688,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let mut ctx = sample_ctx();
-        ctx.root = Some(root.clone());
+        ctx.skill_store = Some(SkillStore::Local(root.clone()));
         let (content, notice) = remember(
             &mut ctx,
             &args("skill", "Uniapp Request Wrapper", "统一走 utils/request，不要在页面里直接 uni.request", "high"),

@@ -21,7 +21,11 @@ snapshot = ["gpui-kit/test-support", "dep:image"]
 [dependencies]
 # `syntect`: the component library's syntax highlighting backend. Without it the
 # code editor keeps a no-op highlighter factory and source files render flat.
-gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "syntect"] }
+# `inspector`: 元素拾取（`preview/mod.rs` 的 web 拾取之外，设置里开「调试模式」时
+# 还能在界面上选 aiapp 自己的控件）。gpui-fast / gpui-component 原本只在
+# `debug_assertions` 下编译它，这个 feature 让正式版也能用——代价是所有元素都记一份
+# 路径信息。
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "syntect", "inspector"] }
 gpui-webview = { version = "1.1.0", default-features = false, features = ["gpui-fast"] }
 wry = "0.57.3"
 serde = { version = "1", features = ["derive"] }

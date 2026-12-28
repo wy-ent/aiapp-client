@@ -948,6 +948,11 @@ pub struct RequirementConfirmation {
     /// 有值时确认卡片上会多一个「查看设计稿」入口，用户点一下就能回到那张稿子。
     #[serde(default)]
     pub draft: Option<String>,
+    /// 自动编辑模式下的高危确认：卡片长成「允许一次 / 始终允许 ▾（本对话 · 始终）
+    /// / 拒绝 ▾（本次 · 本对话 · 始终）」那条操作栏，`options` 为空。老数据缺字段按
+    /// `false` 处理（走普通的选项列表）。
+    #[serde(default)]
+    pub scoped_choices: bool,
 }
 
 /// A byte range of [`RequirementConfirmation::question`] to highlight.
@@ -972,6 +977,7 @@ impl RequirementConfirmation {
             resolved_custom: false,
             highlights: Vec::new(),
             draft: None,
+            scoped_choices: false,
         }
     }
 
@@ -985,6 +991,7 @@ impl RequirementConfirmation {
             resolved_custom: false,
             highlights: Vec::new(),
             draft: None,
+            scoped_choices: false,
         }
     }
 
@@ -998,6 +1005,19 @@ impl RequirementConfirmation {
     /// Highlight the high-risk keywords inside `question`.
     pub fn with_highlights(mut self, highlights: Vec<RiskSpan>) -> Self {
         self.highlights = highlights;
+        self
+    }
+
+    /// 换成「允许一次 / 始终允许（本对话 · 始终）/ 拒绝（本次 · 本对话 · 始终）」
+    /// 那条带范围的操作栏（自动编辑模式下的高危确认用）。
+    pub fn with_scoped_choices(mut self) -> Self {
+        self.scoped_choices = true;
+        self
+    }
+
+    /// 卡片一出现就已经有答案（例如之前选过「拒绝 · 本对话 / 始终」，这次不再问）。
+    pub fn resolved_with(mut self, answer: impl Into<String>) -> Self {
+        self.resolved = Some(answer.into());
         self
     }
 }
@@ -1690,10 +1710,27 @@ pub struct Conversation {
     /// 那份配置的主模型。和 `model_id` 一起存在 chat_store.json 里，重启后还在。
     #[serde(default)]
     pub model_name: Option<String>,
+    /// 这条对话给外部 CLI 智能体选的模型（CLI 自己报出来的 `slug`，如 `gpt-5.4`）。
+    /// `None` / 空 = 由 CLI 自己决定（不传模型参数）。和 `model_name` 是两回事：
+    /// `model_name` 管的是客户端自己的模型循环。老数据缺字段按 `None` 处理。
+    #[serde(default)]
+    pub cli_model: Option<String>,
     /// 这条对话选的智能体档案 id（`Prefs::agents` 里的 id）。`None` / 空 = 内置的
     /// 通用助手。按对话存在 chat_store.json 里，重启后还在；切换对下一条消息生效。
     #[serde(default)]
     pub agent_id: Option<String>,
+    /// 「本对话拒绝高危操作」：权限确认卡片上选过「拒绝 · 本对话」后置上，之后这条
+    /// 对话里自动编辑模式下本该弹卡片的高危命令直接拒绝、不再询问。切换权限模式时
+    /// 清掉。老数据缺字段按 `false` 处理。
+    #[serde(default)]
+    pub deny_high_risk: bool,
+    /// 这条对话**临时**选的工作区目录（绝对路径）：用户挑了一个还没有项目记录的
+    /// 文件夹，只给这条对话当工作目录 —— 不建项目、不进侧栏项目列表。有项目记录的
+    /// 文件夹不走这里：那种对话会被挪进那个项目（见
+    /// [`ChatStore::bind_conversation_to_project`]），由项目决定工作目录。
+    /// 老数据缺字段按 `None` 处理。
+    #[serde(default)]
+    pub temp_workspace: Option<String>,
 }
 
 impl Conversation {
@@ -1731,7 +1768,10 @@ impl Conversation {
             picked_items: Vec::new(),
             model_id: None,
             model_name: None,
+            cli_model: None,
             agent_id: None,
+            deny_high_risk: false,
+            temp_workspace: None,
         }
     }
 
@@ -1744,16 +1784,17 @@ impl Conversation {
         self.effective_skills_in(None)
     }
 
-    /// 带项目上下文的 [`Conversation::effective_skills`]：`root` 是这个项目自己的
-    /// 本地根目录时，项目自建的技能包（`<root>/.aiapp/skills/`）也能按 id 解析出来。
-    pub fn effective_skills_in(&self, root: Option<&std::path::Path>) -> Vec<Skill> {
+    /// 带项目上下文的 [`Conversation::effective_skills`]：`project_key` 是这个项目的
+    /// key（本地根目录或远程 `ssh://host/dir`）时，项目自建的技能包
+    /// （`<项目根>/.aiapp/skills/`）也能按 id 解析出来。
+    pub fn effective_skills_in(&self, project_key: Option<&str>) -> Vec<Skill> {
         let ids: Vec<&str> = if self.skills.is_empty() && !self.skills_explicit {
             self.capability.skill_ids().to_vec()
         } else {
             self.skills.iter().map(String::as_str).collect()
         };
         ids.into_iter()
-            .filter_map(|id| crate::skill::lookup_in(root, id))
+            .filter_map(|id| crate::skill::lookup_in(project_key, id))
             .collect()
     }
 
@@ -3411,6 +3452,28 @@ pub fn truncate_item_text(text: &str, limit: usize) -> String {
     out
 }
 
+/// 「需求与待办」弹窗里一行描述预览：换行 / 连续空白压成单个空格，再按字符数
+/// 截断加省略号。描述为空（或只有空白）返回 `None`，调用处就不画这一行。
+pub fn item_detail_preview(detail: &str, limit: usize) -> Option<String> {
+    let mut collapsed = String::new();
+    let mut gap = false;
+    for ch in detail.trim().chars() {
+        if ch.is_whitespace() {
+            gap = !collapsed.is_empty();
+            continue;
+        }
+        if gap {
+            collapsed.push(' ');
+            gap = false;
+        }
+        collapsed.push(ch);
+    }
+    if collapsed.is_empty() || limit == 0 {
+        return None;
+    }
+    Some(truncate_item_text(&collapsed, limit))
+}
+
 fn item_created_by_label(created_by: &Option<String>) -> Option<String> {
     let by = created_by.as_deref()?;
     if by == "ai" {
@@ -3547,6 +3610,46 @@ impl Project {
         match self.requirement_mut(id) {
             Some(req) => {
                 req.priority = priority;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 行内改一条需求的标题 / 描述 / 优先级。标题截断后为空就什么都不改（返回
+    /// `false`，调用处留着编辑表单让用户补上）。
+    pub fn update_requirement(
+        &mut self,
+        id: &str,
+        title: &str,
+        detail: &str,
+        priority: ItemPriority,
+    ) -> bool {
+        let title = truncate_item_text(title, ITEM_TITLE_CHAR_LIMIT);
+        if title.is_empty() {
+            return false;
+        }
+        let detail = truncate_item_text(detail, ITEM_DETAIL_CHAR_LIMIT);
+        match self.requirement_mut(id) {
+            Some(req) => {
+                req.title = title;
+                req.detail = detail;
+                req.priority = priority;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 行内改一条待办的文本。截断后为空就什么都不改（返回 `false`）。
+    pub fn update_todo_text(&mut self, id: &str, text: &str) -> bool {
+        let text = truncate_item_text(text, ITEM_TITLE_CHAR_LIMIT);
+        if text.is_empty() {
+            return false;
+        }
+        match self.todos.iter_mut().find(|todo| todo.id == id) {
+            Some(todo) => {
+                todo.text = text;
                 true
             }
             None => false,
@@ -3781,6 +3884,12 @@ impl Project {
         self.parent.is_some()
     }
 
+    /// 未绑定项目的保留桶（见 [`UNBOUND_PROJECT_KEY`]）：不是真正的项目，侧栏不把它
+    /// 当项目分组列，也不参与项目级配置。
+    pub fn is_unbound(&self) -> bool {
+        is_unbound_key(&self.path)
+    }
+
     /// 侧栏项目名称用的颜色：用户设了就用它，没设就按项目 key 自动配色。
     pub fn color_hex(&self) -> u32 {
         self.color.unwrap_or_else(|| auto_project_color(&self.path))
@@ -3973,6 +4082,20 @@ pub fn rank_is_hidden_by_preview(rank: usize) -> bool {
     rank >= CONVERSATION_PREVIEW_LIMIT
 }
 
+/// 未绑定项目对话的保留 key。
+///
+/// 侧栏顶部「新对话」开出来的对话不绑定任何项目，先挂在这个桶里：它不是一个项目 ——
+/// [`ChatStore::sidebar_projects`] 不列它，侧栏也不给它分组表头，桶里的对话直接列在
+/// 列表最上面。用户选了一个**有项目记录**的文件夹之后，对话会被挪进那个项目
+/// （见 [`ChatStore::bind_conversation_to_project`]）；没有项目记录的文件夹不建项目，
+/// 对话留在桶里。
+pub const UNBOUND_PROJECT_KEY: &str = "chat://unbound";
+
+/// 一条对话是不是还没有绑定项目（挂在未绑定桶里）。
+pub fn is_unbound_key(key: &str) -> bool {
+    key == UNBOUND_PROJECT_KEY
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ChatStore {
     #[serde(default)]
@@ -4024,10 +4147,168 @@ impl ChatStore {
         let mut tops: Vec<&Project> = self
             .projects
             .iter()
-            .filter(|project| !self.is_nested_sub_project(project))
+            // 未绑定项目的桶不是一个项目：它没有分组表头，对话直接列在侧栏最上面
+            // （见 [`ChatStore::unbound_conversations`]）。
+            .filter(|project| !project.is_unbound() && !self.is_nested_sub_project(project))
             .collect();
         tops.sort_by(|a, b| self.group_activity_at(b).cmp(&self.group_activity_at(a)));
         tops
+    }
+
+    /// 未绑定项目的对话：侧栏顶部「新对话」开出来、还没绑定项目的对话，排在最上面
+    /// （置顶优先，其余按最近更新倒序，与项目分组内同一个排序）。
+    pub fn unbound_conversations(&self) -> Vec<&Conversation> {
+        match self.projects.iter().find(|project| project.is_unbound()) {
+            Some(bucket) => bucket.sorted_conversations(),
+            None => Vec::new(),
+        }
+    }
+
+    /// 一条对话是不是还没有绑定项目。
+    pub fn conversation_is_unbound(&self, conversation_id: &str) -> bool {
+        self.projects.iter().any(|project| {
+            project.is_unbound() && project.conversations.iter().any(|c| c.id == conversation_id)
+        })
+    }
+
+    /// 一条对话临时选的工作区目录（绝对路径）：只有挂在未绑定桶里、并且用户给它
+    /// 挑过一个没有项目记录的文件夹的对话才有。
+    pub fn conversation_temp_workspace(&self, conversation_id: &str) -> Option<&str> {
+        let bucket = self.projects.iter().find(|project| project.is_unbound())?;
+        bucket
+            .conversations
+            .iter()
+            .find(|c| c.id == conversation_id)
+            .and_then(|conv| conv.temp_workspace.as_deref())
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+    }
+
+    /// 记下 / 清掉一条未绑定对话的临时工作区。对话不在未绑定桶里就返回 `false`：
+    /// 那种对话的工作目录由它所属的项目决定，不该再挂一个临时目录。
+    pub fn set_conversation_temp_workspace(
+        &mut self,
+        conversation_id: &str,
+        dir: Option<&str>,
+    ) -> bool {
+        let Some(bucket) = self.projects.iter_mut().find(|project| project.is_unbound()) else {
+            return false;
+        };
+        let Some(conv) = bucket
+            .conversations
+            .iter_mut()
+            .find(|c| c.id == conversation_id)
+        else {
+            return false;
+        };
+        conv.temp_workspace = dir
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(str::to_string);
+        true
+    }
+
+    /// 把一条未绑定对话的临时工作区保存为项目：按那个目录建（或复用）项目条目，
+    /// 对话归入其中，临时工作区字段随之作废。返回落地的项目 key；对话没有临时
+    /// 工作区、或归入失败返回 `None`（对话留在未绑定桶里不动）。
+    pub fn save_temp_workspace_as_project(
+        &mut self,
+        conversation_id: &str,
+        now: u64,
+    ) -> Option<String> {
+        let dir = self.conversation_temp_workspace(conversation_id)?.to_string();
+        // 删掉过的目录重新存成项目：清掉删除记录，之后和普通项目一样保存、重启还原。
+        self.revive_project(&dir);
+        // 名字留空：由目录名兜底，和「打开工作目录」建出来的项目同名。
+        let index = self.ensure_project(&dir, "", now);
+        if !self.bind_conversation_to_project(conversation_id, index) {
+            return None;
+        }
+        Some(dir)
+    }
+
+    /// 未绑定桶的下标；没有就建一个（桶是懒创建的，普通路径不会碰到它）。
+    fn unbound_bucket_index(&mut self, now: u64) -> usize {
+        if let Some(index) = self
+            .projects
+            .iter()
+            .position(|project| project.is_unbound())
+        {
+            return index;
+        }
+        self.projects.push(Project {
+            path: UNBOUND_PROJECT_KEY.to_string(),
+            name: crate::ui::i18n::tr("未绑定项目", "No project").to_string(),
+            last_opened_at: now,
+            remote: None,
+            conversations: Vec::new(),
+            active_conversation: None,
+            memory: String::new(),
+            team: ProjectTeam::default(),
+            capabilities: ProjectCapabilities::default(),
+            parent: None,
+            closed: false,
+            color: None,
+            requirements: Vec::new(),
+            todos: Vec::new(),
+        });
+        self.projects.len() - 1
+    }
+
+    /// 在未绑定桶里开一条新对话（侧栏顶部「新对话」）：不建项目、不绑任何工作目录。
+    pub fn create_unbound_conversation(
+        &mut self,
+        title: &str,
+        permission: PermissionMode,
+        mode: ChatMode,
+        messages: Vec<AiMessage>,
+        now: u64,
+    ) -> String {
+        let index = self.unbound_bucket_index(now);
+        self.create_conversation(index, title, permission, mode, messages, now)
+    }
+
+    /// 把一条未绑定对话挪进 `project_index` 指向的已有项目：用户在「绑定项目」里
+    /// 选了已有项目，或者选中的文件夹本来就有项目记录（调用方先确认过记录存在 ——
+    /// 没有记录的文件夹不建项目）。返回是否真的挪了。
+    pub fn bind_conversation_to_project(
+        &mut self,
+        conversation_id: &str,
+        project_index: usize,
+    ) -> bool {
+        if self.projects.get(project_index).is_none_or(Project::is_unbound) {
+            return false;
+        }
+        let Some(bucket_index) = self
+            .projects
+            .iter()
+            .position(|project| project.is_unbound())
+        else {
+            return false;
+        };
+        if bucket_index == project_index {
+            return false;
+        }
+        let Some(pos) = self.projects[bucket_index]
+            .conversations
+            .iter()
+            .position(|c| c.id == conversation_id)
+        else {
+            return false;
+        };
+        let mut conv = self.projects[bucket_index].conversations.remove(pos);
+        // 进了项目之后工作目录由项目决定：临时工作区跟着作废，别留着一条会让人
+        // 误以为还在用那个文件夹的字段。
+        conv.temp_workspace = None;
+        if self.projects[bucket_index].active_conversation.as_deref() == Some(conversation_id) {
+            self.projects[bucket_index].active_conversation = None;
+            self.projects[bucket_index].active_conversation =
+                self.projects[bucket_index].latest_conversation_id();
+        }
+        self.projects[project_index].conversations.push(conv);
+        self.projects[project_index].active_conversation = Some(conversation_id.to_string());
+        self.active_conversation = Some(conversation_id.to_string());
+        true
     }
 
     /// 一个顶层项目分组最近的活动时间：它自己与名下（未关闭的）子项目的最新
@@ -4148,6 +4429,10 @@ impl ChatStore {
     /// 单独留下就成了看不见的孤儿。删掉的 key 记进 [`ChatStore::deleted_projects`]，
     /// 这样重启后不会被启动流程又加回来（见 [`ChatStore::project_is_deleted`]）。
     pub fn remove_project(&mut self, path: &str) -> Vec<String> {
+        // 未绑定桶不是用户删得掉的项目：它里面的对话一条条删（删对话或归档）就空了。
+        if is_unbound_key(path) {
+            return Vec::new();
+        }
         if self.project_index(path).is_none() {
             return Vec::new();
         }
@@ -4187,6 +4472,44 @@ impl ChatStore {
     /// [`ChatStore::deleted_projects`]）。
     pub fn project_is_deleted(&self, path: &str) -> bool {
         self.deleted_projects.iter().any(|key| key == path)
+    }
+
+    /// 远程主机改名：引用这台主机的项目跟着搬过去——项目 key
+    /// （`ssh://<old>/<dir>` → `ssh://<new>/<dir>`）、`remote.host_name`、
+    /// 子项目的 `parent` 引用，以及 [`ChatStore::deleted_projects`] 里的删除记录
+    /// （不改的话改名后删掉的项目又会被自动加回侧栏）。
+    ///
+    /// 返回 key 真的变了的 `(旧 key, 新 key)`：调用方据此把按 key 命名的产物目录
+    /// 一起搬走。同名 / 空名字直接返回空列表。
+    pub fn rename_remote_host(&mut self, old_name: &str, new_name: &str) -> Vec<(String, String)> {
+        if old_name.is_empty() || new_name.is_empty() || old_name == new_name {
+            return Vec::new();
+        }
+        let old_prefix = format!("ssh://{old_name}/");
+        let new_prefix = format!("ssh://{new_name}/");
+        let rekey = |key: &str| -> String {
+            match key.strip_prefix(&old_prefix) {
+                Some(rest) => format!("{new_prefix}{rest}"),
+                None => key.to_string(),
+            }
+        };
+        let mut rekeyed: Vec<(String, String)> = Vec::new();
+        for project in &mut self.projects {
+            let before = project.path.clone();
+            let after = rekey(&before);
+            if after != before {
+                project.path = after.clone();
+                rekeyed.push((before, after));
+            }
+            project.parent = project.parent.as_deref().map(rekey);
+            if let Some(remote) = project.remote.as_mut() {
+                if remote.host_name == old_name {
+                    remote.host_name = new_name.to_string();
+                }
+            }
+        }
+        self.deleted_projects = self.deleted_projects.iter().map(|key| rekey(key)).collect();
+        rekeyed
     }
 
     /// 用户主动再打开一个删掉过的项目（打开工作目录 / 命令行指定 / 在这里新建对话）：
@@ -4454,6 +4777,11 @@ impl ChatStore {
     ) -> Vec<String> {
         let mut archived = Vec::new();
         for project in &mut self.projects {
+            // 未绑定桶不按保留条数归档：那些对话是用户主动开的，没有「挂在某个项目
+            // 下面的老对话」这一说。
+            if project.is_unbound() {
+                continue;
+            }
             archived.extend(project.archive_conversations(limit, &protected));
         }
         archived
@@ -4977,6 +5305,17 @@ pub struct ContextEstimate {
     pub breakdown: ContextBreakdown,
 }
 
+/// What the agent reported about one request: the request it really sent and
+/// the complete request that was cut down from it (all history plus this
+/// turn's tool results), which is how big the conversation really is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContextFootprint {
+    pub sent: ContextEstimate,
+    pub full: ContextEstimate,
+    /// Tokens of earlier history that compaction left out of `sent`.
+    pub compacted: u64,
+}
+
 /// Cumulative usage and latest context split of one conversation. Persisted
 /// with the conversation so the stats panel survives a restart.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -4999,6 +5338,14 @@ pub struct ConversationStats {
     /// Cached tokens of the latest request.
     #[serde(default)]
     pub last_cached_tokens: u64,
+    /// Completion tokens of the latest request (CLI 对话的「本轮输出」用它；内置
+    /// 模型看的是累计值，这里同样记着不亏).
+    #[serde(default)]
+    pub last_completion_tokens: u64,
+    /// Thinking tokens inside the latest request's completion (CLI 报回的
+    /// `reasoning_output_tokens`，已含在 `last_completion_tokens` 里).
+    #[serde(default)]
+    pub last_reasoning_tokens: u64,
     /// Context split of the latest request, when the provider/agent reported it.
     #[serde(default)]
     pub last_breakdown: ContextBreakdown,
@@ -5014,6 +5361,25 @@ pub struct ConversationStats {
     /// (the summary call failed, so they were dropped instead).
     #[serde(default)]
     pub last_dropped: usize,
+    /// Provider-calibrated size of the whole conversation: what the complete
+    /// history (every message plus the tool results of past turns) costs when
+    /// one request carries all of it. It is the anchor the context occupancy is
+    /// measured from — the provider number, scaled by how far the complete
+    /// request was from the one it actually served.
+    #[serde(default)]
+    pub anchor_tokens: u64,
+    /// Local estimate of the conversation text when `anchor_tokens` was
+    /// recorded, so later growth of the history can be added on top of it.
+    #[serde(default)]
+    pub anchor_estimate: u64,
+    /// Message count when `anchor_tokens` was recorded: a conversation that
+    /// lost messages since no longer matches the anchor.
+    #[serde(default)]
+    pub anchor_message_count: usize,
+    /// Context split of the complete request (tool results included) of the
+    /// last finished turn.
+    #[serde(default)]
+    pub last_full_breakdown: ContextBreakdown,
     /// True once at least one provider `usage` object was recorded.
     #[serde(default)]
     pub has_usage: bool,
@@ -5045,6 +5411,8 @@ impl ConversationStats {
         self.has_usage = true;
         self.last_prompt_tokens = usage.prompt_tokens;
         self.last_cached_tokens = usage.cached_tokens;
+        self.last_completion_tokens = usage.completion_tokens;
+        self.last_reasoning_tokens = usage.reasoning_tokens;
     }
 
     /// Cache hit rate: prefers the latest request (what the next request will
@@ -5065,6 +5433,53 @@ impl ConversationStats {
     /// True when the stored context split still matches the conversation.
     pub fn breakdown_matches(&self, message_count: usize) -> bool {
         !self.last_breakdown.is_zero() && self.last_message_count == message_count
+    }
+
+    /// Record the anchor the context occupancy is measured from.
+    ///
+    /// `provider_prompt` is what the provider counted for the request it really
+    /// served, `sent_estimate` our estimate of that same request and
+    /// `full_estimate` our estimate of the complete request it was cut down
+    /// from (the whole history plus this turn's tool results). Scaling the real
+    /// provider count by `full_estimate / sent_estimate` turns it into the size
+    /// the whole conversation would occupy — a number no provider reports once
+    /// the request has to be compacted.
+    ///
+    /// `local_estimate` / `message_count` describe the conversation text after
+    /// the turn, so growth of the history afterwards can be added on top.
+    pub fn record_context_anchor(
+        &mut self,
+        provider_prompt: u64,
+        sent_estimate: u64,
+        full_estimate: u64,
+        local_estimate: u64,
+        message_count: usize,
+    ) {
+        if provider_prompt == 0 || sent_estimate == 0 || full_estimate == 0 {
+            return;
+        }
+        let scaled = provider_prompt.saturating_mul(full_estimate) / sent_estimate;
+        self.anchor_tokens = scaled.max(full_estimate);
+        self.anchor_estimate = local_estimate;
+        self.anchor_message_count = message_count;
+    }
+
+    /// Size of the whole conversation in tokens, for a conversation whose
+    /// current local (text-only) estimate is `local_estimate` and which has
+    /// `message_count` messages.
+    ///
+    /// The anchor is the only provider-numbered floor there is; from there the
+    /// history only grows, so the growth of the local estimate since the anchor
+    /// is added on top. A conversation that lost messages since (the anchor no
+    /// longer describes it) falls back to the local estimate alone.
+    pub fn context_occupancy(&self, local_estimate: u64, message_count: usize) -> u64 {
+        let anchored = if self.anchor_tokens > 0 && message_count >= self.anchor_message_count {
+            self.anchor_tokens
+                .saturating_add(local_estimate.saturating_sub(self.anchor_estimate))
+        } else {
+            0
+        };
+        local_estimate.max(anchored)
     }
 }
 
@@ -5668,6 +6083,7 @@ mod tests {
             completion_tokens: 200,
             total_tokens: 1200,
             cached_tokens: 600,
+            reasoning_tokens: 0,
         };
         stats.record_usage(2, &usage);
         stats.record_last_request(&usage);
@@ -5683,6 +6099,7 @@ mod tests {
             completion_tokens: 100,
             total_tokens: 1600,
             cached_tokens: 1200,
+            reasoning_tokens: 30,
         };
         stats.record_usage(1, &usage2);
         stats.record_last_request(&usage2);
@@ -5690,6 +6107,9 @@ mod tests {
         assert_eq!(stats.prompt_tokens, 2500);
         assert_eq!(stats.cached_tokens, 1800);
         assert_eq!(stats.last_prompt_tokens, 1500);
+        // 最近一次请求的输出 / 思考也记着：CLI 对话的统计面板靠它显示「本轮输出」。
+        assert_eq!(stats.last_completion_tokens, 100);
+        assert_eq!(stats.last_reasoning_tokens, 30);
         assert!((stats.cache_hit_rate().unwrap() - 0.8).abs() < 0.001);
         // A turn with several model calls must not add their prompt tokens up
         // into the occupancy: only the last request describes one context.
@@ -5698,6 +6118,7 @@ mod tests {
             completion_tokens: 300,
             total_tokens: 5300,
             cached_tokens: 1000,
+            reasoning_tokens: 0,
         };
         stats.record_usage(3, &summed);
         stats.record_last_request(&usage2);
@@ -5727,6 +6148,35 @@ mod tests {
         let back: ConversationStats = serde_json::from_str(&text).unwrap();
         assert_eq!(back.last_summarized, 3);
         assert_eq!(back.last_dropped, 1);
+    }
+
+    #[test]
+    fn context_occupancy_keeps_the_provider_watermark_and_adds_growth() {
+        let mut stats = ConversationStats::default();
+        // Nothing measured yet: the local estimate is all there is.
+        assert_eq!(stats.context_occupancy(30_000, 4), 30_000);
+        // A compaction turn: the provider counted 50k for the request our
+        // estimate put at 14k, while the complete request would have been 30k.
+        // The whole conversation is thus 50k * 30k / 14k ≈ 107k, not 50k — and
+        // certainly not the 14k the compacted request looked like.
+        stats.record_context_anchor(50_000, 14_000, 30_000, 12_000, 4);
+        assert_eq!(stats.anchor_tokens, 107_142);
+        let after_compaction = stats.context_occupancy(12_000, 4);
+        assert_eq!(after_compaction, 107_142);
+        // Two messages later the history has grown by 5k of text: the anchor
+        // grows with it instead of collapsing back to the sent request.
+        assert_eq!(stats.context_occupancy(17_000, 6), 112_142);
+        // A conversation that lost messages no longer matches the anchor.
+        assert_eq!(stats.context_occupancy(9_000, 2), 9_000);
+        // The anchor rides on top of the local estimate: whatever the text
+        // grows to, the provider-scale watermark grows with it.
+        assert_eq!(stats.context_occupancy(200_000, 6), 107_142 + (200_000 - 12_000));
+        // Incomplete numbers never move the anchor.
+        let before = stats.clone();
+        stats.record_context_anchor(0, 14_000, 30_000, 12_000, 4);
+        stats.record_context_anchor(50_000, 0, 30_000, 12_000, 4);
+        stats.record_context_anchor(50_000, 14_000, 0, 12_000, 4);
+        assert_eq!(stats, before);
     }
 
     #[test]
@@ -7266,6 +7716,178 @@ mod tests {
     }
 
     #[test]
+    fn unbound_conversations_list_first_and_bind_to_an_existing_project() {
+        let mut store = ChatStore::default();
+        store.ensure_project("/local/a", "a", 10);
+        let unbound_a = store.create_unbound_conversation(
+            "新对话",
+            PermissionMode::AutoEdit,
+            ChatMode::Edit,
+            Vec::new(),
+            100,
+        );
+        let unbound_b = store.create_unbound_conversation(
+            "再开一条",
+            PermissionMode::AutoEdit,
+            ChatMode::Edit,
+            Vec::new(),
+            200,
+        );
+        // 未绑定桶不是一个项目：侧栏的项目分组里没有它。
+        assert_eq!(
+            store
+                .sidebar_projects()
+                .iter()
+                .map(|p| p.path.clone())
+                .collect::<Vec<_>>(),
+            vec!["/local/a"]
+        );
+        assert!(store.conversation_is_unbound(&unbound_a));
+        // 侧栏最上面那份「未绑定对话」列表按最近更新倒序。
+        assert_eq!(
+            store
+                .unbound_conversations()
+                .iter()
+                .map(|c| c.id.clone())
+                .collect::<Vec<_>>(),
+            vec![unbound_b.clone(), unbound_a.clone()]
+        );
+
+        // 绑定到已有项目：对话从桶里挪进那个项目，桶空了就不再出现在未绑定列表里。
+        let project = store.project_index("/local/a").unwrap();
+        assert!(store.bind_conversation_to_project(&unbound_a, project));
+        assert!(!store.conversation_is_unbound(&unbound_a));
+        assert!(store.project("/local/a").unwrap().conversations.iter().any(|c| c.id == unbound_a));
+        assert_eq!(
+            store
+                .unbound_conversations()
+                .iter()
+                .map(|c| c.id.clone())
+                .collect::<Vec<_>>(),
+            vec![unbound_b.clone()]
+        );
+        // 未绑定桶自己不能被当成绑定目标。
+        let bucket = store.project_index(UNBOUND_PROJECT_KEY).unwrap();
+        assert!(!store.bind_conversation_to_project(&unbound_b, bucket));
+        // 未绑定桶也不能被「删除项目」删掉。
+        assert!(store.remove_project(UNBOUND_PROJECT_KEY).is_empty());
+        assert!(store.project(UNBOUND_PROJECT_KEY).is_some());
+    }
+
+    #[test]
+    fn a_temp_workspace_sticks_to_one_unbound_chat_until_it_joins_a_project() {
+        let mut store = ChatStore::default();
+        store.ensure_project("/local/a", "a", 10);
+        let unbound = store.create_unbound_conversation(
+            "新对话",
+            PermissionMode::AutoEdit,
+            ChatMode::Edit,
+            Vec::new(),
+            100,
+        );
+        let other = store.create_unbound_conversation(
+            "再开一条",
+            PermissionMode::AutoEdit,
+            ChatMode::Edit,
+            Vec::new(),
+            200,
+        );
+        // 还没挑文件夹：没有临时工作区。
+        assert_eq!(store.conversation_temp_workspace(&unbound), None);
+
+        // 挑了一个没有项目记录的文件夹：只有这条对话拿到它，另开的一条不受影响。
+        assert!(store.set_conversation_temp_workspace(&unbound, Some("/tmp/landing")));
+        assert_eq!(
+            store.conversation_temp_workspace(&unbound),
+            Some("/tmp/landing")
+        );
+        assert_eq!(store.conversation_temp_workspace(&other), None);
+        // 空串 / 全空白等于没设，不能留一个空目录当工作区。
+        assert!(store.set_conversation_temp_workspace(&other, Some("   ")));
+        assert_eq!(store.conversation_temp_workspace(&other), None);
+        // 它仍然挂在未绑定桶里：临时工作区不建项目，也不进侧栏项目列表。
+        assert!(store.conversation_is_unbound(&unbound));
+        assert_eq!(
+            store
+                .sidebar_projects()
+                .iter()
+                .map(|p| p.path.clone())
+                .collect::<Vec<_>>(),
+            vec!["/local/a"]
+        );
+
+        // 存盘再读回来还在。
+        let json = serde_json::to_string(&store).unwrap();
+        let loaded: ChatStore = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            loaded.conversation_temp_workspace(&unbound),
+            Some("/tmp/landing")
+        );
+
+        // 对话进了项目：工作目录由项目决定，临时工作区跟着清掉。
+        let project = store.project_index("/local/a").unwrap();
+        assert!(store.bind_conversation_to_project(&unbound, project));
+        assert_eq!(store.conversation_temp_workspace(&unbound), None);
+        // 已经在项目里的对话不能再挂临时工作区。
+        assert!(!store.set_conversation_temp_workspace(&unbound, Some("/tmp/x")));
+    }
+
+    #[test]
+    fn saving_a_temp_workspace_as_project_creates_the_project_and_moves_the_chat() {
+        let mut store = ChatStore::default();
+        store.ensure_project("/local/a", "a", 10);
+        let unbound = store.create_unbound_conversation(
+            "新对话",
+            PermissionMode::AutoEdit,
+            ChatMode::Edit,
+            Vec::new(),
+            100,
+        );
+        // 没有临时工作区：没什么可保存的。
+        assert_eq!(store.save_temp_workspace_as_project(&unbound, 200), None);
+        assert!(store.conversation_is_unbound(&unbound));
+
+        assert!(store.set_conversation_temp_workspace(&unbound, Some("/tmp/landing")));
+        assert_eq!(
+            store.save_temp_workspace_as_project(&unbound, 200),
+            Some("/tmp/landing".to_string())
+        );
+        // 这个文件夹成了项目，名字取目录名；对话归入其中，临时工作区作废。
+        assert!(!store.conversation_is_unbound(&unbound));
+        assert_eq!(store.conversation_temp_workspace(&unbound), None);
+        let project = store.project("/tmp/landing").expect("项目已建");
+        assert_eq!(project.name, "landing");
+        assert!(project.conversations.iter().any(|c| c.id == unbound));
+        assert_eq!(store.active_conversation.as_deref(), Some(unbound.as_str()));
+        // 新项目进侧栏列表，原来那个还在。
+        let mut keys: Vec<String> = store
+            .sidebar_projects()
+            .iter()
+            .map(|p| p.path.clone())
+            .collect();
+        keys.sort();
+        assert_eq!(keys, vec!["/local/a".to_string(), "/tmp/landing".to_string()]);
+        // 再保存一次：对话已经在项目里，没得可存。
+        assert_eq!(store.save_temp_workspace_as_project(&unbound, 300), None);
+
+        // 删掉过的目录重新存成项目：删除记录清掉，重启后照样还原。
+        let deleted = store.create_unbound_conversation(
+            "又一条",
+            PermissionMode::AutoEdit,
+            ChatMode::Edit,
+            Vec::new(),
+            400,
+        );
+        assert!(store.set_conversation_temp_workspace(&deleted, Some("/tmp/gone")));
+        store.deleted_projects.push("/tmp/gone".to_string());
+        assert_eq!(
+            store.save_temp_workspace_as_project(&deleted, 500),
+            Some("/tmp/gone".to_string())
+        );
+        assert!(!store.project_is_deleted("/tmp/gone"));
+    }
+
+    #[test]
     fn sidebar_projects_rank_a_group_by_its_sub_projects_latest_chat() {
         let mut store = ChatStore::default();
         store.ensure_project("/ws", "moon", 10);
@@ -8088,6 +8710,44 @@ mod tests {
     }
 
     #[test]
+    fn renaming_a_remote_host_moves_its_projects_over() {
+        let mut store = ChatStore::default();
+        let remote_ref = |host: &str, dir: &str| RemoteProjectRef {
+            host_name: host.to_string(),
+            dir: dir.to_string(),
+        };
+        let parent = "ssh://dev-box/home/dev/ws";
+        let child = "ssh://dev-box/home/dev/ws/client";
+        store.ensure_remote_project(parent, "ws", remote_ref("dev-box", "/home/dev/ws"), 10);
+        store.ensure_remote_project(child, "client", remote_ref("dev-box", "/home/dev/ws/client"), 20);
+        store.attach_sub_project(parent, child);
+        store.ensure_remote_project(
+            "ssh://other-box/home/dev/ws",
+            "ws",
+            remote_ref("other-box", "/home/dev/ws"),
+            30,
+        );
+        store.deleted_projects.push("ssh://dev-box/home/dev/gone".to_string());
+
+        let moved = store.rename_remote_host("dev-box", "prod-box");
+        assert_eq!(
+            moved,
+            vec![
+                (parent.to_string(), "ssh://prod-box/home/dev/ws".to_string()),
+                (child.to_string(), "ssh://prod-box/home/dev/ws/client".to_string()),
+            ]
+        );
+        assert!(store.project(parent).is_none());
+        // 项目跟着新名字走：主机名、子项目归属、删除记录都在。
+        let moved_parent = store.project("ssh://prod-box/home/dev/ws").unwrap();
+        assert_eq!(moved_parent.remote.as_ref().unwrap().host_name, "prod-box");
+        assert_eq!(store.parent_name_of("ssh://prod-box/home/dev/ws/client"), Some("ws"));
+        assert!(store.project_is_deleted("ssh://prod-box/home/dev/gone"));
+        // 别的主机上的项目一个都不动。
+        assert!(store.project("ssh://other-box/home/dev/ws").is_some());
+    }
+
+    #[test]
     fn a_sub_project_without_its_parent_shows_up_as_a_top_level_project() {
         let mut store = ChatStore::default();
         store.ensure_project("/ws/aiapp-client", "aiapp-client", 10);
@@ -8299,6 +8959,91 @@ mod tests {
         assert!(project.todo(&todo).unwrap().done);
         assert!(project.remove_todo(&todo));
         assert!(project.todo(&todo).is_none());
+    }
+
+    #[test]
+    fn requirements_and_todos_can_be_edited_from_the_chat_tray() {
+        let mut project = Project {
+            path: "/tmp/demo".to_string(),
+            name: "demo".to_string(),
+            last_opened_at: 0,
+            remote: None,
+            conversations: Vec::new(),
+            active_conversation: None,
+            memory: String::new(),
+            team: ProjectTeam::default(),
+            capabilities: ProjectCapabilities::default(),
+            parent: None,
+            closed: false,
+            color: None,
+            requirements: Vec::new(),
+            todos: Vec::new(),
+        };
+        project.team.members.clear();
+
+        let req = project
+            .add_requirement("旧标题", "旧描述", ItemPriority::Low, None, 100)
+            .expect("a non-empty title creates a requirement");
+        let todo = project
+            .add_todo("旧待办", None, None, 100)
+            .expect("a non-empty text creates a to-do");
+
+        // 弹窗里改一条需求：标题 / 描述 / 优先级一起写回，标题去掉首尾空白。
+        assert!(project.update_requirement(&req, "  新标题  ", "新描述", ItemPriority::High));
+        let edited = project.requirement(&req).unwrap();
+        assert_eq!(edited.title, "新标题");
+        assert_eq!(edited.detail, "新描述");
+        assert_eq!(edited.priority, ItemPriority::High);
+        // 空标题不改：表单留着让用户补上，原有内容一个字都不动。
+        assert!(!project.update_requirement(&req, "   ", "别的描述", ItemPriority::Low));
+        assert_eq!(project.requirement(&req).unwrap().title, "新标题");
+        assert_eq!(project.requirement(&req).unwrap().detail, "新描述");
+        assert_eq!(project.requirement(&req).unwrap().priority, ItemPriority::High);
+        // 条目已经不在项目里了：返回 false。
+        assert!(!project.update_requirement("req_404", "x", "", ItemPriority::Low));
+
+        // 待办只改文本，空文本不改。
+        assert!(project.update_todo_text(&todo, "  新待办  "));
+        assert_eq!(project.todo(&todo).unwrap().text, "新待办");
+        assert!(!project.update_todo_text(&todo, "   "));
+        assert_eq!(project.todo(&todo).unwrap().text, "新待办");
+        assert!(!project.update_todo_text("todo_404", "x"));
+
+        // 超长文本按上限截断（标题 120 字，描述 600 字），跟新建时一致。
+        let long_title = "标".repeat(ITEM_TITLE_CHAR_LIMIT + 20);
+        let long_detail = "细".repeat(ITEM_DETAIL_CHAR_LIMIT + 20);
+        assert!(project.update_requirement(
+            &req,
+            &long_title,
+            &long_detail,
+            ItemPriority::Medium
+        ));
+        let edited = project.requirement(&req).unwrap();
+        assert_eq!(edited.title.chars().count(), ITEM_TITLE_CHAR_LIMIT);
+        assert_eq!(edited.detail.chars().count(), ITEM_DETAIL_CHAR_LIMIT);
+    }
+
+    #[test]
+    fn detail_preview_collapses_whitespace_and_truncates() {
+        // 没描述（或只有空白）就没有预览这一行。
+        assert_eq!(item_detail_preview("", 20), None);
+        assert_eq!(item_detail_preview("   ", 20), None);
+        assert_eq!(item_detail_preview("
+
+", 20), None);
+        // 换行与连续空白压成单个空格，首尾不留空白。
+        assert_eq!(
+            item_detail_preview(" 第一行
+第二行	 第三行 ", 60).as_deref(),
+            Some("第一行 第二行 第三行")
+        );
+        // 超出上限按字符数（不是字节数）截断并加省略号。
+        let long = "一二三四五六七八九十".repeat(3);
+        let preview = item_detail_preview(&long, 10).unwrap();
+        assert_eq!(preview.chars().count(), 10);
+        assert!(preview.ends_with('…'));
+        // 上限为 0 时不给预览。
+        assert_eq!(item_detail_preview("有描述", 0), None);
     }
 
     #[test]

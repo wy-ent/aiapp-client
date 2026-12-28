@@ -19,6 +19,9 @@ pub(crate) const VIEW_TRANSITION_MS: f32 = 320.;
 /// 过渡遮罩的重绘间隔（毫秒）：进度条与淡出都靠它重绘。
 pub(crate) const TRANSITION_TICK_MS: u64 = 16;
 
+/// 开发者设置里「调试」那一项的导航下标（`views::settings::render` 的 `settings_selected`）。
+pub(crate) const SETTINGS_DEBUG: usize = 11;
+
 /// SOLO / IDE 各自的图标（开关与过渡徽标共用）。
 pub(crate) fn code_view_icon(view: CodeView) -> IconName {
     match view {
@@ -82,6 +85,8 @@ impl App {
         }
         self.prefs.language = language;
         crate::ui::i18n::set_language(language);
+        // 菜单文案跟着界面语言走：下次渲染把菜单重推一次。
+        self.menus_dirty = true;
         // Placeholders are baked into the input states when they are created,
         // so a language switch has to push the new strings in explicitly.
         self.refresh_placeholders(window, cx);
@@ -111,6 +116,8 @@ impl App {
             return;
         }
         self.prefs.theme = theme;
+        // 菜单「视图 → 外观」里的勾跟着换。
+        self.menus_dirty = true;
         self.show_theme(theme, window, cx);
         let _ = prefs::save_prefs(&self.prefs);
     }
@@ -385,6 +392,14 @@ impl App {
         cx.notify();
     }
 
+    /// 「改动自动暂存」：开 = AI 每轮改完的文件、编辑器保存的文件都 `git add` 进暂存区
+    /// （本地与远程工作区都生效）。
+    pub(crate) fn toggle_auto_stage_ai(&mut self, cx: &mut Context<Self>) {
+        self.prefs.auto_stage_ai = !self.prefs.auto_stage_ai;
+        let _ = prefs::save_prefs(&self.prefs);
+        cx.notify();
+    }
+
     pub(crate) fn toggle_auto_save(&mut self, cx: &mut Context<Self>) {
         self.prefs.auto_save = !self.prefs.auto_save;
         let _ = prefs::save_prefs(&self.prefs);
@@ -394,6 +409,55 @@ impl App {
     pub(crate) fn toggle_show_indent(&mut self, cx: &mut Context<Self>) {
         self.prefs.show_indent = !self.prefs.show_indent;
         let _ = prefs::save_prefs(&self.prefs);
+        cx.notify();
+    }
+
+    /// 设置 → 「进入 IDE 时自动启动语言服务」。
+    ///
+    /// 关掉时正在跑的服务不打断：把它们记成「这次手动要求过」（`manual`），本会话继续
+    /// 跑，下次进 IDE 才不自动起。打开时立刻对齐目标——该起的就起。
+    pub(crate) fn toggle_lsp_auto_start(&mut self, cx: &mut Context<Self>) {
+        self.prefs.lsp_auto_start = !self.prefs.lsp_auto_start;
+        let _ = prefs::save_prefs(&self.prefs);
+        if !self.prefs.lsp_auto_start {
+            for runtime in &mut self.lsp.servers {
+                if runtime.has_process() || runtime.phase.is_live() {
+                    runtime.manual = true;
+                }
+            }
+        }
+        self.lsp_refresh(cx);
+        cx.notify();
+    }
+
+    /// 设置 → 「轻量模式」：不启动语言服务，并暂停 Git / 文件树的后台自动刷新与可运行
+    /// 目标的自动扫描（都改成手动刷新）。
+    ///
+    /// 打开时语言服务立刻全停（`lsp_refresh` 会把工作区目标清空）；关掉时补一次工作区
+    /// 刷新，把暂停期间的文件树 / Git 状态补回来。
+    pub(crate) fn toggle_light_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prefs.light_mode = !self.prefs.light_mode;
+        let _ = prefs::save_prefs(&self.prefs);
+        let light = self.prefs.light_mode;
+        self.lsp_refresh(cx);
+        if !light {
+            self.refresh_workspace(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 设置 → 「调试模式」：开启后预览面板工具栏与界面顶栏都显示「选择元素」按钮，
+    /// 点一下即可把选中的元素发给对话。与构建类型无关，正式版里打开它按钮也会出现。
+    ///
+    /// 关掉时顺手把正在进行的界面拾取停掉：那层高亮得收掉，按钮也跟着消失了。
+    /// 预览面板里的 Web 拾取由 [`Self::sync_preview_debug_mode`] 一并退出。
+    pub(crate) fn toggle_debug_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prefs.debug_mode = !self.prefs.debug_mode;
+        let _ = prefs::save_prefs(&self.prefs);
+        if !self.prefs.debug_mode && window.is_inspector_picking(cx) {
+            window.toggle_inspector(cx);
+        }
+        self.sync_preview_debug_mode(cx);
         cx.notify();
     }
 
@@ -423,6 +487,16 @@ impl App {
 
     pub(crate) fn step_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
         self.prefs.code_font_size = (self.prefs.code_font_size + delta).clamp(10., 22.);
+        let _ = prefs::save_prefs(&self.prefs);
+        cx.notify();
+    }
+
+    /// 设置页的「对话字号」步进器：一次 1px，钳在可选区间内，立刻生效并写回
+    /// prefs.json（对话正文下一帧就按新字号重排）。
+    pub(crate) fn step_chat_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.prefs.chat_font_size =
+            prefs::clamp_chat_font_size(self.prefs.chat_font_size_clamped() + delta);
+        crate::ui::set_chat_font_size(self.prefs.chat_font_size);
         let _ = prefs::save_prefs(&self.prefs);
         cx.notify();
     }

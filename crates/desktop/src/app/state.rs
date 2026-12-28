@@ -157,6 +157,23 @@ pub(crate) struct ItemModalDraft {
     pub priority: crate::chat::ItemPriority,
 }
 
+/// 输入框上方「需求与待办」弹窗里正在进行的行内动作：改一条（编辑表单）或删一条
+/// （行内红框确认条）。同一时刻只做一件事 —— 点编辑会撤掉待确认的删除，反之亦然。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ItemTrayAction {
+    /// 正在行内修改这一条：标题 / 描述在 `App::item_tray_title_input` /
+    /// `App::item_tray_detail_input` 里，优先级在 `App::item_tray_priority`。
+    Edit {
+        kind: crate::chat::ItemKind,
+        id: String,
+    },
+    /// 正在确认删除这一条：点「确认删除」才真的删。
+    ConfirmDelete {
+        kind: crate::chat::ItemKind,
+        id: String,
+    },
+}
+
 /// State of the project detail page.
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectDetail {
@@ -280,11 +297,41 @@ pub(crate) const MAX_TERM_SESSIONS: usize = 6;
 /// 单个终端的回滚上限（超出从头部丢，长跑的会话不会把内存吃满）。
 pub(crate) const MAX_TERM_LINES: usize = 400;
 
+/// 终端面板里一个标签的正文从哪来。
+///
+/// * `Shell`：普通终端，正文是它自己的回滚内容（`TermSession::lines`）。
+/// * `Run`：某个运行目标的输出，正文直接读 `App::runs` 里那次会话的实时日志
+///   （`App::run_terminal_lines`），没有输入框 —— 命令由「运行」按钮管，不在这里敲。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum TermKind {
+    Shell,
+    Run { target_id: String },
+}
+
+impl TermKind {
+    /// 这是运行目标的输出标签吗（关掉不跑命令、不聚焦输入框）。
+    pub(crate) fn is_run(&self) -> bool {
+        matches!(self, TermKind::Run { .. })
+    }
+
+    /// 运行目标的 id（普通终端返回 `None`）。
+    pub(crate) fn run_target(&self) -> Option<&str> {
+        match self {
+            TermKind::Run { target_id } => Some(target_id),
+            TermKind::Shell => None,
+        }
+    }
+}
+
 /// 终端面板里的一个终端会话：自己的回滚内容和自己的输入框（「＋」新建的终端互不清屏）。
 ///
 /// 规模与释放：每个会话最多 `MAX_TERM_LINES` 行；同时最多 `MAX_TERM_SESSIONS` 个，
 /// 关掉终端 / 切换工作区时连同它那份 Enter 订阅（`_enter`）一起丢掉。
+///
+/// 运行目标的输出标签（[`TermKind::Run`）没有自己的回滚内容（`lines` 空着）：
+/// 日志留在 `App::runs` 的会话里，标签只是它的一个视图，所以关掉标签不会停掉进程。
 pub(crate) struct TermSession {
+    pub kind: TermKind,
     pub lines: Vec<TermLine>,
     pub input: Entity<InputState>,
     /// 回车跑命令的订阅：跟着会话走，终端关掉就一起释放。
@@ -292,13 +339,25 @@ pub(crate) struct TermSession {
 }
 
 impl TermSession {
+    /// 普通终端：`lines` 是它的回滚内容。
     pub(crate) fn new(
         lines: Vec<TermLine>,
         input: Entity<InputState>,
         enter: Subscription,
     ) -> Self {
         Self {
+            kind: TermKind::Shell,
             lines,
+            input,
+            _enter: enter,
+        }
+    }
+
+    /// 运行目标的输出标签：正文读那次会话的日志，`lines` 留空。
+    pub(crate) fn run(target_id: String, input: Entity<InputState>, enter: Subscription) -> Self {
+        Self {
+            kind: TermKind::Run { target_id },
+            lines: Vec::new(),
             input,
             _enter: enter,
         }
@@ -323,6 +382,18 @@ pub(crate) enum ChatTray {
     Model,
     /// 智能体下拉：选这条对话用的智能体（内置通用助手 / 自定义档案 / 外部 CLI）。
     Agent,
+}
+
+/// 外部 CLI 智能体的模型清单状态（对话里的模型下拉用）：第一次展开下拉时后台去取，
+/// 取到就存下来。
+#[derive(Clone, Debug)]
+pub enum CliModelsState {
+    /// 正在取（`codex debug models` 这类命令）。
+    Loading,
+    /// 取到了（可能为空列表——CLI 报了个空目录）。
+    Ready(Vec<crate::agent::cli::CliModel>),
+    /// 没取到：文案说明原因（没安装 / 不提供清单 / 命令没输出…）。
+    Failed(String),
 }
 
 /// 对话页右侧「文件预览」面板的查看方式（变更列表里点中的那个文件）。
@@ -461,6 +532,20 @@ pub(crate) struct OtherTarget {
     pub message_index: usize,
 }
 
+/// 权限确认卡片上展开的二级菜单：允许那一侧还是拒绝那一侧。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PermissionMenu {
+    Allow,
+    Deny,
+}
+
+/// 当前展开的二级菜单属于哪张卡片（回复下标）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OpenPermissionMenu {
+    pub message_index: usize,
+    pub menu: PermissionMenu,
+}
+
 /// Latest user message opened for inline editing in the transcript. Sending the
 /// edit rewrites the message, counts another attempt and restarts the turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -498,12 +583,34 @@ pub(crate) struct OpenTab {
     pub rel: String,
     pub content: String,
     pub saved: String,
+    /// 工作区之外的文件（菜单打开 / 拖进窗口 / 最近打开）：这时 `rel` 里存的是**绝对
+    /// 路径**，读写不走工作区根、Git 状态与文件树也对不上它。
+    pub external: bool,
 }
 
 impl OpenTab {
     pub(crate) fn dirty(&self) -> bool {
         self.content != self.saved
     }
+
+    /// 标签上显示的名字：工作区里的标签显示相对路径（`src/app/state.rs`），工作区外的
+    /// 只有文件名（绝对路径太长），完整路径在状态栏里给。
+    pub(crate) fn label(&self) -> String {
+        if self.external {
+            file_name_of(&self.rel)
+        } else {
+            self.rel.clone()
+        }
+    }
+}
+
+/// 路径最后一段（`/a/b/报价单.md` → `报价单.md`）；没有分隔符就原样返回。
+pub(crate) fn file_name_of(path: &str) -> String {
+    path.rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path)
+        .to_string()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -597,11 +704,56 @@ impl WorkspaceState {
         self.current_term_mut().lines.clear();
     }
 
+    /// 当前终端标签的来源（普通终端还是某个运行目标的输出）。
+    pub(crate) fn term_kind(&self) -> TermKind {
+        self.current_term().kind.clone()
+    }
+
+    /// 某个运行目标的输出标签在第几个（没开过就是 `None`）。
+    pub(crate) fn run_term_index(&self, target_id: &str) -> Option<usize> {
+        self.term_sessions
+            .iter()
+            .position(|session| session.kind.run_target() == Some(target_id))
+    }
+
+    /// 往终端里写命令 / 回滚内容之前先把当前下标挪到普通终端上：运行输出标签没有
+    /// 自己的回滚内容（正文读会话日志），写进去就丢了。已经是普通终端时不动。
+    pub(crate) fn focus_shell_term(&mut self) {
+        if !self.term_kind().is_run() {
+            return;
+        }
+        if let Some(index) = self
+            .term_sessions
+            .iter()
+            .position(|session| !session.kind.is_run())
+        {
+            self.term_active = index;
+        }
+    }
+
+    /// 去掉某个运行目标的输出标签（会话被名额回收时用）。只剩这一个标签时不动，
+    /// 返回 `false`：终端面板始终至少留一个标签。
+    pub(crate) fn remove_run_term(&mut self, target_id: &str) -> bool {
+        let Some(index) = self.run_term_index(target_id) else {
+            return false;
+        };
+        if self.term_sessions.len() <= 1 {
+            return false;
+        }
+        self.term_active = self.term_active_after_close(index);
+        self.term_sessions.remove(index);
+        true
+    }
+
     /// 换工作区：终端回到单个终端，内容换成 `lines`，其余会话连同订阅一起丢掉。
+    ///
+    /// 留下来的第一个标签一定是普通终端（运行输出标签只往末尾追加，而且旧会话的
+    /// 日志随 `stop_all_runs` 一起没了），这里把它写明确。
     pub(crate) fn reset_terminal(&mut self, lines: Vec<TermLine>) {
         let Some(first) = self.term_sessions.first_mut() else {
             return;
         };
+        first.kind = TermKind::Shell;
         first.lines = lines;
         self.term_sessions.truncate(1);
         self.term_active = 0;
@@ -632,6 +784,11 @@ pub(crate) fn term_active_after_close(active: usize, len: usize, closed: usize) 
 
 pub(crate) struct GitState {
     pub status: GitStatus,
+    /// 工作区下的每个仓库各自的状态（Git 面板的仓库列表，与 `discover_repos` 同序）。
+    pub repos: Vec<GitRepo>,
+    /// 每个仓库自己的一份提交框状态（提交信息草稿 / 折叠 / 自动暂存 / 最近一次结果），
+    /// 以仓库相对路径（`rel`，根目录就是仓库时是空串）为键。
+    pub repo_ui: HashMap<String, RepoUi>,
     pub commits: Vec<GitCommit>,
     /// Selected file of the change list; `None` = nothing picked yet.
     pub selected: Option<(String, bool)>,
@@ -646,21 +803,37 @@ pub(crate) struct GitState {
     /// 只有这一份（选中的那个文件的差异），换文件时被新的一份覆盖。
     pub diff_view: crate::views::git_panel::DiffView,
     pub diff_stats: DiffStats,
+    pub version: String,
+    pub remote: Option<String>,
+}
+
+/// Git 面板仓库列表里的一行：仓库 + 它自己的当前状态。
+pub(crate) struct GitRepo {
+    pub rel: String,
+    pub name: String,
+    pub status: GitStatus,
+}
+
+/// 每个仓库在 Git 面板里的操作界面状态（一个仓库一块提交框 + 更改列表）。
+///
+/// `message` 是该仓库自己的提交信息输入框；`collapsed` 是 `None` 时按「有没有
+/// 更改」决定（没有更改的仓库默认折叠成一行）。
+pub(crate) struct RepoUi {
     pub message: Entity<TextareaState>,
-    pub message_text: String,
     pub message_ai: bool,
-    pub last_result: Option<Result<String, String>>,
-    /// Set when the last commit was blocked by the pre-commit secret scan; the
-    /// payload is the "push" flag of that attempt, so the panel can offer
-    /// "commit anyway" with the same action.
-    pub secret_blocked: Option<bool>,
+    /// 正在向模型要提交信息（`regenerate_commit_message` 的后台请求还没回来）：
+    /// 面板据此把生成按钮显示成「生成中…」并挡住重复点击。
+    pub message_pending: bool,
     /// True until the user ticks a file checkbox by hand. While true a commit
     /// with an empty staged list stages the whole worktree first (the
     /// "edit code → click commit" path). Any manual check / uncheck turns it
     /// off, so an explicit selection — including an empty one — is respected.
     pub auto_stage: bool,
-    pub version: String,
-    pub remote: Option<String>,
+    pub collapsed: Option<bool>,
+    pub result: Option<Result<String, String>>,
+    /// 「提交」被敏感信息检查拦下时记下那次尝试的 push 标记，面板据此给出
+    /// 「仍要提交（跳过敏感信息检查）」。
+    pub secret_blocked: Option<bool>,
 }
 
 impl GitState {
@@ -751,6 +924,9 @@ pub(crate) struct App {
     pub ide_chat_col_open: bool,
     /// 底部状态栏的分支下拉菜单（切换分支）是否展开。
     pub branch_menu_open: bool,
+    /// 提交框右侧「▼」下拉（拉取 / 推送 / 常用）在哪个仓库那一块展开着
+    /// （值是仓库相对路径）。`None` = 都收起。
+    pub git_menu_open: Option<String>,
     /// 分支下拉菜单里的本地分支名（打开菜单时读一次）。
     pub git_branches: Vec<String>,
     /// 切换模式 / 页面时的过渡遮罩：`Some` 表示正在显示，见
@@ -760,6 +936,8 @@ pub(crate) struct App {
     pub(super) transition_ticking: bool,
     /// 对话页头右上角的下拉菜单（终端 / 文件浏览）。
     pub chat_more_menu_open: bool,
+    /// 未绑定项目的对话页头「选择工作区」下拉菜单展开着。
+    pub chat_bind_menu_open: bool,
     /// 右侧停靠面板当前显示的页签；`None` = 面板收起。预览停靠在面板里时是
     /// `Some(Preview)`：关掉预览、把预览搬到独立窗都会把它一起清掉。
     pub right_dock: Option<RightDockTab>,
@@ -809,6 +987,17 @@ pub(crate) struct App {
     pub item_detail_input: Entity<InputState>,
     /// 「需求与待办」tab 底部行内添加待办的输入框（回车保存）。
     pub item_todo_input: Entity<InputState>,
+    /// 输入框「需求与待办」弹窗里的行内动作（编辑表单 / 删除确认条）：`None` = 普通行。
+    pub item_tray_action: Option<ItemTrayAction>,
+    /// 行内编辑时选中的优先级（只有需求用得上；待办的编辑只改文本）。
+    pub item_tray_priority: crate::chat::ItemPriority,
+    /// 行内编辑的标题输入框（需求标题 / 待办文本共用，回车保存）。
+    pub item_tray_title_input: Entity<InputState>,
+    /// 行内编辑的描述输入框（只有需求用；回车保存、Shift+Enter 换行）。
+    pub item_tray_detail_input: Entity<TextareaState>,
+    /// 本轮展开弹窗期间刚改成「已实现」的需求 id：仍留在列表里置底显示，
+    /// 收起 / 重新展开后不再列出（过滤时只放行这些已实现条目）。
+    pub item_tray_show_done: Vec<String>,
     /// 对话里记入项目的提示条 id 序号（`itn_<seq>`，跨消息唯一）。
     pub(super) item_notice_seq: u64,
     /// 添加 / 编辑员工的弹窗草稿：`None` 表示没打开。
@@ -831,6 +1020,9 @@ pub(crate) struct App {
     pub project_menu_archived: HashSet<String>,
     /// Expanded selector tray in the composer (permission / chat mode).
     pub chat_tray: Option<ChatTray>,
+    /// 外部 CLI 智能体的模型清单：按可执行文件（`AgentProfile::program()`）缓存，
+    /// 第一次在对话里展开模型下拉时后台去取（见 [`App::ensure_cli_models`]）。
+    pub cli_models: HashMap<String, CliModelsState>,
     /// 输入框 `@` 提及的候选弹层（`@文件或文件夹`）：`None` 表示没有在敲提及。
     pub chat_picker: Option<ChatPicker>,
     /// 右侧「聊天信息 / 角色详情」面板是否展开（员工单聊显示这位员工的角色、
@@ -839,6 +1031,8 @@ pub(crate) struct App {
     /// Inline "其他" input for requirement confirmations cards.
     pub chat_other_input: Entity<InputState>,
     pub chat_other_target: Option<OtherTarget>,
+    /// 权限确认卡片上展开着的二级菜单（「始终允许」/「拒绝」那一侧）；没有就是收起。
+    pub confirm_menu: Option<OpenPermissionMenu>,
     /// User message currently being edited inline in the transcript.
     pub chat_edit: Option<ChatEditTarget>,
     /// Textarea of the inline message editor.
@@ -885,7 +1079,7 @@ pub(crate) struct App {
     /// Live per-round timeline (thinking + tool calls + streamed text).
     pub chat_live: HashMap<String, LiveView>,
     /// Latest context estimate reported by the running agent turn.
-    pub chat_context_live: HashMap<String, chat::ContextEstimate>,
+    pub chat_context_live: HashMap<String, chat::ContextFootprint>,
     /// Whether the stats panel of the active conversation is open.
     pub chat_stats_open: bool,
     /// 输入框上边缘把手的拖动状态：最近一次拖动时的指针 y（px），每帧按位移量改输入框
@@ -928,10 +1122,11 @@ pub(crate) struct App {
     pub(super) drafts_dirty: bool,
     /// 草稿写盘的去抖计时器是否在跑。
     pub(super) drafts_save_active: bool,
-    /// 主窗口尺寸改过、还没写回 `prefs.json`（拖窗口期间只改内存里的 prefs）。
-    pub(super) window_size_dirty: bool,
-    /// 主窗口尺寸写盘的去抖计时器是否在跑。
-    pub(super) window_size_save_active: bool,
+    /// 主窗口位置 / 尺寸的待落盘改动（窗口停稳后由 `commit_window_bounds` 记进内存里的
+    /// prefs，还没写回 `prefs.json`）。
+    pub(super) window_bounds_dirty: bool,
+    /// 主窗口位置 / 尺寸「停稳后再记」的去抖计时器是否在跑。
+    pub(super) window_bounds_save_active: bool,
     /// Pending model write requests waiting for approval, keyed by
     /// conversation id so two conversations asking at once both keep their card.
     pub pending_writes: HashMap<String, PendingWrites>,
@@ -950,6 +1145,9 @@ pub(crate) struct App {
     /// 外观菜单里鼠标停着的那一行：界面先按它显示（预览），不写进 `prefs`；鼠标
     /// 移开或菜单收起就撤掉，只有点下去才落盘。
     pub theme_preview: Option<ThemeMode>,
+    /// 系统菜单栏（macOS 顶部菜单栏）要不要重推一次：最近打开、外观、语言一变就置上，
+    /// 下一次渲染把新的菜单推给平台（`App::sync_menu_bar`）。
+    pub menus_dirty: bool,
     /// 运行面板左上角 Cargo 配置下拉（dev / release）是否展开；只在面板里用一次，
     /// 关面板 / 换工作区都会收起，不落盘（选中的配置本身在 `prefs.run_cargo_profile`）。
     pub run_profile_menu_open: bool,
@@ -992,14 +1190,18 @@ pub(crate) struct App {
     pub open_dir_browse_loading: bool,
     pub open_dir_browse_error: Option<String>,
     pub(super) open_dir_browse_seq: u64,
+    /// 弹窗这次是给「未绑定项目的对话」挑远程工作区（不是打开远程工作目录）：
+    /// 提交后把当前对话归入那个远端目录对应的远程项目，见
+    /// `App::choose_conversation_workspace_remote_dialog`。
+    pub open_dir_for_conversation: bool,
 
     pub ws: WorkspaceState,
-    /// 语言服务（LSP）：状态、已打开的文档、诊断与一键安装。
+    /// 语言服务（LSP）：按 server 分开的运行状态、已打开的文档、诊断与一键安装。
     pub lsp: crate::lsp::service::LanguageService,
     /// 语言服务 ticker 是否在跑（启动中 / 就绪 / 安装在跑时才起）。
     pub(super) lsp_tick_active: bool,
-    /// 语言服务信息卡片是否展开（点编辑器底部那条「语言服务」打开）。
-    pub lsp_card_open: bool,
+    /// 语言服务详情面板是否展开（点状态栏的「语言服务」或那个状态图标开合）。
+    pub lsp_panel_open: bool,
     /// 一键安装卡片是否展开（开始安装时自动展开）。
     pub lsp_install_open: bool,
     pub git: GitState,
@@ -1022,6 +1224,14 @@ pub(crate) struct App {
     /// 独立窗要求附着回主窗：创建停靠面板要主窗的 `Window`，所以先记下标签快照，
     /// 在主窗渲染时（`render` 拿得到 `&mut Window`）重建。
     pub preview_dock_pending: Option<preview::PanelSnapshot>,
+    /// 「选择元素」选中的元素（`preview::PickedElement`）：写成一行塞进对话输入框要
+    /// 主窗的 `Window`，而停靠 / 独立窗的事件回调里都拿不到它，所以先记在这里，
+    /// 由主窗渲染消费（`flush_picked_element`）。
+    pub picked_element_pending: Option<preview::PickedElement>,
+    /// dev 模式下用 ⌘⌥I 拾取的 aiapp 自己的界面元素（`app::AppElement`）：同样要
+    /// 主窗的 `Window` 才能写进输入框，所以也先记在这里，由主窗渲染
+    /// （`flush_picked_app_element`）消费。
+    pub app_element_pending: Option<crate::app::AppElement>,
     /// 独立预览窗的最新尺寸：用户关窗那一刻由窗口回填，宿主写回 `prefs`。
     pub preview_window_size: Rc<Cell<(f32, f32)>>,
     /// 消息内「产物引用」的渲染缓存：键 = 正文内容键（`preview::links::content_key`），
@@ -1044,6 +1254,9 @@ pub(crate) struct App {
     pub settings_model_api_key: Entity<InputState>,
     pub settings_model_model: Entity<InputState>,
     pub settings_model_list: Vec<String>,
+    /// 「可用模型」下拉是否展开着：获取到模型列表后那些模型收进一个下拉里多选，
+    /// 不再平铺成一大片标签。
+    pub settings_model_dropdown_open: bool,
     pub settings_model_fetching: bool,
     pub settings_model_fetch_status: Option<Result<String, String>>,
     pub settings_model_testing: bool,
@@ -1077,6 +1290,8 @@ pub(crate) struct App {
     /// 设置 → 智能体：外部 CLI 的检测 / 测试结果（成功与否 + 一句说明）。
     pub settings_agent_status: Option<(bool, String)>,
     pub settings_agent_testing: bool,
+    /// 设置 → 智能体：编辑器顶部的一句提示（如「已从预设添加」）。
+    pub settings_agent_notice: Option<String>,
 
     pub _subscriptions: Vec<Subscription>,
 }

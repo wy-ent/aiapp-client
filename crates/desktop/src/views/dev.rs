@@ -128,17 +128,6 @@ pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
                 )),
         );
 
-    // 语言服务的两张卡片：贴在窗口最底部状态栏上方、靠右弹出（锚在根节点上，
-    // 状态栏里那一段语言服务就在它们正下方）。
-    if app.dev_tab == DevTab::Workbench {
-        if app.lsp_card_open {
-            root = root.child(crate::views::workbench::language_service_card(app, cx));
-        }
-        if app.lsp.install.is_some() {
-            root = root.child(crate::views::workbench::language_service_install_card(app, cx));
-        }
-    }
-
     // Overlay menus (more).
     if let Some(path) = app.project_delete_confirm.clone() {
         let name = app
@@ -233,7 +222,10 @@ pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
 /// stays glued to the window's right edge when the window is resized. The
 /// content column on its left shrinks to leave the room. 面板收起
 /// （`app.right_dock == None`）时原样返回内容区。
-fn dock_right_panel(
+///
+/// 代码页和 AI 页共用这一列：终端面板只有一份（同一份 `ws.term_sessions`），
+/// 运行输出在 AI 页也是它。
+pub(crate) fn dock_right_panel(
     app: &mut App,
     window: &mut Window,
     content: AnyElement,
@@ -457,6 +449,9 @@ struct ConvSnapshot {
     /// 对话类型：普通对话 / 员工单聊 / 员工群聊（决定头像）。列表只有标题一行，
     /// 不再挂「协作 / 单聊 / N 人」这些标记。
     kind: chat::TeamChatKind,
+    /// 这条对话有一个临时工作区（用户挑的文件夹没有项目记录，只给它自己用）：
+    /// 行上标一枚「临时」。
+    temp_workspace: bool,
 }
 
 struct ProjectSnapshot {
@@ -548,6 +543,10 @@ fn conv_snapshot(conv: &chat::Conversation, responding_ids: &[String]) -> ConvSn
         pinned: conv.pinned,
         todo: conv.todo,
         kind: conv.kind.clone(),
+        temp_workspace: conv
+            .temp_workspace
+            .as_deref()
+            .is_some_and(|dir| !dir.trim().is_empty()),
     }
 }
 
@@ -706,6 +705,14 @@ fn conversation_row(
                             },
                         )),
                 )
+                // 临时工作区：这条对话的工作目录是一个没有项目记录的文件夹。
+                .when(conv.temp_workspace, |s| {
+                    s.child(ui::pill(
+                        crate::ui::i18n::tr("临时", "Temp"),
+                        theme::AMBER_50,
+                        theme::AMBER_INK,
+                    ))
+                })
                 // 置顶 / 待办 markers, right after the title and ahead
                 // of the status icon.
                 .when(conv.pinned, |s| {
@@ -1149,6 +1156,7 @@ fn project_sidebar(
 ) -> AnyElement {
     let header = sidebar_header(app, cx);
     let body = project_sidebar_body(app, window, cx);
+    let tools = solo_sidebar_tools(app, cx);
     let settings = sidebar_settings_row(app, cx);
 
     // Width comes from the surrounding resizable panel (drag handle), not from
@@ -1159,6 +1167,7 @@ fn project_sidebar(
         .bg(c(theme::SURFACE_SOFT))
         .child(header)
         .child(body)
+        .child(tools)
         .child(settings)
         .into_any_element()
 }
@@ -1229,6 +1238,8 @@ fn project_sidebar_body(
         }
     }
 
+    // 侧栏顶部「新对话」：开一条不绑定项目的对话（见 `App::new_unbound_conversation`）。
+    body = body.child(new_chat_button(cx));
     body = body.child(chat_search_box(app, cx));
 
     // While a search query is present the sidebar lists the matching messages
@@ -1254,6 +1265,54 @@ fn project_sidebar_body(
 
     let mut project_counter = 0usize;
     let mut row_counter = 0usize;
+
+    // 还没有工作区的对话直接列在最上面：它们不属于任何项目，只在上面给一行小标题
+    // （「新对话」开出来的对话，见 `App::new_unbound_conversation`）。
+    let unbound: Vec<ConvSnapshot> = app
+        .chat
+        .unbound_conversations()
+        .into_iter()
+        .map(|conv| conv_snapshot(conv, &responding_ids))
+        .collect();
+    if !unbound.is_empty() {
+        // 这些对话还没有工作区（或者只有一个临时工作区）：给一行小标题把它们和下面的
+        // 项目分组分开。
+        list = list.child(
+            div()
+                .flex_shrink_0()
+                .px(px(14.))
+                .pt(px(2.))
+                .pb(px(4.))
+                .child(ui::t(
+                    crate::ui::i18n::tr("未选工作区", "No workspace"),
+                    10.,
+                    theme::INK_4,
+                )),
+        );
+        let unbound_active = app.active_project == chat::UNBOUND_PROJECT_KEY;
+        for conv in &unbound {
+            let is_active = unbound_active && active_conv_id.as_deref() == Some(conv.id.as_str());
+            let row_index = row_counter;
+            row_counter += 1;
+            list = list.child(conversation_row(
+                conv,
+                &[],
+                is_active,
+                false,
+                row_index,
+                now,
+                cx,
+            ));
+        }
+        list = list.child(
+            div()
+                .flex_shrink_0()
+                .mx(px(10.))
+                .my(px(4.))
+                .child(ui::hline(theme::LINE_SOFT)),
+        );
+    }
+
     for project in projects {
         // 总项目表头
         list = list.child(project_group_header(app, &project, false, project_counter, cx));
@@ -1693,6 +1752,39 @@ fn open_subproject_row(parent: &str, cx: &mut Context<App>) -> AnyElement {
 
 /// Search box at the top of the sidebar. Typing searches the message content
 /// of every conversation (or of the active project, see the scope chips).
+/// 侧栏顶部的「新对话」按钮：开一条不绑定项目的对话，不用先选项目。
+fn new_chat_button(cx: &mut Context<App>) -> AnyElement {
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(10.))
+        .pt(px(8.))
+        .child(
+            ui::h_flex()
+                .id("sidebar-new-chat")
+                .h(px(32.))
+                .w_full()
+                .rounded(px(8.))
+                .bg(c(theme::BRAND))
+                .justify_center()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(c(theme::BRAND_600)))
+                .child(ui::icon(IconName::Plus, 13., theme::SURFACE))
+                .child(ui::tb(
+                    crate::ui::i18n::tr("新对话", "New chat"),
+                    12.5,
+                    theme::SURFACE,
+                    ui::ui_semibold(),
+                ))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.new_unbound_conversation(window, cx);
+                })),
+        )
+        .into_any_element()
+}
+
 fn chat_search_box(app: &mut App, cx: &mut Context<App>) -> AnyElement {
     let has_query = !app.chat_search_query.trim().is_empty();
     div()
@@ -1993,13 +2085,16 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
     // SOLO 的对话页头右上角是「AI↗」返回 AI 页；IDE 的右侧对话列里放同一个按钮
     // 会和顶栏重复，不放。
     let solo_view = app.prefs.code_view == CodeView::Solo;
+    // 调试模式下 SOLO 页头也放一个「选择元素」：IDE 的顶栏自带，SOLO 没有顶栏。
+    let debug_mode = app.prefs.debug_mode;
+    let element_picking = app.app_element_picking(window, cx);
     // 消息下方的「产物引用」chip 要读产物清单；清单还没扫过（首次进对话页、或刚
     // 换过项目）就先扫一次。
     if !app.browser_lists_loaded {
         app.refresh_browser_lists(cx);
     }
     // 可运行目标：首次进入这个项目的对话时在后台扫一次（同一项目只扫一次）。
-    app.ensure_run_targets(cx);
+    app.ensure_run_targets_auto(cx);
     // SOLO 没有顶栏，原来在顶栏里的「运行」入口（运行中胶囊 + 运行按钮）改放在
     // 对话页右上角；IDE 的顶栏自带这两个，右侧对话列不重复。
     let run_chip = if solo_view {
@@ -2012,6 +2107,25 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
     let active_title = app.active_conversation().map(|conv| conv.title.clone());
     match active_title {
         Some(title) => {
+            // 未绑定项目的对话（侧栏顶部「新对话」开出来、还没选工作区）：页头不显示
+            // 项目名，改说「还没有工作区」；临时选过文件夹的，写那个文件夹的名字与
+            // 路径，并标一个「临时工作区」。
+            let unbound = chat::is_unbound_key(&app.active_project);
+            let temp_workspace: Option<String> = app
+                .chat
+                .active_conversation
+                .as_deref()
+                .and_then(|id| app.chat.conversation_temp_workspace(id))
+                .map(str::to_string);
+            let temp_workspace_name = temp_workspace
+                .as_deref()
+                .map(|dir| {
+                    std::path::Path::new(dir)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| dir.to_string())
+                })
+                .unwrap_or_default();
             let project_name = app
                 .chat
                 .projects
@@ -2114,7 +2228,18 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                         .child(ui::icon(IconName::Sparkles, 14., theme::BRAND_600))
                         .into_any_element(),
                     title.clone(),
-                    format!("{project_label} · {project_path}"),
+                    if unbound {
+                        match &temp_workspace {
+                            Some(dir) => format!("{temp_workspace_name} · {dir}"),
+                            None => crate::ui::i18n::tr(
+                                "还没有工作区 · 这条对话不读写任何文件",
+                                "No workspace yet · this chat does not read or write files",
+                            )
+                            .to_string(),
+                        }
+                    } else {
+                        format!("{project_label} · {project_path}")
+                    },
                 ),
             };
             let info_label = if group_like {
@@ -2151,6 +2276,7 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                 .child(avatar)
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_chat_info_panel(cx)));
             let more_open = app.chat_more_menu_open;
+            let bind_open = app.chat_bind_menu_open && unbound;
             let header = ui::h_flex()
                 .relative()
                 .h(px(46.))
@@ -2206,6 +2332,14 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                                         theme::LINE_SOFT,
                                         theme::INK_3,
                                     ))
+                                })
+                                // 临时工作区：用户挑的文件夹没有项目记录，只给这条对话用。
+                                .when(temp_workspace.is_some(), |s| {
+                                    s.child(ui::pill(
+                                        crate::ui::i18n::tr("临时工作区", "Temporary workspace"),
+                                        theme::AMBER_50,
+                                        theme::AMBER_INK,
+                                    ))
                                 }),
                         )
                         .child(
@@ -2216,30 +2350,64 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                                 .child(ui::t(subtitle, 10.5, theme::INK_4)),
                         ),
                 )
-                // SOLO 的「运行」入口：运行中胶囊 + 运行按钮，排在搜索前面（与 IDE
-                // 顶栏里「运行」最靠左的次序一致）。
-                .when_some(run_chip, |s, chip| s.child(chip))
-                .when(solo_view, |s| {
-                    s.child(crate::views::run_panel::top_button(app.run_menu_open, cx))
-                })
-                // SOLO 没有顶栏：预览与侧边工具（终端 / 文件 / Git / 产物）的图标也
-                // 放在页头右上角，与运行按钮并排。
-                .when(solo_view, |s| s.child(solo_tool_buttons(app, cx)))
-                .child(
-                    ui::icon_btn(
-                        "chat-find-toggle",
-                        IconName::Search,
-                        if find_open {
-                            theme::BRAND_600
-                        } else {
-                            theme::INK_3
-                        },
-                        theme::LINE_SOFT,
+                // 未绑定项目的对话：页头一个「选择工作区」入口（最近项目 + 选择
+                // 文件夹…）。选中的文件夹有项目记录就归入那个项目，没有记录就当这条
+                // 对话的临时工作区（见 `App::choose_conversation_workspace_folder`）。
+                .when(unbound, |s| {
+                    let label = if temp_workspace.is_some() {
+                        crate::ui::i18n::tr("更换工作区", "Change workspace")
+                    } else {
+                        crate::ui::i18n::tr("选择工作区", "Choose workspace")
+                    };
+                    s.child(
+                        ui::btn_outline("chat-bind-project", label)
+                            .h(px(28.))
+                            .px(px(10.))
+                            .when(bind_open, |s| {
+                                s.bg(c(theme::BRAND_50))
+                                    .border_color(c(theme::BRAND_600))
+                                    .text_color(c(theme::BRAND_600))
+                            })
+                            .child(ui::icon(IconName::Folder, 11., theme::INK_3))
+                            .child(ui::icon(IconName::ChevronDown, 10., theme::INK_3))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chat_bind_menu_open = !this.chat_bind_menu_open;
+                                this.chat_more_menu_open = false;
+                                this.more_menu_open = false;
+                                this.project_menu = None;
+                                this.theme_menu_open = false;
+                                cx.notify();
+                            })),
                     )
+                })
+                // 「搜索」文字按钮：排在「运行」左边（展开对话内查找栏时高亮）。
+                .child(
+                    ui::btn_outline(
+                        "chat-find-toggle",
+                        crate::ui::i18n::tr("搜索", "Search"),
+                    )
+                    .h(px(28.))
+                    .px(px(9.))
+                    .when(find_open, |s| {
+                        s.bg(c(theme::BRAND_50))
+                            .border_color(c(theme::BRAND_600))
+                            .text_color(c(theme::BRAND_600))
+                    })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_chat_find(window, cx)
                     })),
                 )
+                // SOLO 的「运行」入口：运行中胶囊 + 运行按钮。
+                .when_some(run_chip, |s, chip| s.child(chip))
+                .when(solo_view, |s| {
+                    s.child(crate::views::run_panel::top_button(app.run_menu_open, cx))
+                })
+                // SOLO 没有顶栏：预览按钮也留在页头右上角，与运行按钮并排。终端 /
+                // 文件 / Git 在左下角侧栏底部，产物在「更多」菜单里。
+                .when(solo_view, |s| s.child(preview_top_button(app.preview_dock_active(), cx)))
+                .when(solo_view && debug_mode, |s| {
+                    s.child(select_element_button(element_picking, cx))
+                })
                 .child(
                     ui::btn_outline(
                         "chat-more-actions",
@@ -2254,6 +2422,7 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                     .child(ui::icon(IconName::ChevronDown, 10., theme::INK_3))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.chat_more_menu_open = !this.chat_more_menu_open;
+                        this.chat_bind_menu_open = false;
                         this.more_menu_open = false;
                         this.project_menu = None;
                         this.theme_menu_open = false;
@@ -2277,6 +2446,8 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                     0
                 };
                 header.child(deferred(chat_actions_menu(git_changed, cx)))
+            } else if bind_open {
+                header.child(deferred(bind_project_menu(app, cx)))
             } else {
                 header
             };
@@ -2385,7 +2556,10 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                         .items_center()
                         .when_some(run_chip, |s, chip| s.child(chip))
                         .child(crate::views::run_panel::top_button(app.run_menu_open, cx))
-                        .child(solo_tool_buttons(app, cx))
+                        .child(preview_top_button(app.preview_dock_active(), cx))
+                        .when(debug_mode, |s| {
+                            s.child(select_element_button(element_picking, cx))
+                        })
                         .child(crate::views::theme_menu::top_button(app, cx)),
                 )
             })
@@ -2494,6 +2668,14 @@ fn git_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
     let target = app.ws.target();
     let repos = target.discover_repos();
     let active = target.resolve_repo();
+    // 每个仓库当前的更改数 / 领先数（Git 面板刷新时一起算好），胶囊上带一个数，
+    // 不用点进去就知道哪个仓库有改动。
+    let counts: Vec<(String, usize, usize)> = app
+        .git
+        .repos
+        .iter()
+        .map(|repo| (repo.rel.clone(), repo.status.changed_count(), repo.status.ahead))
+        .collect();
 
     let mut bar = h_flex()
         .w_full()
@@ -2547,6 +2729,11 @@ fn git_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
             repo.rel.clone()
         };
         let repo_path = repo.path.to_string_lossy().to_string();
+        let (changed, ahead) = counts
+            .iter()
+            .find(|(rel, _, _)| rel == &repo.rel)
+            .map(|(_, changed, ahead)| (*changed, *ahead))
+            .unwrap_or((0, 0));
         let chip = h_flex()
             .id(("git-repo-chip", index))
             .h(px(22.))
@@ -2584,6 +2771,34 @@ fn git_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                     }))
                     .child(label),
             )
+            .when(changed > 0, |s| {
+                s.child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(relative(1.))
+                        .font_weight(ui::ui_semibold())
+                        .text_color(c(if is_active {
+                            theme::SURFACE
+                        } else {
+                            theme::GREEN_INK
+                        }))
+                        .child(changed.to_string()),
+                )
+            })
+            .when(ahead > 0, |s| {
+                s.child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(relative(1.))
+                        .font_weight(ui::ui_semibold())
+                        .text_color(c(if is_active {
+                            theme::SURFACE
+                        } else {
+                            theme::AMBER_INK
+                        }))
+                        .child(format!("↑{ahead}")),
+                )
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.ws
                     .target()
@@ -2721,38 +2936,79 @@ fn preview_top_button(active: bool, cx: &mut Context<App>) -> AnyElement {
     )
 }
 
-/// SOLO 对话页头右上角的一组工具图标：预览 + 侧边面板的三个工具（终端 / 文件 /
-/// Git）+ 产物。
+/// 「选择元素」文字按钮：只在设置里开了「调试模式」时出现（顶栏与 SOLO 页头都放它）。
 ///
-/// IDE 的顶栏有「预览」按钮、右侧面板的页签条自带终端 / 文件 / Git，所以这一组只在
-/// SOLO 的页头出现（有对话的页头与「还没有对话」的空态共用）。终端 / 文件 / Git 正停
-/// 在右侧面板时高亮，再点一下把面板收起；产物跳项目详情页的「产物」页签。
-fn solo_tool_buttons(app: &App, cx: &mut Context<App>) -> AnyElement {
-    let dock = app.right_dock;
-    let artifacts_active = app.dev_tab == DevTab::Project
-        && app
-            .project_detail
-            .as_ref()
-            .is_some_and(|detail| detail.tab == ProjectTab::Artifacts);
+/// 点了之后进入拾取模式（界面上鼠标扫过的控件会高亮），再点一下控件就把它的位置与
+/// 代码行发给对话；拾取期间按钮保持高亮。
+pub(crate) fn select_element_button(picking: bool, cx: &mut Context<App>) -> AnyElement {
+    let hint: SharedString = crate::ui::i18n::tr(
+        "选择元素：点界面上任意控件，把它发给对话",
+        "Select element: click any control to send it to the chat",
+    )
+    .into();
     ui::h_flex()
-        .flex_shrink_0()
+        .id("top-select-element")
+        .h(px(26.))
+        .px(px(9.))
         .gap(px(5.))
         .items_center()
-        .child(preview_top_button(app.preview_dock_active(), cx))
-        .child(tool_icon_button(
-            "solo-dock-terminal",
-            IconName::SquareTerminal,
-            crate::ui::i18n::tr("终端", "Terminal"),
-            dock == Some(RightDockTab::Terminal),
-            cx,
-            Box::new(|this, window, cx| {
-                if this.right_dock == Some(RightDockTab::Terminal) {
-                    this.close_right_dock(cx);
-                } else {
-                    this.open_right_dock_terminal(window, cx);
-                }
-            }),
+        .flex_shrink_0()
+        .rounded(px(7.))
+        .cursor_pointer()
+        .border_1()
+        .border_color(c(if picking {
+            theme::BRAND_600
+        } else {
+            theme::LINE
+        }))
+        .bg(c(if picking {
+            theme::BRAND_50
+        } else {
+            theme::SURFACE
+        }))
+        .text_size(px(12.))
+        .font_weight(ui::ui_medium())
+        .text_color(c(if picking {
+            theme::BRAND_600
+        } else {
+            theme::INK_3
+        }))
+        .hover(|h| h.bg(c(theme::SURFACE_SOFT)))
+        .child(ui::icon(
+            IconName::SquareDashedMousePointer,
+            12.,
+            if picking {
+                theme::BRAND_600
+            } else {
+                theme::INK_3
+            },
         ))
+        .child(crate::ui::i18n::tr("选择元素", "Select element"))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(hint.clone()).build(window, cx)
+        })
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_app_element_picking(window, cx)
+        }))
+        .into_any_element()
+}
+
+/// SOLO 侧栏左下角的一排侧边工具：文件 / 终端 / Git。
+///
+/// 与对话页头原来的工具图标是同一件事，只是从右上角挪到左下角：正停在右侧面板时
+/// 高亮，再点一下把面板收起。IDE 视图不要这一排（文件树本身就是侧栏，终端 / Git 在
+/// 右侧面板的页签条上）；「产物」入口在页头「更多」菜单里。
+///
+/// AI 页的侧栏也复用它：两边开的是同一列右侧面板、同一个终端面板。
+pub(crate) fn solo_sidebar_tools(app: &App, cx: &mut Context<App>) -> AnyElement {
+    let dock = app.right_dock;
+    ui::h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(8.))
+        .pb(px(4.))
+        .gap(px(4.))
+        .items_center()
         .child(tool_icon_button(
             "solo-dock-files",
             IconName::FolderTree,
@@ -2768,6 +3024,20 @@ fn solo_tool_buttons(app: &App, cx: &mut Context<App>) -> AnyElement {
             }),
         ))
         .child(tool_icon_button(
+            "solo-dock-terminal",
+            IconName::SquareTerminal,
+            crate::ui::i18n::tr("终端", "Terminal"),
+            dock == Some(RightDockTab::Terminal),
+            cx,
+            Box::new(|this, window, cx| {
+                if this.right_dock == Some(RightDockTab::Terminal) {
+                    this.close_right_dock(cx);
+                } else {
+                    this.open_right_dock_terminal(window, cx);
+                }
+            }),
+        ))
+        .child(tool_icon_button(
             "solo-dock-git",
             IconName::GitBranch,
             crate::ui::i18n::tr("Git", "Git"),
@@ -2778,19 +3048,6 @@ fn solo_tool_buttons(app: &App, cx: &mut Context<App>) -> AnyElement {
                     this.close_right_dock(cx);
                 } else {
                     this.open_right_dock_git(window, cx);
-                }
-            }),
-        ))
-        .child(tool_icon_button(
-            "solo-artifacts",
-            IconName::Package,
-            crate::ui::i18n::tr("产物", "Artifacts"),
-            artifacts_active,
-            cx,
-            Box::new(|this, window, cx| {
-                let path = this.active_project.clone();
-                if !path.is_empty() {
-                    this.open_project_artifacts(&path, window, cx);
                 }
             }),
         ))
@@ -2835,6 +3092,11 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
                 ))
                 // 运行旁边的「预览」图标按钮：点一下把预览开进右侧面板，再点收起。
                 .child(preview_top_button(app.preview_dock_active(), cx));
+            // 设置里开了「调试模式」才有：点一下在界面上选控件（「选择元素」）。
+            if app.prefs.debug_mode {
+                let picking = app.app_element_picking(window, cx);
+                bar = bar.child(select_element_button(picking, cx));
+            }
             // 顶栏「对话」按钮：开关 IDE 右侧的对话列（隐藏后编辑区占满整窗宽）。
             let chat_col_open = app.ide_chat_col_open;
             bar = bar
@@ -2934,32 +3196,7 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
                         theme::AMBER_INK,
                     ))
                 })
-                .child(div().flex_1())
-                .child(
-                    ui::btn_outline("git-top-pull", crate::ui::i18n::tr("拉取", "Pull")).on_click(
-                        cx.listener(|this, _, window, cx| this.git_pull(window, cx)),
-                    ),
-                )
-                .child(
-                    ui::btn_outline("git-top-push", crate::ui::i18n::tr("推送", "Push")).on_click(
-                        cx.listener(|this, _, window, cx| this.git_push(window, cx)),
-                    ),
-                )
-                .child(
-                    ui::icon_btn(
-                        "git-top-more",
-                        IconName::Ellipsis,
-                        theme::INK_3,
-                        theme::SURFACE_SOFT,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.more_menu_open = !this.more_menu_open;
-                        this.chat_more_menu_open = false;
-                        this.project_menu = None;
-                        this.theme_menu_open = false;
-                        cx.notify();
-                    })),
-                );
+                .child(div().flex_1());
         }
         DevTab::Remote => {
             if app.remote.view == RemoteScreen::Connected {
@@ -3081,6 +3318,13 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
 
 /// 状态栏（只有 IDE 的代码编辑区底部有）：dev 分支（点开可切换分支）+ 语言服务。
 pub(crate) fn status_bar(app: &mut App, cx: &mut Context<App>) -> AnyElement {
+    // 工作区外的文件（菜单 / 拖放 / 最近打开）：标签上只有文件名，完整路径放状态栏。
+    let external_tab = app
+        .ws
+        .tabs
+        .get(app.ws.active_tab)
+        .filter(|tab| tab.external)
+        .map(|tab| tab.rel.clone());
     let mut bar = ui::h_flex()
         .h(px(STATUSBAR_H))
         .w_full()
@@ -3185,6 +3429,21 @@ pub(crate) fn status_bar(app: &mut App, cx: &mut Context<App>) -> AnyElement {
                         )),
                 )
                 .child(ui::t(crate::ui::i18n::tr("本地", "Local"), 11., theme::INK_3))
+                .when_some(external_tab, |this, path| {
+                    this.child(
+                        div()
+                            .w(px(1.))
+                            .h(px(12.))
+                            .bg(c(theme::LINE))
+                            .flex_shrink_0(),
+                    )
+                    .child(ui::pill(
+                        crate::ui::i18n::tr("外部文件", "External file"),
+                        theme::AMBER_50,
+                        theme::AMBER_INK,
+                    ))
+                    .child(ui::t(path, 11., theme::INK_3))
+                })
                 .child(
                     div()
                         .w(px(1.))
@@ -3192,7 +3451,8 @@ pub(crate) fn status_bar(app: &mut App, cx: &mut Context<App>) -> AnyElement {
                         .bg(c(theme::LINE))
                         .flex_shrink_0(),
                 )
-                // 语言服务：窗口最底部的工具区（原来是编辑器底下单独一条）。
+                // 语言服务：「语言服务」四个字 + 运行状态图标；详情面板贴着它正上方展开
+                // （面板由 `language_service_segment` 自己挂，见 `views/workbench.rs`）。
                 .child(crate::views::workbench::language_service_segment(app, cx))
                 .child(div().flex_1())
                 .child(ui::t(preview, 11., theme::INK_3))
@@ -3358,6 +3618,241 @@ fn menu_item_with_badge(
             action(this, window, cx);
             cx.notify();
         }))
+}
+
+/// 未绑定项目的对话页头「选择工作区」下拉：列出已有项目（按侧栏顺序），末尾
+/// 「选择文件夹…」与「远程开发（SSH）…」。选已有项目直接归入；选文件夹时按它
+/// 自己的情况落地 —— 有项目记录就归入那个项目，没有记录就当这条对话的临时工作区
+/// （见 `App::choose_conversation_workspace_folder`）。已经有临时工作区的对话在最上面
+/// 多一个「保存为项目」，把那个文件夹记成项目条目。
+fn bind_project_menu(app: &App, cx: &mut Context<App>) -> AnyElement {
+    let mut menu = v_flex()
+        .id("chat-bind-menu")
+        .absolute()
+        .top(px(40.))
+        .right(px(96.))
+        .w(px(286.))
+        .p(px(6.))
+        .rounded(px(10.))
+        .bg(c(theme::SURFACE))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .shadow_md()
+        .gap(px(2.))
+        .occlude()
+        .child(div().px(px(8.)).py(px(4.)).child(ui::t(
+            crate::ui::i18n::tr(
+                "这条对话在哪个工作区里干活？",
+                "Which workspace does this chat work in?",
+            ),
+            11.,
+            theme::INK_4,
+        )));
+    // 这条对话有临时工作区（挑了一个没有项目记录的文件夹）：给一个「保存为项目」，
+    // 把那个文件夹记成项目条目、对话归入其中（见
+    // `App::save_conversation_workspace_as_project`）。
+    let temp_workspace: Option<String> = app
+        .chat
+        .active_conversation
+        .as_deref()
+        .and_then(|id| app.chat.conversation_temp_workspace(id))
+        .map(str::to_string);
+    if let Some(dir) = temp_workspace {
+        menu = menu
+            .child(
+                ui::h_flex()
+                    .id("chat-bind-save-project")
+                    .h(px(36.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .items_center()
+                    .flex_shrink_0()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .hover(|h| h.bg(c(theme::SURFACE_SOFT)))
+                    .child(ui::icon(IconName::FolderCheck, 13., theme::INK_3))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(ui::tb(
+                                crate::ui::i18n::tr("保存为项目", "Save as project"),
+                                12.,
+                                theme::INK,
+                                ui::ui_medium(),
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(ui::t(
+                                        crate::ui::i18n::tr(
+                                            "把当前工作区记成项目，对话跟着归入",
+                                            "Keep this workspace as a project and move the chat into it",
+                                        ),
+                                        10.,
+                                        theme::INK_4,
+                                    )),
+                            ),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.chat_bind_menu_open = false;
+                        this.save_conversation_workspace_as_project(window, cx);
+                    })),
+            )
+            .child(ui::hline(theme::LINE_SOFT));
+    }
+    let projects: Vec<(String, String, usize)> = app
+        .chat
+        .sidebar_projects()
+        .into_iter()
+        .map(|project| {
+            (
+                project.path.clone(),
+                project.name.clone(),
+                project.conversations.len(),
+            )
+        })
+        .collect();
+    if projects.is_empty() {
+        menu = menu.child(div().px(px(8.)).py(px(6.)).child(ui::t(
+            crate::ui::i18n::tr(
+                "还没有项目记录：打开过的工作目录才会成为项目。",
+                "No projects yet: only directories you have opened become projects.",
+            ),
+            11.,
+            theme::INK_4,
+        )));
+    }
+    for (index, (key, name, count)) in projects.into_iter().enumerate() {
+        let path_for_click = key.clone();
+        menu = menu.child(
+            ui::h_flex()
+                .id(("chat-bind-project-row", index))
+                .h(px(34.))
+                .px(px(8.))
+                .gap(px(8.))
+                .items_center()
+                .flex_shrink_0()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .hover(|h| h.bg(c(theme::SURFACE_SOFT)))
+                .child(ui::icon(IconName::Folder, 13., theme::INK_3))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(1.))
+                        .child(ui::tb(
+                            name,
+                            12.,
+                            theme::INK,
+                            ui::ui_medium(),
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(ui::t(key, 10., theme::INK_4)),
+                        ),
+                )
+                .child(ui::t(crate::trf!("{count} 条对话", "{count} chats", count = count), 10., theme::INK_4))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.chat_bind_menu_open = false;
+                    this.bind_conversation_to_project(&path_for_click, window, cx);
+                })),
+        );
+    }
+    menu.child(ui::hline(theme::LINE_SOFT))
+        .child(
+            ui::h_flex()
+                .id("chat-bind-open-folder")
+                .h(px(36.))
+                .px(px(8.))
+                .gap(px(8.))
+                .items_center()
+                .flex_shrink_0()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .hover(|h| h.bg(c(theme::SURFACE_SOFT)))
+                .child(ui::icon(IconName::FolderPlus, 13., theme::INK_3))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(1.))
+                        .child(ui::tb(
+                            crate::ui::i18n::tr("选择文件夹…", "Choose folder…"),
+                            12.,
+                            theme::INK,
+                            ui::ui_medium(),
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(ui::t(
+                                    crate::ui::i18n::tr(
+                                        "已有项目直接归入，新文件夹只当这条对话的工作区",
+                                        "An existing project is joined; a new folder only becomes this chat's workspace",
+                                    ),
+                                    10.,
+                                    theme::INK_4,
+                                )),
+                        ),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.chat_bind_menu_open = false;
+                    this.choose_conversation_workspace_dialog(window, cx);
+                })),
+        )
+        .child(
+            ui::h_flex()
+                .id("chat-bind-open-remote")
+                .h(px(36.))
+                .px(px(8.))
+                .gap(px(8.))
+                .items_center()
+                .flex_shrink_0()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .hover(|h| h.bg(c(theme::SURFACE_SOFT)))
+                .child(ui::icon(IconName::Server, 13., theme::INK_3))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(1.))
+                        .child(ui::tb(
+                            crate::ui::i18n::tr("远程开发（SSH）…", "Remote development (SSH)…"),
+                            12.,
+                            theme::INK,
+                            ui::ui_medium(),
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(ui::t(
+                                    crate::ui::i18n::tr(
+                                        "挑一台已保存的主机与远端目录",
+                                        "Pick a saved host and a remote directory",
+                                    ),
+                                    10.,
+                                    theme::INK_4,
+                                )),
+                        ),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.choose_conversation_workspace_remote_dialog(window, cx);
+                })),
+        )
+        .into_any_element()
 }
 
 /// 对话页头右上角的下拉菜单：终端 / 文件浏览 / Git / 产物。前三项都停靠到右侧面板，

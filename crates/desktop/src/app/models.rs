@@ -206,6 +206,7 @@ impl App {
         match field {
             ModelField::BaseUrl | ModelField::ApiKey => {
                 self.settings_model_list.clear();
+                self.settings_model_dropdown_open = false;
                 self.settings_model_fetch_status = None;
                 self.settings_model_test_status = None;
             }
@@ -360,6 +361,7 @@ impl App {
         };
         self.settings_model_selected = model.id.clone();
         self.settings_model_list.clear();
+        self.settings_model_dropdown_open = false;
         self.settings_model_fetching = false;
         self.settings_model_fetch_status = None;
         self.settings_model_testing = false;
@@ -389,6 +391,7 @@ impl App {
         let _ = prefs::save_prefs(&self.prefs);
         self.settings_model_selected = id;
         self.settings_model_list.clear();
+        self.settings_model_dropdown_open = false;
         self.settings_model_fetching = false;
         self.settings_model_fetch_status = None;
         self.settings_model_testing = false;
@@ -408,6 +411,7 @@ impl App {
         let _ = prefs::save_prefs(&self.prefs);
         self.settings_model_key_error = remove_secret.err();
         self.settings_model_list.clear();
+        self.settings_model_dropdown_open = false;
         self.settings_model_fetching = false;
         self.settings_model_fetch_status = None;
         self.settings_model_testing = false;
@@ -437,6 +441,39 @@ impl App {
         if !model.set_model_enabled(name, on) {
             return;
         }
+        let _ = prefs::save_prefs(&self.prefs);
+        cx.notify();
+    }
+
+    /// 「可用模型」下拉底部的「全选」：把获取到的模型列表里还没勾上的都勾上
+    /// （默认模型本来就开着，`set_model_enabled` 会跳过它）。
+    pub(crate) fn enable_all_models(&mut self, cx: &mut Context<Self>) {
+        let names = self.settings_model_list.clone();
+        let selected = self.settings_model_selected.clone();
+        let Some(model) = self.prefs.models.iter_mut().find(|m| m.id == selected) else {
+            return;
+        };
+        let mut changed = false;
+        for name in &names {
+            changed |= model.set_model_enabled(name, true);
+        }
+        if !changed {
+            return;
+        }
+        let _ = prefs::save_prefs(&self.prefs);
+        cx.notify();
+    }
+
+    /// 「可用模型」下拉底部的「清空」：把勾上的模型全点掉（默认模型改不了，留在那儿）。
+    pub(crate) fn disable_all_models(&mut self, cx: &mut Context<Self>) {
+        let selected = self.settings_model_selected.clone();
+        let Some(model) = self.prefs.models.iter_mut().find(|m| m.id == selected) else {
+            return;
+        };
+        if model.enabled_models.is_empty() {
+            return;
+        }
+        model.enabled_models.clear();
         let _ = prefs::save_prefs(&self.prefs);
         cx.notify();
     }
@@ -513,13 +550,16 @@ impl App {
                     Ok(models) => {
                         let count = models.len();
                         this.settings_model_list = models;
+                        // 拿到了就直接把下拉展开：接下来就是勾选要用的那几个。
+                        this.settings_model_dropdown_open = true;
                         this.settings_model_fetch_status = Some(Ok(crate::trf!(
-                            "已获取 {count} 个模型，点一下开启 / 取消（可多选）",
-                            "Fetched {count} models, click to turn them on or off (several allowed)"
+                            "已获取 {count} 个模型，在下拉里勾选要用的（可多选）",
+                            "Fetched {count} models, tick the ones to use in the dropdown (several allowed)"
                         )));
                     }
                     Err(err) => {
                         this.settings_model_list.clear();
+                        this.settings_model_dropdown_open = false;
                         this.settings_model_fetch_status = Some(Err(err));
                     }
                 }

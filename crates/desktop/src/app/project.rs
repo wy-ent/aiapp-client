@@ -137,7 +137,34 @@ impl App {
         });
         self.dev_tab = DevTab::Project;
         self.refresh_project_detail();
+        self.spawn_remote_skill_scan(path, cx);
         cx.notify();
+    }
+
+    /// 远程项目的技能包（`<远端目录>/.aiapp/skills/`）是 SSH 扫进缓存的：还没扫过就在
+    /// 后台扫一次，扫完刷新项目详情页（「能力」tab 读的就是这份缓存）。
+    fn spawn_remote_skill_scan(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(crate::agent::capture::SkillStore::Remote(target)) = self.skill_store_for_project(path)
+        else {
+            return;
+        };
+        if crate::skill::remote_project_skills_loaded(&target.project_key()) {
+            return;
+        }
+        let key = path.to_string();
+        cx.spawn(async move |this, cx| {
+            let scan = cx.background_spawn(async move {
+                crate::skill::scan_remote_project_skills(&target)
+            });
+            let _ = scan.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.project_detail.as_ref().is_some_and(|detail| detail.path == key) {
+                    this.refresh_project_detail();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Re-scan the artifacts directory and the config files of the open
@@ -208,6 +235,8 @@ impl App {
         self.dev_tab = DevTab::Workbench;
         self.activity = Activity::Code;
         self.ws.term_tab = TermTab::Terminal;
+        // 落到普通终端上（当前可能是某个运行目标的输出标签，它没有回滚内容）。
+        self.ws.focus_shell_term();
         // Every command runs with the workspace root as its working directory,
         // so show the automatic `cd` instead of leaving the terminal blank.
         let dir = self.ws.target().display_root();

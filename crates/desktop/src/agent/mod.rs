@@ -44,7 +44,10 @@ const MAX_COMMAND_DETAIL_CHARS: usize = 120;
 /// assistant is currently doing instead of a generic "thinking" placeholder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Progress {
-    CallingModel { round: usize },
+    /// 这一轮准备发请求：第 `round` 轮，用的模型是 `model`（这次请求实际发出去
+    /// 的模型名，状态行据此显示「正在调用模型（第 18 轮 · deepseek-chat）…」，
+    /// 用户一眼看得出当前是哪个模型在答）。模型名未知时为空串。
+    CallingModel { round: usize, model: String },
     /// Streamed fragment of the visible assistant answer.
     ContentDelta { text: String },
     /// Streamed fragment of the model's thinking / reasoning.
@@ -91,21 +94,45 @@ pub enum Progress {
     /// published a plan in edit mode, so the turn continues in plan mode).
     ModeChanged { mode: ChatMode },
     /// One model call finished: token usage reported by the provider (zero
-    /// when it sent none). Emitted once per call so the UI can accumulate the
-    /// real usage without double counting across confirmation continuations.
-    ModelUsage { round: usize, usage: api::Usage },
+    /// when it sent none). `calls` is how many requests the usage covers (1
+    /// for one request; a 团队协作 member reports its whole loop at once).
+    /// `round` is 1-based for a request of the main loop; 0 marks auxiliary
+    /// calls (the compaction summary call, a member's own loop) whose prompt
+    /// tokens are not the size of this conversation's context.
+    ModelUsage {
+        round: usize,
+        usage: api::Usage,
+        calls: u64,
+    },
+    /// 外部 CLI 报回来的一轮用量（codex `exec --json` 的 `turn.completed`）：
+    /// `total` 是这一轮的累计值（进累计统计），`last` 是摊到「一次请求」上的用量
+    /// （描述这条消息占了多少上下文 / 缓存命中率），`calls` 是这一轮的模型调用
+    /// 次数。CLI 只报累计值，所以 `last` 由 `agent::cli` 按次数摊出来。
+    CliUsage {
+        total: api::Usage,
+        last: api::Usage,
+        calls: u64,
+    },
     /// Estimated token split of the request about to be sent (system prompt,
     /// tool definitions, history, tool results and framing overhead).
+    ///
+    /// `full_total` / `full_breakdown` describe the complete request it was
+    /// cut down from — every message plus this turn's tool results, before
+    /// compaction and pruning: what the conversation really occupies.
     ContextEstimate {
         total: u64,
         breakdown: crate::chat::ContextBreakdown,
+        full_total: u64,
+        full_breakdown: crate::chat::ContextBreakdown,
     },
     /// Earlier history was compacted to fit the model window: `summarized`
     /// messages were replaced by a model summary, `dropped` were dropped
-    /// without a summary (the summary call failed).
+    /// without a summary (the summary call failed). `removed_tokens` is the
+    /// estimated size of what the request no longer carries.
     ContextCompacted {
         summarized: usize,
         dropped: usize,
+        removed_tokens: u64,
     },
     /// 这一轮在项目产物目录写出了新的（或更新过）HTML 预览页。立刻报给 UI，
     /// 让设计稿在模型下一轮弹出确认弹窗之前就已经打开给用户看。
@@ -691,6 +718,17 @@ fn request_reply(
     api::chat_completion_stream(config, messages, tools, Some(cancel), &sink)
 }
 
+/// 状态行上显示的模型名：这次请求实际用的模型（`ModelConfig::model`）。模型名
+/// 没填的配置退回配置名，两样都空就是空串（状态行照旧只报轮次）。
+fn status_model_name(config: &ModelConfig) -> String {
+    let model = config.model.trim();
+    if model.is_empty() {
+        config.name.trim().to_string()
+    } else {
+        model.to_string()
+    }
+}
+
 fn run_loop(
     config: &ModelConfig,
     target: &WorkspaceTarget,
@@ -720,14 +758,27 @@ fn run_loop(
             filter_tools(tools, state.allowed_tools.as_deref())
         };
         // Keep the single-turn context inside the model window: truncate old
-        // tool results before the next request, then report the split.
-        prune_tool_results(&mut state.messages, &state.tools, config.context_size);
-        let estimate = chat_context_estimate(&state.messages, &state.tools);
+        // tool results before the next request, then report the split. The
+        // complete request (with this turn's tool results) is measured first:
+        // the difference is what the request had to leave out, and only the
+        // complete size says how big the conversation really is.
+        let full = chat_context_estimate(&state.messages, &state.tools);
+        let pruned = prune_tool_results(&mut state.messages, &state.tools, config.context_size);
+        let estimate = if pruned {
+            chat_context_estimate(&state.messages, &state.tools)
+        } else {
+            full
+        };
         progress(Progress::ContextEstimate {
             total: estimate.total,
             breakdown: estimate.breakdown,
+            full_total: full.total,
+            full_breakdown: full.breakdown,
         });
-        progress(Progress::CallingModel { round });
+        progress(Progress::CallingModel {
+            round,
+            model: status_model_name(config),
+        });
         let tools = if state.tools.is_empty() {
             None
         } else {
@@ -738,6 +789,7 @@ fn run_loop(
         progress(Progress::ModelUsage {
             round,
             usage: reply.usage.clone(),
+            calls: 1,
         });
         if is_cancelled(cancel) {
             return Err(cancelled_err());
@@ -1574,6 +1626,7 @@ pub fn compact_messages_if_needed(
             progress(Progress::ModelUsage {
                 round: 0,
                 usage: reply.usage.clone(),
+                calls: 1,
             });
         }
         summary = reply.content.trim().to_string();
@@ -1586,9 +1639,16 @@ pub fn compact_messages_if_needed(
                 "Earlier conversation summary (compacted to save context):\n{summary}"
             ),
         }));
+    }
+    out.extend(kept);
+    // How much of the request the compaction took out: the conversation is
+    // still that big, the request sent just no longer carries it.
+    let removed_tokens = total.saturating_sub(crate::chat::estimate_messages_tokens(&out, tools).total());
+    if !summary.is_empty() {
         progress(Progress::ContextCompacted {
             summarized: older.len(),
             dropped: 0,
+            removed_tokens,
         });
     } else {
         // The summary call failed: the older messages are dropped so the
@@ -1597,9 +1657,9 @@ pub fn compact_messages_if_needed(
         progress(Progress::ContextCompacted {
             summarized: 0,
             dropped: older.len(),
+            removed_tokens,
         });
     }
-    out.extend(kept);
     out
 }
 
@@ -1633,6 +1693,80 @@ pub fn generate_title(config: &ModelConfig, user_text: &str) -> Result<String, S
         .to_string())
     } else {
         Ok(title)
+    }
+}
+
+/// 把模型回复收成一条提交信息（单行主题）。
+///
+/// 模型常常会加上代码块围栏、引号、列表符号或者多写一行解释：这里只留第一行真正
+/// 的提交信息，去掉这些包装，并截到 72 个字符以内（面板上的字数统计按 72 算）。
+pub(crate) fn sanitize_commit_subject(raw: &str) -> String {
+    fn is_mark(ch: char) -> bool {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '\'' | '`' | '“' | '”' | '‘' | '’' | '「' | '」' | '《' | '》' | '*' | '#'
+            )
+    }
+    let first = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("```"))
+        .unwrap_or("");
+    let mut clean = first;
+    for prefix in ["- ", "* ", "提交信息：", "提交信息:", "commit:", "Commit:"] {
+        if let Some(rest) = clean.strip_prefix(prefix) {
+            clean = rest.trim();
+        }
+    }
+    // 形如「1. 」的编号也去掉。
+    let digits: String = clean.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+        if let Some(rest) = clean
+            .strip_prefix(&digits)
+            .and_then(|rest| rest.strip_prefix(". "))
+        {
+            clean = rest.trim();
+        }
+    }
+    let clean = clean.trim_matches(is_mark).trim_end_matches(['。', '.']).trim();
+    clean.chars().take(72).collect::<String>().trim().to_string()
+}
+
+/// 用模型为这批改动写一条提交信息。
+///
+/// `context` 是改动摘要（改动文件列表 + 差异文本，见
+/// [`crate::app::git::commit_message_context`]）。模型不可用 / 没有可用改动 / 回
+/// 答里没有可用的信息时返回 `Err`，调用方把错误原样提示出来。
+pub fn generate_commit_message(config: &ModelConfig, context: &str) -> Result<String, String> {
+    let excerpt: String = context.trim().chars().take(6000).collect();
+    if excerpt.is_empty() {
+        return Err(crate::ui::i18n::tr(
+            "没有可用的改动内容",
+            "No changes to summarize",
+        )
+        .to_string());
+    }
+    let messages = vec![
+        json!({
+            "role": "system",
+            "content": crate::ui::i18n::tr(
+                "你负责为 git 改动写提交信息。根据给出的改动文件与差异，用一行概括这次改动（conventional commit 风格，例如 feat: … / fix: … / chore: …，不超过 60 个字符），与改动内容同语言。只输出提交信息本身，不要引号、代码块、编号或任何解释。",
+                "You write git commit messages. Summarize the given changes in one line (conventional commit style, e.g. feat: … / fix: … / chore: …, at most 60 characters, same language as the changes). Output the commit message only — no quotes, code fences, numbering or explanation."
+            ),
+        }),
+        json!({ "role": "user", "content": excerpt }),
+    ];
+    let reply = api::chat_completion(config, &messages, None)?;
+    let subject = sanitize_commit_subject(&reply.content);
+    if subject.is_empty() {
+        Err(crate::ui::i18n::tr(
+            "模型没有返回可用的提交信息",
+            "The model returned no usable commit message",
+        )
+        .to_string())
+    } else {
+        Ok(subject)
     }
 }
 
@@ -3439,7 +3573,7 @@ mod tests {
             .unwrap()
             .iter()
             .filter_map(|event| match event {
-                Progress::CallingModel { round } => Some(*round),
+                Progress::CallingModel { round, .. } => Some(*round),
                 _ => None,
             })
             .collect();
@@ -3481,7 +3615,7 @@ mod tests {
             .unwrap()
             .iter()
             .filter_map(|event| match event {
-                Progress::CallingModel { round } => Some(*round),
+                Progress::CallingModel { round, .. } => Some(*round),
                 _ => None,
             })
             .collect();
@@ -3545,22 +3679,28 @@ mod tests {
         assert_eq!(out[0]["role"], "system");
         assert_eq!(out.last().unwrap()["content"], "latest request");
         assert!(out.len() < 4);
-        let dropped = events
+        let dropped_events: Vec<(usize, usize, u64)> = events
             .lock()
             .unwrap()
             .iter()
-            .find_map(|event| match event {
+            .filter_map(|event| match event {
                 Progress::ContextCompacted {
                     summarized,
                     dropped,
+                    removed_tokens,
                 } => {
                     assert_eq!(*summarized, 0);
-                    Some(*dropped)
+                    Some((*summarized, *dropped, *removed_tokens))
                 }
                 _ => None,
             })
-            .expect("compaction event");
-        assert_eq!(dropped, 2);
+            .collect();
+        assert_eq!(dropped_events.len(), 1);
+        assert_eq!(dropped_events[0].1, 2);
+        // Two 40k-char messages were left out of the request: the compaction
+        // reports how big the part the request no longer carries is
+        // (2 * (40_000 / 4 + 4) tokens of history).
+        assert_eq!(dropped_events[0].2, 2 * (10_000 + 4));
     }
 
     #[test]
@@ -3689,6 +3829,27 @@ mod tests {
         assert_eq!(off.note_command(), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod commit_subject_tests {
+    use super::sanitize_commit_subject;
+
+    #[test]
+    fn keeps_only_the_first_plain_line() {
+        assert_eq!(
+            sanitize_commit_subject("feat: 支持多仓库提交\n\n正文说明"),
+            "feat: 支持多仓库提交"
+        );
+        assert_eq!(
+            sanitize_commit_subject("```text\nfix: 修复暂存区丢失\n```"),
+            "fix: 修复暂存区丢失"
+        );
+        assert_eq!(sanitize_commit_subject("「chore: 整理依赖。」"), "chore: 整理依赖");
+        assert_eq!(sanitize_commit_subject("- 1. feat: 自动暂存"), "feat: 自动暂存");
+        assert_eq!(sanitize_commit_subject("   \n"), "");
+        assert!(sanitize_commit_subject(&"长".repeat(100)).chars().count() <= 72);
     }
 }
 

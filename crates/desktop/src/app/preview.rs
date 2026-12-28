@@ -87,6 +87,48 @@ impl App {
         cx.notify();
     }
 
+    /// 「选择元素」选中了页面上的一个元素：写成一行描述放进对话输入框。
+    ///
+    /// 设置里的「调试模式」改了：把新值同步给已经开着的预览面板（停靠栏与独立窗），
+    /// 工具栏的「选择元素」按钮跟着显示 / 收起（收起时顺带退出拾取模式）。
+    pub(crate) fn sync_preview_debug_mode(&mut self, cx: &mut Context<Self>) {
+        let on = self.prefs.debug_mode;
+        if let Some(panel) = self.browser.clone() {
+            panel.update(cx, |panel, cx| panel.set_debug_mode(on, cx));
+        }
+        if let Some(detached) = &self.preview_window {
+            let view = detached.view.clone();
+            view.update(cx, |view, cx| view.set_debug_mode(on, cx));
+        }
+    }
+
+    /// 停靠面板和独立窗走同一个入口 —— 两边的回调里都拿不到主窗的 `Window`，而写
+    /// 输入框需要它，所以先记下，等主窗渲染（`flush_picked_element`）来消费。
+    pub(crate) fn queue_picked_element(
+        &mut self,
+        element: &preview::PickedElement,
+        cx: &mut Context<Self>,
+    ) {
+        self.picked_element_pending = Some(element.clone());
+        cx.notify();
+    }
+
+    /// 消费上一步记下的元素：追加进对话输入框（和「添加到对话」是同一段逻辑），
+    /// 并把主窗停在对话页 —— 否则用户可能正在 IDE 三栏里，看不见加进去的那一行。
+    pub(crate) fn flush_picked_element(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(element) = self.picked_element_pending.take() else {
+            return;
+        };
+        crate::views::git_panel::append_composer_snippet(self, &element.note(), window, cx);
+        self.dev_tab = DevTab::Workbench;
+        self.activity = Activity::Chat;
+        cx.notify();
+    }
+
     /// 独立窗要求附着回主窗：在主窗渲染里重建停靠面板（那里有 `&mut Window`，
     /// WebView 必须建在主窗上）。
     pub(crate) fn flush_preview_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -97,12 +139,14 @@ impl App {
             cx.notify();
             return;
         };
+        let debug_mode = self.prefs.debug_mode;
         let panel = cx.new(|cx| {
             BrowserPanel::new_with(
                 base,
                 snapshot.tabs,
                 Some(snapshot.active),
                 false,
+                debug_mode,
                 window,
                 cx,
             )
@@ -140,9 +184,37 @@ impl App {
         }
     }
 
-    /// Open the docked browser on the workspace mini app ("启动预览").
+    /// 顶栏「预览」、右侧面板的「预览」页签、终端 `aiapp preview`：把预览面板开出来。
+    ///
+    /// 没有指定目标时开一张**空白页**（地址栏留给用户自己输入），不默认加载工作区的
+    /// `index.html`：多数项目根本没有这个文件，开出来就是一张 404。要看小应用 / 产物 /
+    /// 文档，走各自的入口（运行面板的「预览小应用」、侧栏的产物与文档列表）。
     pub(crate) fn open_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_browser_mini_app(window, cx);
+        self.reap_detached_preview(cx);
+        if self.browser.is_some() {
+            // 停靠面板已经开着：只把右侧面板切回「预览」页签，不再压一张新标签。
+            self.right_dock = Some(RightDockTab::Preview);
+            cx.notify();
+            return;
+        }
+        if self.preview_window.is_some() {
+            // 独立窗已经开着：把窗口带到前台即可，它自己带着标签。
+            self.focus_preview_window(cx);
+            return;
+        }
+        self.open_browser_blank(window, cx);
+    }
+
+    /// 把独立预览窗带到前台（`preview_window` 为 `None` 时什么都不做）。
+    fn focus_preview_window(&mut self, cx: &mut Context<Self>) {
+        let Some(detached) = &self.preview_window else {
+            return;
+        };
+        let handle = detached.window;
+        let _ = cx.update_window(handle, |_root, window, _app| {
+            window.activate_window();
+        });
+        cx.notify();
     }
 
     /// Whether the browser panel is on screen (docked or in its own window).
@@ -326,7 +398,8 @@ impl App {
             return;
         };
         let initial = vec![spec];
-        let panel = cx.new(|cx| BrowserPanel::new(base, initial, window, cx));
+        let debug_mode = self.prefs.debug_mode;
+        let panel = cx.new(|cx| BrowserPanel::new(base, initial, debug_mode, window, cx));
         self.install_docked_browser(panel, window, cx);
         cx.notify();
     }
@@ -351,6 +424,9 @@ impl App {
                 }
                 // 停靠栏里没有「返回对话」按钮（条纹只在独立窗里画那个按钮）。
                 BrowserPanelEvent::BackToChat => {}
+                BrowserPanelEvent::ElementPicked(element) => {
+                    this.queue_picked_element(element, cx);
+                }
             },
         );
         self._subscriptions.push(sub);
@@ -448,8 +524,9 @@ impl App {
         self.preview_opening = true;
         self.preview_window_size.set((w, h));
         let size_sink = self.preview_window_size.clone();
+        let debug_mode = self.prefs.debug_mode;
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| PreviewWindow::new(base, tabs, active, size_sink, window, cx))
+            cx.new(|cx| PreviewWindow::new(base, tabs, active, debug_mode, size_sink, window, cx))
         });
         cx.spawn(async move |this, cx| {
             let result = opened.await;
@@ -513,6 +590,12 @@ impl App {
                 self.close_detached_preview(cx);
                 self.dev_tab = DevTab::Workbench;
                 self.activity = Activity::Chat;
+                self.focus_main_window(cx);
+            }
+            PreviewWindowEvent::ElementPicked(element) => {
+                // 独立窗里选中的：同样先记下，主窗渲染时写进输入框；顺手把主窗
+                // 带到前台，否则那行字加在了后面的窗口里。
+                self.queue_picked_element(element, cx);
                 self.focus_main_window(cx);
             }
         }

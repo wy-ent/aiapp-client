@@ -479,6 +479,11 @@ pub struct Usage {
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub cached_tokens: u64,
+    /// Thinking tokens inside the completion (`reasoning_tokens` /
+    /// `reasoning_output_tokens`). 0 when the provider reports none — it is
+    /// already part of `completion_tokens`, so it is shown on its own, never
+    /// added on top.
+    pub reasoning_tokens: u64,
 }
 
 impl Usage {
@@ -497,6 +502,7 @@ impl Usage {
         self.completion_tokens += other.completion_tokens;
         self.total_tokens += other.total_tokens;
         self.cached_tokens += other.cached_tokens;
+        self.reasoning_tokens += other.reasoning_tokens;
     }
 
     pub fn is_zero(&self) -> bool {
@@ -504,6 +510,7 @@ impl Usage {
             && self.completion_tokens == 0
             && self.total_tokens == 0
             && self.cached_tokens == 0
+            && self.reasoning_tokens == 0
     }
 }
 
@@ -516,9 +523,18 @@ fn value_u64(value: &Value, key: &str) -> Option<u64> {
 /// and the variants used by DeepSeek (`prompt_cache_hit_tokens`) and
 /// Anthropic-style gateways (`input_tokens` / `output_tokens` /
 /// `cache_read_input_tokens`).
+///
+/// `prompt_tokens` always means the whole prompt, cached part included: the
+/// OpenAI spelling already counts it that way, while Anthropic-style
+/// `input_tokens` excludes the cache reads / writes reported next to it, so
+/// they are added on top — otherwise a warmed-up cache made the prompt look
+/// smaller than it was.
 pub fn parse_usage(value: &Value) -> Option<Usage> {
-    let prompt = value_u64(value, "prompt_tokens")
-        .or_else(|| value_u64(value, "input_tokens"));
+    let cache_read = value_u64(value, "cache_read_input_tokens").unwrap_or(0);
+    let cache_write = value_u64(value, "cache_creation_input_tokens").unwrap_or(0);
+    let prompt = value_u64(value, "prompt_tokens").or_else(|| {
+        value_u64(value, "input_tokens").map(|input| input + cache_read + cache_write)
+    });
     let completion = value_u64(value, "completion_tokens")
         .or_else(|| value_u64(value, "output_tokens"));
     let cached = value
@@ -540,6 +556,11 @@ pub fn parse_usage(value: &Value) -> Option<Usage> {
     let completion_tokens = completion.unwrap_or(0);
     let total_tokens = value_u64(value, "total_tokens")
         .unwrap_or(prompt_tokens.saturating_add(completion_tokens));
+    let reasoning = value
+        .get("completion_tokens_details")
+        .and_then(|details| value_u64(details, "reasoning_tokens"))
+        .or_else(|| value_u64(value, "reasoning_output_tokens"))
+        .unwrap_or(0);
     Some(Usage {
         prompt_tokens,
         completion_tokens,
@@ -549,6 +570,7 @@ pub fn parse_usage(value: &Value) -> Option<Usage> {
         } else {
             cached
         },
+        reasoning_tokens: reasoning.min(completion_tokens),
     })
 }
 
@@ -1418,16 +1440,19 @@ mod tests {
         assert_eq!(usage.total_tokens, 600);
         assert_eq!(usage.cached_tokens, 400);
 
-        // Anthropic-style gateway spelling.
+        // Anthropic-style gateway spelling: `input_tokens` leaves the cache
+        // reads / writes out, so the prompt is all three added up.
         let gateway = serde_json::json!({
             "input_tokens": 300,
             "output_tokens": 50,
-            "cache_read_input_tokens": 150
+            "cache_read_input_tokens": 150,
+            "cache_creation_input_tokens": 50
         });
         let usage = parse_usage(&gateway).unwrap();
-        assert_eq!(usage.prompt_tokens, 300);
+        assert_eq!(usage.prompt_tokens, 500);
         assert_eq!(usage.completion_tokens, 50);
         assert_eq!(usage.cached_tokens, 150);
+        assert!((usage.cache_hit_rate().unwrap() - 0.3).abs() < 0.001);
 
         assert!(parse_usage(&serde_json::json!({})).is_none());
         assert!(Usage::default().cache_hit_rate().is_none());

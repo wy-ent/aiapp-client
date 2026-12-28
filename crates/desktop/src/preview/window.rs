@@ -16,7 +16,7 @@ use std::rc::Rc;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{BrowserPanel, BrowserPanelEvent, TabSpec};
+use super::{BrowserPanel, BrowserPanelEvent, PickedElement, TabSpec};
 
 /// 独立窗里发生、需要宿主（主窗的 `App`）处理的事。
 #[derive(Clone, Debug)]
@@ -30,6 +30,8 @@ pub enum PreviewWindowEvent {
     },
     /// 面板要求回到对话：宿主关掉这个独立窗，把主窗口带回前台并停在对话页。
     BackToChat,
+    /// 「选择元素」选中了页面上的一个元素：宿主把它写成一行描述放进对话。
+    ElementPicked(Box<PickedElement>),
 }
 
 impl EventEmitter<PreviewWindowEvent> for PreviewWindow {}
@@ -71,13 +73,15 @@ impl PreviewWindow {
         base: String,
         tabs: Vec<TabSpec>,
         active: usize,
+        debug_mode: bool,
         size_sink: Rc<Cell<(f32, f32)>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         // 同一个面板，`detached = true`：strip 上的切换按钮换成「附着回主窗」。
-        let panel =
-            cx.new(|cx| BrowserPanel::new_with(base, tabs, Some(active), true, window, cx));
+        let panel = cx.new(|cx| {
+            BrowserPanel::new_with(base, tabs, Some(active), true, debug_mode, window, cx)
+        });
         let sub = cx.subscribe(&panel, |_this, panel, event: &BrowserPanelEvent, cx| {
             match event {
                 BrowserPanelEvent::CloseRequested => {
@@ -92,6 +96,9 @@ impl PreviewWindow {
                 }
                 BrowserPanelEvent::BackToChat => {
                     cx.emit(PreviewWindowEvent::BackToChat);
+                }
+                BrowserPanelEvent::ElementPicked(element) => {
+                    cx.emit(PreviewWindowEvent::ElementPicked(element.clone()));
                 }
             }
         });
@@ -124,6 +131,12 @@ impl PreviewWindow {
     /// 独立窗里当前标签的地址（见 [`BrowserPanel::active_address`]）。
     pub fn active_address(&self, cx: &App) -> String {
         self.panel.read(cx).active_address()
+    }
+
+    /// 设置里的「调试模式」改了：转给里面的面板（工具栏按钮跟着显示 / 收起）。
+    pub fn set_debug_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        let panel = self.panel.clone();
+        panel.update(cx, |panel, cx| panel.set_debug_mode(on, cx));
     }
 }
 

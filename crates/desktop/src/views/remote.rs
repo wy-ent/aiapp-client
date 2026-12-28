@@ -402,6 +402,8 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
     let error = app.remote.test_error.clone();
     let last_result = app.remote.last_result.clone();
     let dir_value = app.remote.dir.read(cx).value().to_string();
+    // 左侧列表选中的那台主机就是正在编辑的那台；`None` = 新建连接。
+    let editing = app.remote.selected_host.clone();
 
     let mut form = v_flex()
         .w_full()
@@ -412,13 +414,21 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
             v_flex()
                 .gap(px(3.))
                 .child(ui::tb(
-                    crate::ui::i18n::tr("新建 SSH 连接", "New SSH connection"),
+                    if editing.is_some() {
+                        crate::ui::i18n::tr("编辑 SSH 连接", "Edit SSH connection")
+                    } else {
+                        crate::ui::i18n::tr("新建 SSH 连接", "New SSH connection")
+                    },
                     17.,
                     theme::INK,
                     ui::ui_semibold(),
                 ))
                 .child(ui::t(
-                    crate::ui::i18n::tr("连接到远程 Linux，把项目目录、终端与 Git 工作区放到远端运行。", "Connect to a remote Linux host and run project files, terminal and Git workspace remotely."),
+                    if editing.is_some() {
+                        crate::ui::i18n::tr("保存会覆盖这台主机，不会新增；改了连接名称会同步迁移已保存的远程项目。", "Saving overwrites this host instead of adding a new one; renaming also migrates the saved remote projects.")
+                    } else {
+                        crate::ui::i18n::tr("连接到远程 Linux，把项目目录、终端与 Git 工作区放到远端运行。", "Connect to a remote Linux host and run project files, terminal and Git workspace remotely.")
+                    },
                     12.,
                     theme::INK_3,
                 )),
@@ -808,35 +818,56 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
             .text_color(c(theme::INK_4));
     }
 
-    form = form.child(
-        h_flex()
-            .w_full()
-            .gap(px(8.))
-            .items_center()
-            .pt(px(2.))
-            .child(
-                ui::btn_outline("remote-test", test_label)
-                    .h(px(32.))
-                    .px(px(14.))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if !this.remote.testing {
-                            this.remote_test(window, cx);
-                        }
-                    })),
-            )
-            .child(connect)
-            .child(div().flex_1())
-            .child(
-                div()
-                    .max_w(px(160.))
-                    .overflow_hidden()
-                    .child(ui::t(
-                        crate::trf!("目录：{dir_value}", "Directory: {dir_value}"),
-                        10.5,
-                        theme::INK_4,
-                    )),
-            ),
-    );
+    let mut actions = h_flex()
+        .w_full()
+        .gap(px(8.))
+        .items_center()
+        .pt(px(2.))
+        .child(
+            ui::btn_outline("remote-test", test_label)
+                .h(px(32.))
+                .px(px(14.))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if !this.remote.testing {
+                        this.remote_test(window, cx);
+                    }
+                })),
+        )
+        .child(connect);
+    // 删除只在编辑已保存的主机时出现：新建态没有可删的东西。
+    if editing.is_some() {
+        actions = actions.child(
+            div()
+                .id("remote-delete-host")
+                .h(px(32.))
+                .px(px(12.))
+                .rounded(px(7.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .text_size(px(12.5))
+                .line_height(relative(1.))
+                .font_weight(ui::ui_medium())
+                .text_color(c(theme::RED_INK))
+                .hover(|s| s.bg(c(theme::RED_50)))
+                .child(crate::ui::i18n::tr("删除主机", "Delete host"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.remote_delete_host(window, cx);
+                })),
+        );
+    }
+    form = form.child(actions.child(div().flex_1()).child(
+        div()
+            .max_w(px(160.))
+            .overflow_hidden()
+            .child(ui::t(
+                crate::trf!("目录：{dir_value}", "Directory: {dir_value}"),
+                10.5,
+                theme::INK_4,
+            )),
+    ));
 
     let _ = window;
     div()

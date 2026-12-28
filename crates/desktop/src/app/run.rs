@@ -10,11 +10,15 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::state::{App, RunTargetsState};
-use crate::core::prefs::{self, NodePackageManager};
+use super::state::{
+    App, DevTab, LineKind, RightDockTab, RunTargetsState, Screen, TermLine, TermSession, TermTab,
+    MAX_TERM_SESSIONS,
+};
+use crate::core::prefs::{self, CodeView, NodePackageManager};
 use crate::preview;
 use crate::remote::ssh;
 use crate::run::{self, RunSession, RunStatus, RunTarget, RunTargetKind};
@@ -108,6 +112,16 @@ impl App {
             return;
         }
         self.rescan_run_targets(cx);
+    }
+
+    /// 进入对话页时的自动检测。轻量模式下不自动扫（它要在后台起进程读 manifest，
+    /// 远程工作区还有一次 SSH 往返），等用户点顶栏的「运行」时再扫
+    /// （`run_menu_toggle` 里那次，或者面板上的 ↻）。
+    pub(crate) fn ensure_run_targets_auto(&mut self, cx: &mut Context<Self>) {
+        if self.prefs.light_mode {
+            return;
+        }
+        self.ensure_run_targets(cx);
     }
 
     /// 重新检测（面板上的 ↻）。已经在扫就不重复扫。
@@ -235,12 +249,21 @@ impl App {
     /// 并返回 `false`。运行与安装共用同一张表（[`MAX_RUN_SESSIONS`]）。
     fn reserve_run_slot(&mut self) -> bool {
         if self.runs.len() >= run::MAX_RUN_SESSIONS {
-            self.runs.retain(|_, handle| {
-                handle
+            let mut evicted: Vec<String> = Vec::new();
+            self.runs.retain(|id, handle| {
+                let live = handle
                     .lock()
                     .map(|session| session.status.is_live())
-                    .unwrap_or(false)
+                    .unwrap_or(false);
+                if !live {
+                    evicted.push(id.clone());
+                }
+                live
             });
+            // 会话收掉之后它的输出标签就是空的：标签一起收掉。
+            for id in evicted {
+                self.ws.remove_run_term(&id);
+            }
         }
         if self.runs.len() >= run::MAX_RUN_SESSIONS {
             self.dev_notice = Some(crate::trf!(
@@ -267,7 +290,9 @@ impl App {
         self.run_menu_open = false;
         self.run_profile_menu_open = false;
         if target.kind == RunTargetKind::MiniApp {
-            self.open_preview(window, cx);
+            // 「预览小应用」是唯一默认加载工作区 `index.html` 的入口（目标本身就是
+            // 按这个文件检测出来的），顶栏「预览」走的 [`App::open_preview`] 只开空白页。
+            self.open_browser_mini_app(window, cx);
             cx.notify();
             return;
         }
@@ -298,7 +323,113 @@ impl App {
         };
         self.runs.insert(target.id.clone(), session);
         self.ensure_run_ticker(cx);
+        // 跑起来之后把它的输出调到终端面板前面：日志就在那儿实时看着。
+        self.open_run_terminal(&target.id, window, cx);
+    }
+
+    /// 把某个运行目标的输出标签调到终端面板最前面，并把终端面板露出来。
+    ///
+    /// 已经有它的标签就切过去（同一个目标重复运行不会多开一个），没有就新开一个；
+    /// 终端标签到上限（`MAX_TERM_SESSIONS`）时先顶掉最早的一个运行标签，用户自己
+    /// 开的终端不动。终端面板不在页面上时把右侧面板切到「终端」（AI 页与代码页的
+    /// SOLO 视图都靠它）；IDE 工作台底部那只终端是常驻的，不再压一列重复的。
+    pub(crate) fn open_run_terminal(
+        &mut self,
+        target_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 从运行面板里点过来的：下拉先收起，别把刚调出来的终端挡在遮罩后面。
+        self.run_menu_open = false;
+        self.run_profile_menu_open = false;
+        match self.ws.run_term_index(target_id) {
+            Some(index) => self.ws.term_active = index,
+            None => {
+                if self.ws.term_sessions.len() >= MAX_TERM_SESSIONS {
+                    // 顶掉最早的那个运行标签（它只是那次会话的一个视图，日志还在会话里）。
+                    if let Some(index) = self
+                        .ws
+                        .term_sessions
+                        .iter()
+                        .position(|session| session.kind.is_run())
+                    {
+                        self.ws.term_active = self.ws.term_active_after_close(index);
+                        self.ws.term_sessions.remove(index);
+                    }
+                }
+                // 全是用户自己开的终端（没有可顶的运行标签）时不再新开：终端面板照样
+                // 露出来，运行菜单里的行内输出也还在。
+                if self.ws.term_sessions.len() < MAX_TERM_SESSIONS {
+                    let input = cx.new(|cx| {
+                        InputState::new(window, cx).placeholder(crate::ui::i18n::tr(
+                            "运行输出标签不接收命令，命令由运行面板管",
+                            "A run output tab takes no input; start it from the Run panel",
+                        ))
+                    });
+                    let enter = Self::subscribe_term_input(&input, window, cx);
+                    self.ws.term_sessions.push(TermSession::run(
+                        target_id.to_string(),
+                        input,
+                        enter,
+                    ));
+                    self.ws.term_active = self.ws.term_sessions.len() - 1;
+                }
+            }
+        }
+        self.ws.term_tab = TermTab::Terminal;
+        // 正文贴着底部：运行输出一直在追加，调起来就该是最新那几行（之后用户往上
+        // 翻，`sync_auto_scroll` 就不会再抢滚动位置）。
+        crate::chat::live::pin_scroll(&run_term_scroll_key(target_id));
+        // 终端面板当前不在页面上才把右侧面板切到「终端」：IDE 工作台底部的终端
+        // 一直看得见，别再压一列重复的。AI 页与代码页共用同一列右侧面板（同一个
+        // 终端面板），所以两边都走这里。
+        let bottom_terminal_visible = self.screen == Screen::Developer
+            && self.prefs.code_view == CodeView::Ide
+            && self.dev_tab == DevTab::Workbench;
+        if !bottom_terminal_visible {
+            self.right_dock = Some(RightDockTab::Terminal);
+        }
         cx.notify();
+    }
+
+    /// 运行输出标签的正文：一行命令行 + 这次会话的日志（环形缓冲里最多
+    /// `MAX_LOG_LINES` 行）。会话已经不在（名额回收 / 换了工作区）返回 `None`：
+    /// 标签还在，日志没了。
+    ///
+    /// 一次锁里拷一份出来，渲染不持锁；状态那一行由终端底部的状态条给。
+    pub(crate) fn run_terminal_lines(&self, target_id: &str) -> Option<Vec<TermLine>> {
+        let session = self.runs.get(target_id)?.lock().ok()?;
+        let mut lines = vec![TermLine::new(
+            format!("$ {}", session.command),
+            LineKind::Prompt,
+        )];
+        for line in session.log.iter() {
+            lines.push(TermLine::new(line.clone(), LineKind::Normal));
+        }
+        if let RunStatus::Failed(message) = &session.status {
+            lines.push(TermLine::new(message.clone(), LineKind::Err));
+        }
+        if session.log.is_empty() && session.status.is_live() {
+            lines.push(TermLine::new(
+                crate::ui::i18n::tr("（等待输出…）", "(waiting for output…)"),
+                LineKind::Dim,
+            ));
+        }
+        Some(lines)
+    }
+
+    /// 运行输出标签的名字：会话里的目标名；会话不在了就用检测到的目标名，再没有
+    /// （换了工作区）就用目标 id。
+    pub(crate) fn run_terminal_label(&self, target_id: &str) -> String {
+        if let Some(handle) = self.runs.get(target_id) {
+            if let Ok(session) = handle.lock() {
+                return session.label.clone();
+            }
+        }
+        match self.run_target_for(target_id) {
+            Some(target) => target.label.clone(),
+            None => target_id.to_string(),
+        }
     }
 
     /// 装依赖（Node 目标缺 `node_modules` 时行内「安装」）：起一条普通会话，命令是
@@ -400,6 +531,16 @@ impl App {
         }
         self.runs.clear();
         self.run_expanded_log = None;
+        // 运行输出标签的正文就是这些会话的日志：会话没了，标签也别留成空的。
+        let run_terms: Vec<String> = self
+            .ws
+            .term_sessions
+            .iter()
+            .filter_map(|session| session.kind.run_target().map(str::to_string))
+            .collect();
+        for target_id in run_terms {
+            self.ws.remove_run_term(&target_id);
+        }
     }
 
     /// 换工作区：旧进程全停，目标缓存作废（新项目首次进对话时再扫）。
@@ -423,13 +564,6 @@ impl App {
         } else {
             self.run_expanded_log = Some(target_id.to_string());
         }
-        cx.notify();
-    }
-
-    /// 底部开关：「检测到本地地址后自动打开预览」。
-    pub(crate) fn toggle_run_auto_open_preview(&mut self, cx: &mut Context<Self>) {
-        self.prefs.run_auto_open_preview = !self.prefs.run_auto_open_preview;
-        let _ = prefs::save_prefs(&self.prefs);
         cx.notify();
     }
 
@@ -500,12 +634,15 @@ impl App {
             .sum()
     }
 
-    /// 后台读线程认出的本地地址：在主窗渲染里消费（开浏览器面板要 `&mut Window`）。
+    /// 后台读线程认出的本地地址：在主窗渲染里消费。
     ///
-    /// 远程工作区不一样：输出的 `localhost:5173` 是**远端**的端口，本机打不开，得先
-    /// 登记一条 `ssh -L` 转发（自动识别），转发建好之后再按转发用的本地端口打开预览。
+    /// 这里**不打开预览**——对话 / 运行跑着的时候自己弹一个预览面板出来会打断人，
+    /// 预览一律由用户自己点（运行面板上的地址、工具栏的「预览」）打开。这里只做
+    /// 一件幕后的事：远程工作区输出的 `localhost:5173` 是**远端**的端口，先登记一条
+    /// `ssh -L` 转发，之后用户在运行面板上点这个地址就能直接打开。
     pub(crate) fn flush_pending_run_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 1) 上一帧登记的远端端口：转发建好了就打开，失败 / 没有这条就丢掉。
+        // 1) 上一帧登记的远端端口：转发建好了就打开（手动点开的那个地址），
+        //    失败 / 没有这条就丢掉。
         if let Some(port) = self.run_pending_open {
             if let Some(local) = self.run_forward_local_port(port) {
                 self.run_pending_open = None;
@@ -520,7 +657,7 @@ impl App {
                 self.run_pending_open = None;
             }
         }
-        // 2) 会话里新认出的地址。
+        // 2) 会话里新认出的地址：只登记远端端口转发，不打开预览。
         let mut url = None;
         for handle in self.runs.values() {
             let Ok(mut session) = handle.lock() else {
@@ -538,18 +675,9 @@ impl App {
             let Some(port) = url_port(&url) else {
                 return;
             };
-            // 自动识别到远端端口：登记转发，建好后（不管是不是自动开预览）都能点开。
+            // 自动识别到远端端口：登记转发，建好后在运行面板上点一下就能打开。
             self.run_add_forward(port, cx);
-            if self.prefs.run_auto_open_preview {
-                self.run_pending_open = Some(port);
-            }
-            return;
         }
-        if !self.prefs.run_auto_open_preview {
-            return;
-        }
-        self.open_browser_spec(preview::TabSpec::web(&url), window, cx);
-        cx.notify();
     }
 
     /// 打开运行输出里认出的地址：本地直接开；远程先登记端口转发（自动识别），
@@ -687,6 +815,12 @@ impl App {
         }
         cx.notify();
     }
+}
+
+/// 运行输出标签正文的滚动句柄 key：按目标缓存，跨帧稳定（`views::workbench` 画
+/// 正文时用同一个 key 拿句柄，`open_run_terminal` 用它在调起来时钉到底部）。
+pub(crate) fn run_term_scroll_key(target_id: &str) -> String {
+    format!("term-body-run-{target_id}")
 }
 
 /// 从 `http://localhost:5173/...` 里取端口。

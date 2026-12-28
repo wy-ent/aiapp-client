@@ -954,6 +954,139 @@ pub fn write_remote_file(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 远端项目技能包（`<dir>/.aiapp/skills/`）
+// ---------------------------------------------------------------------------
+
+const SKILL_MARKER: &str = "AIAPP_SKILLS";
+const SKILL_FILE_MARKER: &str = "AIAPP_SKILL_F";
+const SKILL_EOF_MARKER: &str = "AIAPP_SKILL_EOF";
+
+/// 一个远端技能包文件：`(技能包 id, 文件名, 内容)`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteSkillFile {
+    /// 技能包目录名（`.aiapp/skills/<id>/` 里的 `<id>`）。
+    pub id: String,
+    /// `SKILL.md` 或 `skill.json`。
+    pub file: String,
+    pub content: String,
+}
+
+/// 一次 SSH 取回远端项目自己的全部技能包文件：`<dir>/.aiapp/skills/<id>/SKILL.md`
+/// （以及 `skill.json`）。目录不存在就是「还没有技能」，仍然打出 marker。
+pub fn remote_skills_command(dir: &str) -> String {
+    let target = quote_remote_path(dir);
+    let script = format!(
+        "if cd {target}; then \
+         echo {SKILL_MARKER}; \
+         for f in .aiapp/skills/*/SKILL.md .aiapp/skills/*/skill.json; do \
+           [ -f \"$f\" ] || continue; \
+           printf '{SKILL_FILE_MARKER} %s\\n' \"${{f#.aiapp/skills/}}\"; \
+           cat \"$f\"; echo; \
+           echo {SKILL_EOF_MARKER}; \
+         done; \
+         else echo {ERR_CD_MARKER}; fi"
+    );
+    posix_sh(&script)
+}
+
+/// 解析 [`remote_skills_command`] 的输出。不属于任何文件块的杂行（登录横幅、
+/// 报错）直接丢掉，不污染技能内容。
+pub fn parse_remote_skill_files(text: &str) -> Vec<RemoteSkillFile> {
+    let mut out: Vec<RemoteSkillFile> = Vec::new();
+    let mut current: Option<RemoteSkillFile> = None;
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed == SKILL_MARKER || trimmed == ERR_CD_MARKER {
+            continue;
+        }
+        if trimmed == SKILL_EOF_MARKER {
+            if let Some(file) = current.take() {
+                out.push(file);
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(SKILL_FILE_MARKER) {
+            if let Some(file) = current.take() {
+                out.push(file);
+            }
+            let rel = rest.trim();
+            if let Some((id, name)) = rel.split_once('/') {
+                let id = id.trim();
+                let name = name.trim();
+                if !id.is_empty() && !name.is_empty() {
+                    current = Some(RemoteSkillFile {
+                        id: id.to_string(),
+                        file: name.to_string(),
+                        content: String::new(),
+                    });
+                }
+            }
+            continue;
+        }
+        if let Some(file) = current.as_mut() {
+            file.content.push_str(line);
+            file.content.push('\n');
+        }
+    }
+    if let Some(file) = current.take() {
+        out.push(file);
+    }
+    out
+}
+
+/// 读远端项目的技能包文件（一次 SSH）。
+pub fn read_remote_skill_files(
+    host: &HostConfig,
+    password: Option<&str>,
+    dir: &str,
+) -> Result<Vec<RemoteSkillFile>, String> {
+    let out = run_remote(host, password, None, &remote_skills_command(dir))?;
+    let text = out.output.as_str();
+    if has_line(text, ERR_CD_MARKER) {
+        return Err(remote_error(
+            text,
+            &crate::trf!(
+                "无法进入远程目录：{dir}",
+                "Unable to enter remote directory: {dir}"
+            ),
+        ));
+    }
+    if !has_line(text, SKILL_MARKER) {
+        // 脚本没跑起来（连不上 / 登录 shell 吞了命令）：如实报错，不要当成「没有技能」。
+        return Err(remote_error(
+            text,
+            &crate::trf!(
+                "无法读取远程目录：{dir}",
+                "Unable to read remote directory: {dir}"
+            ),
+        ));
+    }
+    Ok(parse_remote_skill_files(text))
+}
+
+/// 删掉远端一个项目技能包目录（`<dir>/.aiapp/skills/<id>`）。目录不存在也算删成功。
+/// `id` 是目录名：带路径分隔符或 `.` 开头的直接拒（不给远端 shell 注入的机会）。
+pub fn remove_remote_skill_dir(
+    host: &HostConfig,
+    password: Option<&str>,
+    dir: &str,
+    id: &str,
+) -> Result<(), String> {
+    let id = id.trim();
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.starts_with('.') {
+        return Err(crate::trf!("无效的技能包名：{id}", "Invalid skill id: {id}"));
+    }
+    let rel = format!(".aiapp/skills/{id}");
+    // `rm -rf` 删不存在的东西也算成功；真删不掉（没权限）时非零退出，如实回错。
+    let command = format!(
+        "rm -rf {} && {{ rmdir .aiapp/skills 2>/dev/null || true; }}",
+        shell_quote(&rel)
+    );
+    exec_stdout(host, password, dir, &command).map(|_| ())
+}
+
 /// A live `ssh -N -L` port-forward process. Killed on drop.
 pub struct ForwardProcess {
     pub local_port: u16,
@@ -1424,6 +1557,77 @@ mod tests {
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         assert!(has_line(&text, ERR_CD_MARKER), "{text}");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_skills_command_dumps_every_project_skill_file() {
+        let base = std::env::temp_dir().join(format!("aiapp-ssh-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(".aiapp/skills/req")).unwrap();
+        std::fs::create_dir_all(base.join(".aiapp/skills/old")).unwrap();
+        std::fs::write(
+            base.join(".aiapp/skills/req/SKILL.md"),
+            "---\nname: 请求封装\ndescription: 统一走 utils/request\n---\n统一走 utils/request\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join(".aiapp/skills/old/skill.json"),
+            "{\"name\":\"旧技能\",\"instruction\":\"旧做法\"}",
+        )
+        .unwrap();
+        let command = remote_skills_command(base.to_string_lossy().as_ref());
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(has_line(&text, SKILL_MARKER), "{text}");
+        let files = parse_remote_skill_files(&text);
+        assert_eq!(files.len(), 2, "{text}");
+        let req = files.iter().find(|file| file.id == "req").unwrap();
+        assert_eq!(req.file, "SKILL.md");
+        assert!(req.content.contains("name: 请求封装"), "{:?}", req.content);
+        let old = files.iter().find(|file| file.id == "old").unwrap();
+        assert_eq!(old.file, "skill.json");
+        assert!(old.content.contains("旧做法"));
+
+        // 没有 `.aiapp/skills/` 的目录：marker 照打，文件为空（不是错误）。
+        let empty = std::env::temp_dir().join(format!("aiapp-ssh-skills-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty);
+        std::fs::create_dir_all(&empty).unwrap();
+        let command = remote_skills_command(empty.to_string_lossy().as_ref());
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(has_line(&text, SKILL_MARKER), "{text}");
+        assert!(parse_remote_skill_files(&text).is_empty(), "{text}");
+
+        // 目录不存在：报错 marker。
+        let missing = remote_skills_command("/definitely/not/here-aiapp");
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&missing)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(has_line(&text, ERR_CD_MARKER), "{text}");
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn remove_remote_skill_dir_rejects_bad_ids_before_touching_ssh() {
+        let host = HostConfig::default();
+        for id in ["", "..", ".hidden", "a/b", "a\\b"] {
+            let err = remove_remote_skill_dir(&host, None, "/tmp", id)
+                .expect_err("bad skill ids are rejected");
+            assert!(!err.is_empty(), "{id}");
+        }
     }
 
     #[cfg(unix)]

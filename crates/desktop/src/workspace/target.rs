@@ -52,6 +52,12 @@ pub struct RemoteTarget {
 }
 
 impl RemoteTarget {
+    /// 远程项目的项目 key：`ssh://<host_name>/<dir>`（`dir` 的前导 `/` 只留一个，
+    /// `~/…` 目录原样保留）。
+    pub fn project_key(&self) -> String {
+        format!("ssh://{}/{}", self.host_name, self.dir.trim_start_matches('/'))
+    }
+
     fn pw(&self) -> Option<&str> {
         self.password.as_deref()
     }
@@ -108,9 +114,7 @@ impl WorkspaceTarget {
     pub fn project_key(&self) -> String {
         match self {
             WorkspaceTarget::Local(p) => crate::chat::canonical_key(p),
-            WorkspaceTarget::Remote(r) => {
-                format!("ssh://{}/{}", r.host_name, r.dir.trim_start_matches('/'))
-            }
+            WorkspaceTarget::Remote(r) => r.project_key(),
         }
     }
 
@@ -204,6 +208,33 @@ impl WorkspaceTarget {
         }
     }
 
+    /// Status of one explicit repository ([`git::RepoEntry`]) — the Git panel's
+    /// repository list shows every repository with its own changes, so each one
+    /// is asked directly instead of going through the remembered selection.
+    pub fn repo_status(&self, entry: &git::RepoEntry) -> GitStatus {
+        match self {
+            WorkspaceTarget::Local(_) => git::status_at(&entry.path),
+            WorkspaceTarget::Remote(r) => remote_git_status_at(r, &entry.rel),
+        }
+    }
+
+    /// Every repository under the workspace root with its own status, in
+    /// discovery order. A single-repository workspace reuses `status` so no
+    /// extra git process is spawned for it.
+    pub fn repo_statuses(&self, status: &GitStatus) -> Vec<(git::RepoEntry, GitStatus)> {
+        let repos = self.discover_repos();
+        if repos.len() <= 1 {
+            return repos.into_iter().map(|entry| (entry, status.clone())).collect();
+        }
+        repos
+            .into_iter()
+            .map(|entry| {
+                let status = self.repo_status(&entry);
+                (entry, status)
+            })
+            .collect()
+    }
+
     pub fn git_log(&self, limit: usize) -> Vec<GitCommit> {
         match self {
             WorkspaceTarget::Local(root) => git::log(root, limit),
@@ -236,6 +267,22 @@ impl WorkspaceTarget {
         match self {
             WorkspaceTarget::Local(root) => git::unstage(root, paths),
             WorkspaceTarget::Remote(r) => remote_git_unstage(r, paths),
+        }
+    }
+
+    /// 把 `files`（**工作区相对**路径）`git add` 进各自仓库的暂存区，返回真的暂存了
+    /// 几个文件。本地 / 远程同一套语义：多仓库工作区按路径前缀分组，仓库外的路径跳过
+    /// （见 [`git::stage_workspace_files`]、[`git::repo_rel_files`]）。
+    ///
+    /// 本应用自己改过的文件（AI 写文件、编辑器保存）就是走这里自动进暂存区的 ——
+    /// 于是 Git 面板里它们落在「暂存的更改」里，点提交就行。
+    pub fn stage_workspace_files(&self, files: &[String]) -> usize {
+        if files.is_empty() {
+            return 0;
+        }
+        match self {
+            WorkspaceTarget::Local(root) => git::stage_workspace_files(root, files),
+            WorkspaceTarget::Remote(r) => remote_stage_workspace_files(r, files),
         }
     }
 
@@ -300,6 +347,14 @@ impl WorkspaceTarget {
         }
     }
 
+    /// `git pull --no-rebase`：关掉「推送前变基」时「同步」/「拉取（合并）」用它。
+    pub fn git_pull_merge(&self) -> Result<String, String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::pull_merge(root),
+            WorkspaceTarget::Remote(r) => remote_git_run(r, &["pull", "--no-rebase"]),
+        }
+    }
+
     /// 本地分支名（当前分支排最前），给状态栏的分支下拉菜单列出来。读不到就是空
     /// 列表 —— 菜单里只有「新建分支」提示条。
     pub fn git_branches(&self) -> Vec<String> {
@@ -326,7 +381,7 @@ impl WorkspaceTarget {
 
     pub fn git_checkout_all(&self) -> Result<String, String> {
         match self {
-            WorkspaceTarget::Local(root) => git::run_git_raw(root, &["checkout", "--", "."]),
+            WorkspaceTarget::Local(root) => git::checkout_all(root),
             WorkspaceTarget::Remote(r) => remote_git_run(r, &["checkout", "--", "."]),
         }
     }
@@ -751,7 +806,12 @@ fn run_local_shell(root: &Path, command: &str) -> String {
 // -------------------------------------------------------------------------
 
 fn remote_git_run(r: &RemoteTarget, args: &[&str]) -> Result<String, String> {
-    let rel = resolve_remote_repo_rel(r);
+    remote_git_run_at(r, &resolve_remote_repo_rel(r), args)
+}
+
+/// [`remote_git_run`] inside one explicit repository (`rel` relative to the
+/// workspace dir; "" = the dir itself), used by the repository list.
+fn remote_git_run_at(r: &RemoteTarget, rel: &str, args: &[&str]) -> Result<String, String> {
     let mut parts: Vec<String> = vec![
         "git".to_string(),
         // Keep non-ASCII paths verbatim (see the local `run_git_raw`).
@@ -761,7 +821,7 @@ fn remote_git_run(r: &RemoteTarget, args: &[&str]) -> Result<String, String> {
     if !rel.is_empty() {
         // Run inside the selected repository of the workspace dir.
         parts.push("-C".to_string());
-        parts.push(ssh::shell_quote(&rel));
+        parts.push(ssh::shell_quote(rel));
     }
     parts.extend(args.iter().map(|a| ssh::shell_quote(a)));
     ssh::exec_stdout(&r.host, r.pw(), &r.dir, &parts.join(" "))
@@ -788,7 +848,12 @@ fn remote_git_status(r: &RemoteTarget) -> GitStatus {
             };
         }
     }
-    match remote_git_run(r, &["status", "--porcelain=v1", "-b"]) {
+    remote_git_status_at(r, &resolve_remote_repo_rel(r))
+}
+
+/// Status of one explicit remote repository (mirror of the local [`git::status_at`]).
+fn remote_git_status_at(r: &RemoteTarget, rel: &str) -> GitStatus {
+    match remote_git_run_at(r, rel, &["status", "--porcelain=v1", "-b"]) {
         Ok(text) => git::parse_status_output(&text),
         Err(err) => GitStatus {
             error: Some(err),
@@ -866,6 +931,32 @@ fn remote_git_stage(r: &RemoteTarget, paths: &[String]) -> Result<(), String> {
     let mut args: Vec<&str> = vec!["add", "--"];
     args.extend(paths.iter().map(|s| s.as_str()));
     remote_git_run(r, &args).map(|_| ())
+}
+
+/// [`WorkspaceTarget::stage_workspace_files`] 的远程一半：按仓库分组（分组规则与
+/// 本地共用 [`git::repo_rel_files`]），每个仓库一次 `git -C <rel> add -- <文件…>`。
+/// 整批被拒绝时（多半是其中某个文件在 `.gitignore` 里）退回逐个暂存。
+fn remote_stage_workspace_files(r: &RemoteTarget, files: &[String]) -> usize {
+    let mut staged = 0;
+    for entry in remote_repo_entries(r) {
+        let rels = git::repo_rel_files(&entry.rel, files);
+        if rels.is_empty() {
+            continue;
+        }
+        let mut args: Vec<&str> = vec!["add", "--"];
+        args.extend(rels.iter().map(|s| s.as_str()));
+        match remote_git_run_at(r, &entry.rel, &args) {
+            Ok(_) => staged += rels.len(),
+            Err(_) => {
+                for rel in &rels {
+                    if remote_git_run_at(r, &entry.rel, &["add", "--", rel]).is_ok() {
+                        staged += 1;
+                    }
+                }
+            }
+        }
+    }
+    staged
 }
 
 fn remote_git_unstage(r: &RemoteTarget, paths: &[String]) -> Result<(), String> {
@@ -1151,6 +1242,55 @@ mod tests {
             single.repo_rel("src/main.rs").as_deref(),
             Some("src/main.rs")
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn repo_statuses_lists_each_repository_with_its_own_changes() {
+        let base = std::env::temp_dir().join(format!("aiapp-repo-statuses-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let alpha = base.join("alpha");
+        let beta = base.join("beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        let init = |repo: &std::path::Path, file: &str, dirty: bool| -> bool {
+            let run = |args: &[&str]| {
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repo)
+                    .args(args)
+                    .output()
+            };
+            if run(&["init", "-q"]).is_err() {
+                return false;
+            }
+            let _ = run(&["config", "user.email", "t@example.com"]);
+            let _ = run(&["config", "user.name", "t"]);
+            std::fs::write(repo.join(file), "v1\n").unwrap();
+            let _ = run(&["add", "-A"]);
+            let _ = run(&["commit", "-q", "-m", "init"]);
+            if dirty {
+                std::fs::write(repo.join(file), "v2\n").unwrap();
+            }
+            true
+        };
+        if !init(&alpha, "a.txt", true) || !init(&beta, "b.txt", false) {
+            // 没有 git 的环境：不把测试判失败。
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        crate::workspace::git::set_active_repo(None);
+
+        // 仓库列表里的每个仓库带着自己的状态：alpha 有 1 个改动，beta 干净。
+        let target = WorkspaceTarget::local(&base);
+        let status = target.git_status();
+        let repos = target.repo_statuses(&status);
+        let rels: Vec<&str> = repos.iter().map(|(entry, _)| entry.rel.as_str()).collect();
+        assert_eq!(rels, vec!["alpha", "beta"]);
+        assert_eq!(repos[0].1.changed_count(), 1);
+        assert_eq!(repos[1].1.changed_count(), 0);
+
+        crate::workspace::git::set_active_repo(None);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

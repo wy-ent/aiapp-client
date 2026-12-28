@@ -2,13 +2,16 @@
 //! draggable "aiapp AI" chat panel.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::input::{Editor, GutterStyle, Input};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{h_flex, v_flex, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::app::{App, LineKind, Role, TermTab};
+use crate::app::{App, LineKind, Role, TermKind, TermTab};
+use crate::run::RunStatus;
 use crate::ui::theme;
 use crate::ui::{self, c};
 
@@ -18,9 +21,6 @@ const AI_W_RANGE: std::ops::Range<f32> = 240.0..560.0;
 const TERM_H: f32 = 190.;
 
 pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
-    // 语言服务：让服务跟上当前编辑的文件；启动中 / 就绪 / 安装在跑时保持 ticker。
-    app.lsp_refresh_target(cx);
-    app.ensure_lsp_ticker(cx);
     // The file browser lives in the sidebar's "文件" tab now, so the workbench
     // is just the editor/terminal column plus the AI panel.
     let center = center_area(app, window, cx);
@@ -233,12 +233,19 @@ pub fn tree_body(
             ));
         }
 
+        if let Some(hint) = crate::views::git_panel::copied_hint(&rel) {
+            row = row.child(hint);
+        }
+
         let row = if is_dir {
             row.on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_dir(&rel, cx);
             }))
+            .into_any_element()
         } else {
             let doc = crate::preview::is_binary_document(&rel);
+            // 复制、添加到对话一律走右键菜单，不单独放图标。
+            let menu_path = rel.clone();
             row.on_click(cx.listener(move |this, _, window, cx| {
                 if doc {
                     // PDF / Excel / Word: the editor cannot open these binaries,
@@ -250,6 +257,11 @@ pub fn tree_body(
                     this.open_file(&rel, window, cx);
                 }
             }))
+            .context_menu(crate::views::git_panel::tree_file_context_menu(
+                cx.entity(),
+                menu_path,
+            ))
+            .into_any_element()
         };
         tree = tree.child(row);
     }
@@ -359,11 +371,13 @@ fn center_area(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> Any
 }
 
 fn tabs_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
-    let tabs: Vec<(String, bool)> = app
+    // 标签上显示的名字：工作区内的文件是相对路径，工作区外的文件（菜单 / 拖放打开）只有
+    // 文件名 + 一个「外部」小标，完整路径在状态栏里给。
+    let tabs: Vec<(String, bool, bool)> = app
         .ws
         .tabs
         .iter()
-        .map(|t| (t.rel.clone(), t.dirty()))
+        .map(|t| (t.label(), t.dirty(), t.external))
         .collect();
     let active = app.ws.active_tab;
     let notice = app.dev_notice.clone();
@@ -378,9 +392,9 @@ fn tabs_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
         .items_center()
         .gap(px(1.));
 
-    for (index, (rel, dirty)) in tabs.into_iter().enumerate() {
+    for (index, (label, dirty, external)) in tabs.into_iter().enumerate() {
         let is_active = index == active;
-        let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+        let name = label.rsplit('/').next().unwrap_or(&label).to_string();
         let icon = if name.ends_with(".js") || name.ends_with(".html") || name.ends_with(".css") {
             IconName::FileCode
         } else {
@@ -407,7 +421,7 @@ fn tabs_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                 },
             ))
             .child(ui::t(
-                rel,
+                label,
                 12.,
                 if is_active {
                     theme::BRAND_600
@@ -415,6 +429,13 @@ fn tabs_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                     theme::INK_3
                 },
             ))
+            .when(external, |s| {
+                s.child(ui::pill(
+                    crate::ui::i18n::tr("外部", "External"),
+                    theme::AMBER_50,
+                    theme::AMBER_INK,
+                ))
+            })
             .when(dirty, |s| {
                 s.child(div().size(px(6.)).rounded(px(999.)).bg(c(theme::AMBER)))
             })
@@ -547,7 +568,7 @@ fn editor_area(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> Any
         .into_any_element()
 }
 
-/// 信息卡片上的小按钮：跟底部条一样矮（22px），不抢编辑器的视觉重量。
+/// 详情面板 / 安装卡片上的小按钮：跟状态栏一样矮（22px），不抢编辑器的视觉重量。
 fn lsp_card_btn(id: &'static str, label: &'static str) -> Stateful<Div> {
     ui::btn_outline(id, label)
         .h(px(22.))
@@ -569,375 +590,291 @@ fn language_label(language: &str) -> String {
     }
 }
 
-/// 窗口最底部状态栏里的「语言服务」那一段：语言、状态、服务名、内存、开关；
-/// 没装时多一个「一键安装」，失败时多一个「重试」。点它开合信息卡片。
+/// 一门服务负责哪些语言：详情面板每行服务名下面那一行。
+fn server_languages_label(spec: &crate::lsp::ServerSpec) -> String {
+    match spec.id {
+        "typescript-language-server" => "TypeScript / JavaScript".to_string(),
+        "rust-analyzer" => "Rust".to_string(),
+        "pyright-langserver" => "Python".to_string(),
+        "gopls" => "Go".to_string(),
+        other => language_label(other),
+    }
+}
+
+/// 状态栏上的语言服务入口：「语言服务」四个字 + 一个运行状态图标。
 ///
-/// 由 `views/dev.rs::status_bar` 放进最底部的工具区（原来它在编辑器底部单独占一行）。
+/// 两个都在这一个可点的块里——点一下在它正上方展开详情面板。图标只有三种颜色：
+/// 绿=就绪，黄=启动中 / 未安装，红=不可用；灰是没有在跑的服务（不在 IDE、没开
+/// 工作区，或者被「全部停止」按下了）。
 pub(crate) fn language_service_segment(app: &mut App, cx: &mut Context<App>) -> AnyElement {
-    use crate::lsp::service::LspPhase;
+    use crate::app::LspStatus;
 
-    let phase = app.lsp.phase.clone();
-    let server_id = app.lsp.server.map(|spec| spec.id);
-    let enabled = app.prefs.lsp_enabled;
-    let language = language_label(&app.lsp.language);
-    let installing = app.lsp.install.as_ref().map(|run| run.percent());
-    let mem = app.lsp.mem_mb;
-    let card_open = app.lsp_card_open;
-
-    // 圆点与状态文字：绿=就绪，琥珀=未安装 / 安装中，红=失败，灰=关闭 / 无服务
-    let (dot, state_text, state_color) = match &phase {
-        LspPhase::Disabled => (theme::INK_4, crate::ui::i18n::tr("已关闭", "Off").to_string(), theme::INK_3),
-        LspPhase::Unsupported => (
-            theme::INK_4,
-            crate::ui::i18n::tr("无语言服务", "No language service").to_string(),
-            theme::INK_3,
-        ),
-        LspPhase::NotInstalled => {
-            if let Some(percent) = installing {
-                (
-                    theme::BRAND,
-                    crate::trf!("安装中 {percent}%", "Installing {percent}%"),
-                    theme::INK_2,
-                )
-            } else {
-                (
-                    theme::AMBER,
-                    crate::ui::i18n::tr("未安装", "Not installed").to_string(),
-                    theme::AMBER_INK,
-                )
-            }
-        }
-        LspPhase::Starting => (
-            theme::BRAND,
-            crate::ui::i18n::tr("正在启动…", "Starting…").to_string(),
-            theme::INK_2,
-        ),
-        LspPhase::Ready => (theme::GREEN, crate::ui::i18n::tr("就绪", "Ready").to_string(), theme::GREEN_INK),
-        LspPhase::Failed(_) => (
-            theme::RED,
-            crate::ui::i18n::tr("不可用", "Unavailable").to_string(),
-            theme::RED_INK,
-        ),
+    let color = match app.lsp_status() {
+        LspStatus::Ready => theme::GREEN,
+        LspStatus::Busy => theme::AMBER,
+        LspStatus::Bad => theme::RED,
+        LspStatus::Idle => theme::INK_4,
     };
+    let open = app.lsp_panel_open;
+    let installing = app.lsp.installing().is_some();
 
-    let busy = matches!(phase, LspPhase::Starting) || installing.is_some();
-
-    // 状态栏里的一段：不再自带底色 / 边框 / 26px 高度，跟着状态栏那一行排。
-    let mut bar = h_flex()
-        .id("lsp-segment")
-        .h(px(22.))
-        .gap(px(6.))
-        .items_center();
-
-    // 左侧：点开 / 收起信息卡片
-    let mut status = h_flex()
-        .id("lsp-status")
+    let entry = h_flex()
+        .id("lsp-entry")
+        .relative()
         .h(px(22.))
         .px(px(4.))
-        .rounded(px(5.))
-        .gap(px(6.))
+        .gap(px(5.))
         .items_center()
+        .rounded(px(5.))
         .cursor_pointer()
-        .when(card_open, |row| row.bg(c(theme::LINE_SOFT)))
-        .child(ui::icon(IconName::Zap, 11., theme::INK_4))
+        .when(open, |row| row.bg(c(theme::LINE_SOFT)))
         .child(ui::t(
             crate::ui::i18n::tr("语言服务", "Language service"),
             11.,
-            theme::INK_3,
+            if open { theme::INK_2 } else { theme::INK_3 },
         ))
-        .child(ui::vline(theme::LINE))
-        .child(
-            ui::t(language.clone(), 11., theme::INK_2).font_weight(ui::ui_medium()),
-        )
-        .child(if busy {
-            ui::spinning_icon(IconName::Loader, 11., theme::BRAND_600).into_any_element()
-        } else {
-            ui::dot(dot).into_any_element()
+        .child(ui::icon(IconName::Zap, 11., color))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_lsp_panel(cx)));
+
+    // 详情面板贴着这个入口的正上方展开；一键安装卡片和它互斥（安装时先看进度）。
+    let overlay: Option<AnyElement> = if installing && app.lsp_install_open {
+        Some(language_service_install_card(app, cx))
+    } else if open {
+        Some(language_service_panel(app, cx))
+    } else {
+        None
+    };
+    match overlay {
+        Some(overlay) => entry.child(overlay).into_any_element(),
+        None => entry.into_any_element(),
+    }
+}
+
+/// 详情面板里的一行快照：先抄出来再画，省得一边借着 `app.lsp` 一边改它。
+struct LspRow {
+    id: &'static str,
+    language: String,
+    enabled: bool,
+    phase: crate::lsp::service::LspPhase,
+    mem: Option<u64>,
+    installing: Option<u8>,
+}
+
+/// 语言服务详情面板：贴着状态栏入口的正上方展开。
+///
+/// 列出每一门服务（圆点、服务名、负责的语言、状态、内存，最右一个开关；没装 /
+/// 起不来时多一个「安装」），底部是「全部重启 / 全部停止 / 查看日志」。
+fn language_service_panel(app: &mut App, cx: &mut Context<App>) -> AnyElement {
+    use crate::lsp::service::LspPhase;
+
+    let rows: Vec<LspRow> = app
+        .lsp
+        .servers
+        .iter()
+        .map(|runtime| LspRow {
+            id: runtime.spec.id,
+            language: server_languages_label(runtime.spec),
+            enabled: !matches!(runtime.phase, LspPhase::Disabled),
+            phase: runtime.phase.clone(),
+            mem: runtime.mem_mb,
+            installing: runtime.install.as_ref().map(|run| run.percent()),
         })
-        .child(ui::t(state_text, 11., state_color));
+        .collect();
+    let ready = rows
+        .iter()
+        .filter(|row| row.phase == LspPhase::Ready)
+        .count();
+    let total = rows.iter().filter(|row| row.enabled).count();
+    // 没打开项目时服务没地方跑：这一行说「未绑定工作区」，别让人以为是被人按停的。
+    let bound = app.lsp.root.is_some();
+    // 轻量模式下语言服务整个停用：列表只能看，开关 / 安装 / 重启 / 全部停止都点不动。
+    let light = app.prefs.light_mode;
+    let auto_start = app.prefs.lsp_auto_start;
 
-    if let Some(server_id) = server_id {
-        if !matches!(phase, LspPhase::Disabled | LspPhase::Unsupported) {
-            status = status.child(
-                div()
-                    .font_family(theme::mono_font())
-                    .text_size(px(10.5))
-                    .line_height(relative(1.35))
-                    .text_color(c(theme::INK_4))
-                    .child(server_id),
-            );
-        }
-    }
-    if let LspPhase::Failed(reason) = &phase {
-        status = status.child(
+    let mut body = v_flex().py(px(4.));
+    if light {
+        body = body.child(
             div()
-                .max_w(px(240.))
-                .overflow_hidden()
-                .text_size(px(10.5))
-                .line_height(relative(1.35))
-                .text_color(c(theme::RED_INK))
-                .child(reason.clone()),
+                .px(px(12.))
+                .py(px(7.))
+                .border_b_1()
+                .border_color(c(theme::LINE_SOFT))
+                .child(ui::t(
+                    crate::ui::i18n::tr(
+                        "轻量模式已开启：语言服务已停用",
+                        "Light mode is on: language services are disabled",
+                    ),
+                    10.5,
+                    theme::INK_3,
+                )),
+        );
+    } else if !auto_start {
+        body = body.child(
+            div()
+                .px(px(12.))
+                .py(px(7.))
+                .border_b_1()
+                .border_color(c(theme::LINE_SOFT))
+                .child(ui::t(
+                    crate::ui::i18n::tr(
+                        "进入 IDE 时不会自动启动：点开关或「全部重启」手动启动",
+                        "Auto start is off: use a switch or \"Restart all\" to start manually",
+                    ),
+                    10.5,
+                    theme::INK_3,
+                )),
         );
     }
-    status = status.on_click(cx.listener(|this, _, _, cx| this.toggle_lsp_card(cx)));
-    bar = bar.child(status);
-
-    if let Some(percent) = installing {
-        bar = bar.child(
-            div()
-                .w(px(54.))
-                .h(px(4.))
-                .rounded(px(999.))
-                .bg(c(theme::LINE))
-                .child(
-                    div()
-                        .h_full()
-                        .w(px(54. * percent as f32 / 100.))
-                        .rounded(px(999.))
-                        .bg(c(theme::BRAND)),
+    for (index, row) in rows.into_iter().enumerate() {
+        // 圆点与状态文字：绿=就绪，琥珀=启动中 / 未安装，红=失败，灰=已关闭 / 已停止
+        let (dot, state_text, state_color) = match &row.phase {
+            LspPhase::Ready => (
+                theme::GREEN,
+                crate::ui::i18n::tr("就绪", "Ready").to_string(),
+                theme::GREEN_INK,
+            ),
+            LspPhase::Starting => (
+                theme::AMBER,
+                crate::ui::i18n::tr("启动中…", "Starting…").to_string(),
+                theme::AMBER_INK,
+            ),
+            LspPhase::NotInstalled => match row.installing {
+                Some(percent) => (
+                    theme::AMBER,
+                    crate::trf!("安装中 {percent}%", "Installing {percent}%"),
+                    theme::AMBER_INK,
                 ),
-        );
-    }
+                None => (
+                    theme::AMBER,
+                    crate::ui::i18n::tr("未安装", "Not installed").to_string(),
+                    theme::AMBER_INK,
+                ),
+            },
+            LspPhase::Failed(_) => (
+                theme::RED,
+                crate::ui::i18n::tr("不可用", "Unavailable").to_string(),
+                theme::RED_INK,
+            ),
+            LspPhase::Disabled => (
+                theme::INK_4,
+                crate::ui::i18n::tr("已关闭", "Off").to_string(),
+                theme::INK_3,
+            ),
+            LspPhase::Stopped => (
+                theme::INK_4,
+                if light {
+                    crate::ui::i18n::tr("轻量模式已停用", "Off in light mode").to_string()
+                } else if bound {
+                    crate::ui::i18n::tr("已停止", "Stopped").to_string()
+                } else {
+                    crate::ui::i18n::tr("未绑定工作区", "No workspace").to_string()
+                },
+                theme::INK_3,
+            ),
+        };
+        let id = row.id;
+        let name_color = if row.enabled { theme::INK_2 } else { theme::INK_4 };
 
-    if !enabled {
-        // 关闭状态下不再显示任何服务信息，只留开关
-    } else if let LspPhase::NotInstalled = phase {
-        if installing.is_none() {
-            bar = bar.child(
+        let mut line = h_flex()
+            .h(px(42.))
+            .px(px(12.))
+            .gap(px(9.))
+            .items_center()
+            .child(ui::dot(dot))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .font_family(theme::mono_font())
+                            .text_size(px(11.5))
+                            .line_height(relative(1.4))
+                            .text_color(c(name_color))
+                            .child(id),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(5.))
+                            .items_center()
+                            .child(ui::t(row.language, 10.5, theme::INK_3))
+                            .child(ui::t("·", 10.5, theme::INK_4))
+                            .child(ui::t(state_text, 10.5, state_color))
+                            .when_some(row.mem, |line, mem| {
+                                line.child(
+                                    div()
+                                        .font_family(theme::mono_font())
+                                        .text_size(px(10.))
+                                        .text_color(c(theme::INK_4))
+                                        .child(format!("{mem} MB")),
+                                )
+                            }),
+                    ),
+            );
+
+        // 没装 / 起不来：这一行里就能装，不用跑到别处找入口。轻量模式下没有服务要跑，
+        // 也就不给安装入口。
+        if !light
+            && row.enabled
+            && row.installing.is_none()
+            && matches!(row.phase, LspPhase::NotInstalled | LspPhase::Failed(_))
+        {
+            line = line.child(
                 div()
-                    .id("lsp-install")
-                    .h(px(18.))
+                    .id(("lsp-row-install", index))
+                    .h(px(20.))
                     .px(px(8.))
                     .rounded(px(5.))
                     .flex()
                     .items_center()
                     .gap(px(4.))
+                    .flex_shrink_0()
                     .cursor_pointer()
                     .bg(c(theme::BRAND))
-                    .text_size(px(11.))
+                    .text_size(px(10.5))
                     .line_height(relative(1.))
                     .font_weight(ui::ui_medium())
-                    .text_color(white())
                     .hover(|style| style.bg(c(theme::BRAND_600)))
                     .child(ui::icon(IconName::Download, 10., 0xFFFFFF).text_color(white()))
                     .child(ui::t(
-                        crate::ui::i18n::tr("一键安装", "Install"),
-                        11.,
+                        crate::ui::i18n::tr("安装", "Install"),
+                        10.5,
                         theme::SURFACE,
-                    ).text_color(white()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.lsp_install_now(cx);
-                    })),
-            );
-        }
-    } else if let LspPhase::Failed(_) = phase {
-        if let Some(server) = app.lsp.server {
-            let server = server.id;
-            bar = bar.child(
-                div()
-                    .id("lsp-retry")
-                    .h(px(18.))
-                    .px(px(8.))
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .cursor_pointer()
-                    .bg(c(theme::BRAND))
-                    .text_size(px(11.))
-                    .line_height(relative(1.))
-                    .font_weight(ui::ui_medium())
-                    .text_color(white())
-                    .hover(|style| style.bg(c(theme::BRAND_600)))
-                    .child(ui::icon(IconName::RotateCw, 10., 0xFFFFFF).text_color(white()))
-                    .child(ui::t(crate::ui::i18n::tr("重试", "Retry"), 11., theme::SURFACE).text_color(white()))
+                    )
+                    .text_color(white()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        // 失败多半是没装：直接走一键安装，装完自己起来
-                        if this.lsp.server.map(|spec| spec.id) == Some(server) {
-                            this.lsp_install_now(cx);
-                        }
+                        this.lsp_install_now(id, cx);
                     })),
             );
         }
-    }
 
-    if let Some(mem) = mem {
-        bar = bar.child(
-            div()
-                .font_family(theme::mono_font())
-                .text_size(px(10.5))
-                .line_height(relative(1.35))
-                .text_color(c(theme::INK_4))
-                .child(format!("{mem} MB")),
-        );
-    }
-
-    bar.child(lsp_switch(enabled, cx)).into_any_element()
-}
-
-/// 底部条右侧的开关：一个 30×16 的圆角滑轨。
-fn lsp_switch(on: bool, cx: &mut Context<App>) -> impl IntoElement {
-    div()
-        .id("lsp-switch")
-        .relative()
-        .w(px(30.))
-        .h(px(16.))
-        .flex_shrink_0()
-        .rounded(px(999.))
-        .cursor_pointer()
-        .bg(c(if on { theme::BRAND } else { theme::LINE }))
-        .child(
-            div()
-                .absolute()
-                .top(px(2.))
-                .left(px(if on { 16. } else { 2. }))
-                .size(px(12.))
-                .rounded(px(999.))
-                .bg(if on { white() } else { c(theme::INK_4) }),
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            cx.stop_propagation();
-            this.toggle_language_service(cx);
-        }))
-}
-
-/// 语言服务信息卡片：贴着窗口最底部状态栏的上方、靠右弹出（由 `views/dev.rs`
-/// 挂到根节点上，和 `status_bar` 里那一段的语言服务对齐）。
-pub(crate) fn language_service_card(app: &mut App, cx: &mut Context<App>) -> AnyElement {
-    use crate::lsp::service::LspPhase;
-
-    let phase = app.lsp.phase.clone();
-    let language = language_label(&app.lsp.language);
-    let server_id = app.lsp.server.map(|spec| spec.id).unwrap_or("—");
-    let location = app
-        .lsp
-        .root
-        .as_ref()
-        .map(|root| root.display())
-        .unwrap_or_else(|| crate::ui::i18n::tr("未绑定工作区", "No workspace").to_string());
-    let enabled = app.prefs.lsp_enabled;
-    let rel = app.lsp.active_rel.clone().unwrap_or_default();
-    let diag_count = app
-        .lsp
-        .active_rel
-        .as_ref()
-        .and_then(|rel| app.lsp.diagnostics.get(rel))
-        .map(|items| items.len())
-        .unwrap_or(0);
-    let uptime = app
-        .lsp
-        .started_at
-        .map(|started| started.elapsed().as_secs())
-        .unwrap_or(0);
-    let mem = app.lsp.mem_mb;
-
-    let state_line = match &phase {
-        LspPhase::Ready => crate::trf!("已就绪 · 运行 {uptime} 秒", "Ready · running for {uptime}s"),
-        LspPhase::Starting => crate::ui::i18n::tr("正在启动…", "Starting…").to_string(),
-        LspPhase::NotInstalled => crate::ui::i18n::tr("未安装：点右侧「一键安装」", "Not installed: use Install").to_string(),
-        LspPhase::Disabled => crate::ui::i18n::tr("已关闭", "Off").to_string(),
-        LspPhase::Unsupported => {
-            crate::ui::i18n::tr("这个语言没有可用的语言服务", "No language service for this language").to_string()
-        }
-        LspPhase::Failed(reason) => reason.clone(),
-    };
-
-    let kv = |label: (&'static str, &'static str), value: String, mono: bool| {
-        h_flex().items_start().gap(px(10.)).child(
-            div()
-                .w(px(52.))
-                .flex_shrink_0()
-                .text_size(px(11.5))
-                .line_height(relative(1.35))
-                .text_color(c(theme::INK_3))
-                .child(crate::ui::i18n::tr(label.0, label.1)),
-        )
-        .child(if mono {
-            div()
-                .flex_1()
-                .min_w_0()
-                .font_family(theme::mono_font())
-                .text_size(px(11.))
-                .line_height(relative(1.45))
-                .text_color(c(theme::INK_2))
-                .child(value)
-                .into_any_element()
+        let on = row.enabled;
+        let switch = div()
+            .id(("lsp-row-switch", index))
+            .flex_shrink_0()
+            .child(crate::views::settings::switch_knob(on));
+        // 轻量模式下开关点不动（灰色不可点）。
+        let switch = if light {
+            switch
         } else {
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(11.5))
-                .line_height(relative(1.35))
-                .text_color(c(theme::INK_2))
-                .child(value)
-                .into_any_element()
-        })
-    };
+            switch.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_lsp_server(id, cx);
+            }))
+        };
+        line = line.child(switch);
 
-    let mut body = v_flex().px(px(12.)).py(px(9.)).gap(px(6.));
-    body = body
-        .child(kv(("服务", "Server"), server_id.to_string(), true))
-        .child(kv(("位置", "Location"), location, false))
-        .child(kv(("文档", "Document"), if rel.is_empty() { "—".to_string() } else { rel }, true))
-        .child(kv(
-            ("状态", "State"),
-            state_line,
-            false,
-        ))
-        .child(kv(
-            ("诊断", "Diagnostics"),
-            crate::trf!("{diag_count} 条", "{diag_count}"),
-            false,
-        ));
-    if let Some(mem) = mem {
-        body = body.child(kv(("内存", "Memory"), format!("{mem} MB"), true));
+        body = body.child(line);
     }
-
-    let mut footer = h_flex()
-        .px(px(12.))
-        .py(px(9.))
-        .gap(px(6.))
-        .items_center()
-        .border_t_1()
-        .border_color(c(theme::LINE_SOFT))
-        .bg(c(theme::SURFACE_SOFT));
-
-    if enabled && matches!(phase, LspPhase::Ready | LspPhase::Starting | LspPhase::Failed(_)) {
-        footer = footer.child(
-            lsp_card_btn("lsp-restart", crate::ui::i18n::tr("重启", "Restart"))
-                .on_click(cx.listener(|this, _, _, cx| this.lsp_restart(cx))),
-        );
-    }
-    footer = footer
-        .child(
-            lsp_card_btn("lsp-log", crate::ui::i18n::tr("查看日志", "Log"))
-                .on_click(cx.listener(|this, _, _, cx| this.lsp_show_log(cx))),
-        )
-        .child(div().flex_1());
-    if enabled {
-        footer = footer.child(
-            lsp_card_btn("lsp-stop", crate::ui::i18n::tr("停止", "Stop"))
-                .on_click(cx.listener(|this, _, _, cx| this.lsp_stop(cx))),
-        );
-    }
-
-    let sub = match &phase {
-        LspPhase::Ready => crate::ui::i18n::tr("已就绪", "Ready"),
-        LspPhase::Starting => crate::ui::i18n::tr("启动中", "Starting"),
-        LspPhase::NotInstalled => crate::ui::i18n::tr("未安装", "Not installed"),
-        LspPhase::Disabled => crate::ui::i18n::tr("已关闭", "Off"),
-        LspPhase::Unsupported => crate::ui::i18n::tr("无服务", "None"),
-        LspPhase::Failed(_) => crate::ui::i18n::tr("不可用", "Unavailable"),
-    };
 
     v_flex()
-        .id("lsp-card")
+        .id("lsp-panel")
         .absolute()
-        .right(px(14.))
-        .bottom(px(32.))
-        .w(px(336.))
+        .left(px(0.))
+        .bottom(px(31.))
+        .w(px(352.))
         .rounded(px(10.))
         .overflow_hidden()
         .bg(c(theme::SURFACE))
@@ -960,19 +897,20 @@ pub(crate) fn language_service_card(app: &mut App, cx: &mut Context<App>) -> Any
                 .border_color(c(theme::LINE_SOFT))
                 .child(ui::icon(IconName::Zap, 12., theme::BRAND_600))
                 .child(ui::tb(
-                    format!(
-                        "{} · {language}",
-                        crate::ui::i18n::tr("语言服务", "Language service")
-                    ),
+                    crate::ui::i18n::tr("语言服务", "Language service"),
                     12.,
                     theme::INK,
                     ui::ui_semibold(),
                 ))
-                .child(ui::t(sub, 11., theme::INK_4))
+                .child(ui::t(
+                    crate::trf!("{ready} / {total} 就绪", "{ready} / {total} ready"),
+                    11.,
+                    theme::INK_4,
+                ))
                 .child(div().flex_1())
                 .child(
                     div()
-                        .id("lsp-card-close")
+                        .id("lsp-panel-close")
                         .size(px(18.))
                         .rounded(px(4.))
                         .flex()
@@ -981,29 +919,59 @@ pub(crate) fn language_service_card(app: &mut App, cx: &mut Context<App>) -> Any
                         .cursor_pointer()
                         .hover(|style| style.bg(c(theme::LINE_SOFT)))
                         .child(ui::icon(IconName::X, 11., theme::INK_4))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_lsp_card(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_lsp_panel(cx))),
                 ),
         )
         .child(body)
-        .child(footer)
+        .child(
+            h_flex()
+                .px(px(12.))
+                .py(px(9.))
+                .gap(px(6.))
+                .items_center()
+                .border_t_1()
+                .border_color(c(theme::LINE_SOFT))
+                .bg(c(theme::SURFACE_SOFT))
+                .child(
+                    lsp_card_btn("lsp-restart-all", crate::ui::i18n::tr("全部重启", "Restart all"))
+                        .when(!light, |btn| {
+                            btn.on_click(cx.listener(|this, _, _, cx| this.lsp_restart_all(cx)))
+                        }),
+                )
+                .child(
+                    lsp_card_btn("lsp-stop-all", crate::ui::i18n::tr("全部停止", "Stop all"))
+                        .when(!light, |btn| {
+                            btn.on_click(cx.listener(|this, _, _, cx| this.lsp_stop_all_now(cx)))
+                        }),
+                )
+                .child(div().flex_1())
+                .child(
+                    lsp_card_btn("lsp-log", crate::ui::i18n::tr("查看日志", "Log"))
+                        .on_click(cx.listener(|this, _, _, cx| this.lsp_show_log(cx))),
+                ),
+        )
         .into_any_element()
 }
 
-/// 一键安装卡片：三步进度 + 安装日志；同样贴着最底部状态栏上方、靠右弹出。
+/// 一键安装卡片：三步进度 + 安装日志；和详情面板一样贴在状态栏入口的正上方。
 pub(crate) fn language_service_install_card(app: &mut App, cx: &mut Context<App>) -> AnyElement {
     use crate::lsp::install::InstallStage;
 
-    let Some(run) = app.lsp.install.as_ref() else {
+    let Some(runtime) = app.lsp.installing() else {
+        return div().into_any_element();
+    };
+    let Some(run) = runtime.install.as_ref() else {
         return div().into_any_element();
     };
     let stage = run.shared.stage();
     let percent = run.percent();
-    let env = run.shared.env();
+    let env_label = run.shared.env().unwrap_or_default();
     let log_lines = run.shared.log_lines(6);
     let server_id = run.spec.id;
     let note = run.spec.install.note;
-    let language = language_label(&app.lsp.language);
-
+    let language = server_languages_label(run.spec);
+    let done = matches!(stage, Some(InstallStage::Done));
+    let failed = matches!(stage, Some(InstallStage::Failed(_)));
     let checking = matches!(stage, None | Some(InstallStage::Checking));
     let installing = matches!(stage, Some(InstallStage::Installing));
     let done = matches!(stage, Some(InstallStage::Done));
@@ -1042,7 +1010,6 @@ pub(crate) fn language_service_install_card(app: &mut App, cx: &mut Context<App>
             .into_any_element()
     };
 
-    let env_label = env.unwrap_or_default();
     let step_one_state = if checking { 1 } else { 2 };
     let step_two_state = if done {
         2
@@ -1093,14 +1060,14 @@ pub(crate) fn language_service_install_card(app: &mut App, cx: &mut Context<App>
     if failed {
         footer = footer.child(
             lsp_card_btn("lsp-install-retry", crate::ui::i18n::tr("重试", "Retry"))
-                .on_click(cx.listener(|this, _, _, cx| this.lsp_install_now(cx))),
+                .on_click(cx.listener(move |this, _, _, cx| this.lsp_install_now(server_id, cx))),
         );
     } else {
         footer = footer.child(
             lsp_card_btn("lsp-install-cancel", crate::ui::i18n::tr("收起", "Hide"))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    // 只是收起卡片：后台安装会接着跑完
-                    this.lsp.install = None;
+                    // 只把卡片收起来：后台安装接着跑，跑完照样会把服务起起来。
+                    // 这里要是把 `lsp.install` 丢掉，安装结束就没人收得到了。
                     this.lsp_install_open = false;
                     cx.notify();
                 })),
@@ -1115,8 +1082,8 @@ pub(crate) fn language_service_install_card(app: &mut App, cx: &mut Context<App>
     v_flex()
         .id("lsp-install-card")
         .absolute()
-        .right(px(14.))
-        .bottom(px(32.))
+        .left(px(0.))
+        .bottom(px(31.))
         .w(px(336.))
         .rounded(px(10.))
         .overflow_hidden()
@@ -1230,9 +1197,40 @@ fn term_tab_button(
         }))
 }
 
-/// 一个终端标签：终端名 + （多于一个终端时）关闭按钮。
+/// 一屏文本和每行的颜色：正文整块交给一个 `SelectableText`，这样在「输出 /
+/// 终端 / 问题」上能像聊天里那样跨行拖选、⌘C 复制整段；每行一个 div 的话，
+/// 选中的永远只有一行，报错根本复制不出来。
+fn pane_block<'a>(
+    lines: impl Iterator<Item = (&'a str, LineKind)>,
+) -> (SharedString, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
+    let mut text = String::new();
+    let mut highlights = Vec::new();
+    for (index, (line, kind)) in lines.enumerate() {
+        if index > 0 {
+            text.push('\n');
+        }
+        let start = text.len();
+        text.push_str(line);
+        if text.len() > start {
+            highlights.push((
+                start..text.len(),
+                HighlightStyle {
+                    color: Some(c(term_color(kind))),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    (SharedString::from(text), highlights)
+}
+
+/// 一个终端标签：标签名 + （多于一个终端时）关闭按钮。
+///
+/// `label` 由调用方给：普通终端是「终端 N」（按普通终端的序号数，不跟着下标跑），
+/// 运行输出标签是目标名（`[web]` 这样）。
 fn term_session_tab(
     index: usize,
+    label: String,
     active: bool,
     closable: bool,
     cx: &mut Context<App>,
@@ -1258,7 +1256,7 @@ fn term_session_tab(
             s.text_color(c(theme::TERM_DIM))
                 .hover(|h| h.text_color(c(theme::TERM_TEXT)))
         })
-        .child(crate::trf!("终端 {}", "Terminal {}", index + 1));
+        .child(label);
     if closable {
         tab = tab.child(
             div()
@@ -1284,30 +1282,54 @@ fn term_session_tab(
 
 pub(crate) fn terminal_panel(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
     let current = app.ws.term_tab;
+    // 当前标签的来源（普通终端 / 某个运行目标的输出）：正文、底部那条、滚动都看它。
+    let term_kind = app.ws.term_kind();
     let lh = app.prefs.terminal_line_height;
     let shell = app.prefs.shell.clone();
     let workspace_dir = app.ws.target().display_root();
 
     // Everything the current tab shows, joined: one click copies the whole
     // pane (terminal scrollback / build output / problems list) so an error
-    // line can be pasted elsewhere without retyping it.
-    let pane_text = match current {
-        TermTab::Terminal => app
-            .ws
-            .term_lines()
-            .iter()
-            .map(|line| line.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        TermTab::Output => app
-            .ws
-            .output_lines
-            .iter()
-            .map(|line| line.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        TermTab::Problems => app.ws.problems.join("\n"),
+    // line can be pasted elsewhere without retyping it. The same text is what
+    // the body renders as one selectable block (with per-line colours), so
+    // dragging across lines works too.
+    let (pane, pane_marks) = match current {
+        // 终端页有两种标签：普通终端看它自己的回滚内容，运行输出标签看那次会话的
+        // 实时日志（会话被名额回收 / 换了工作区就只剩一句提示）。
+        TermTab::Terminal => match &term_kind {
+            TermKind::Shell => pane_block(
+                app.ws
+                    .term_lines()
+                    .iter()
+                    .map(|line| (line.text.as_str(), line.kind)),
+            ),
+            TermKind::Run { target_id } => match app.run_terminal_lines(target_id) {
+                Some(lines) => {
+                    pane_block(lines.iter().map(|line| (line.text.as_str(), line.kind)))
+                }
+                None => pane_block([(run_session_gone(), LineKind::Dim)].into_iter()),
+            },
+        },
+        TermTab::Output => pane_block(
+            app.ws
+                .output_lines
+                .iter()
+                .map(|line| (line.text.as_str(), line.kind)),
+        ),
+        TermTab::Problems => {
+            let dim = crate::ui::i18n::tr("未发现", "No issues");
+            let ok = crate::ui::i18n::tr("通过", "passed");
+            pane_block(app.ws.problems.iter().map(|problem| {
+                let kind = if problem.contains(dim) || problem.contains(ok) {
+                    LineKind::Ok
+                } else {
+                    LineKind::Warn
+                };
+                (problem.as_str(), kind)
+            }))
+        }
     };
+    let pane_text = pane.to_string();
     // Copy chip styled for the dark terminal bar (the shared `copy_chip` uses
     // the light-surface palette and would vanish on TERM_BAR).
     let pane_copied = crate::chat::live::chip_copied("term-copy-pane");
@@ -1349,8 +1371,26 @@ pub(crate) fn terminal_panel(app: &mut App, window: &mut Window, cx: &mut Contex
         .bg(c(theme::TERM_BAR))
         .border_b_1()
         .border_color(c(theme::TERM_SELECTED));
-    for index in 0..sessions {
-        bar = bar.child(term_session_tab(index, index == active_term, sessions > 1, cx));
+    // 标签名：普通终端按它自己的序号叫「终端 N」（运行输出标签不占号），运行输出
+    // 标签是目标名 `[web]`。
+    let mut shell_ordinal = 0usize;
+    for (index, session) in app.ws.term_sessions.iter().enumerate() {
+        let label = match &session.kind {
+            TermKind::Shell => {
+                shell_ordinal += 1;
+                crate::trf!("终端 {}", "Terminal {}", shell_ordinal)
+            }
+            TermKind::Run { target_id } => {
+                format!("[{}]", app.run_terminal_label(target_id))
+            }
+        };
+        bar = bar.child(term_session_tab(
+            index,
+            label,
+            index == active_term,
+            sessions > 1,
+            cx,
+        ));
     }
     bar = bar.child(
         div()
@@ -1411,8 +1451,27 @@ pub(crate) fn terminal_panel(app: &mut App, window: &mut Window, cx: &mut Contex
                 .child(format!("{shell} · {workspace_dir}")),
         );
 
+    // 正文的滚动句柄：按标签缓存（运行输出按目标、普通终端按下标），跨帧稳定。
+    let scroll_key = match (&current, &term_kind) {
+        (TermTab::Terminal, TermKind::Run { target_id }) => {
+            crate::app::run_term_scroll_key(target_id)
+        }
+        (TermTab::Terminal, TermKind::Shell) => {
+            format!("term-body-shell-{}", app.ws.term_active)
+        }
+        (TermTab::Output, _) => "term-body-output".to_string(),
+        (TermTab::Problems, _) => "term-body-problems".to_string(),
+    };
+    let body_scroll = crate::chat::live::keyed_scroll_handle(&scroll_key);
+    if current == TermTab::Terminal && term_kind.is_run() {
+        // 运行输出一直在追加，正文贴着底部看最新一行。`revision` 固定 0：追加日志
+        // 不算「用户动作」，用户自己往上翻之后不再把位置抢回底部。
+        crate::chat::live::sync_auto_scroll(&scroll_key, &body_scroll, 0);
+    }
+
     let mut body = v_flex()
         .id("term-body")
+        .track_scroll(&body_scroll)
         .flex_1()
         .min_h_0()
         .w_full()
@@ -1432,74 +1491,78 @@ pub(crate) fn terminal_panel(app: &mut App, window: &mut Window, cx: &mut Contex
             .child(text)
     };
 
-    match current {
-        TermTab::Terminal => {
-            for line in app.ws.term_lines() {
-                body = body.child(line_div(line.text.clone(), line.kind));
-            }
+    if pane.is_empty() {
+        // 「输出」页空着时给一句提示，另外两页空着就空着（和原来一样）
+        if current == TermTab::Output {
+            body = body.child(line_div(
+                crate::ui::i18n::tr("暂无构建输出", "No build output yet").to_string(),
+                LineKind::Dim,
+            ));
         }
-        TermTab::Output => {
-            if app.ws.output_lines.is_empty() {
-                body = body.child(line_div(crate::ui::i18n::tr("暂无构建输出", "No build output yet").to_string(), LineKind::Dim));
-            } else {
-                for line in &app.ws.output_lines {
-                    body = body.child(line_div(line.text.clone(), line.kind));
-                }
-            }
-        }
-        TermTab::Problems => {
-            for problem in &app.ws.problems {
-                let kind = if problem.contains(crate::ui::i18n::tr("未发现", "No issues")) || problem.contains(crate::ui::i18n::tr("通过", "passed")) {
-                    LineKind::Ok
-                } else {
-                    LineKind::Warn
-                };
-                body = body.child(line_div(problem.clone(), kind));
-            }
-        }
-    }
-
-    // 输入框跟着当前终端走：切终端就换成那个终端的输入框。
-    let term_input = app.ws.term_input();
-    let input_row = h_flex()
-        .h(px(34.))
-        .w_full()
-        .flex_shrink_0()
-        .px(px(12.))
-        .gap(px(6.))
-        .items_center()
-        .bg(c(theme::TERM_BG))
-        .border_t_1()
-        .border_color(c(theme::TERM_SELECTED))
-        .child(
+    } else {
+        // 整屏是一段可拖选的文本：行与行之间的颜色差异交给 highlights，
+        // 选中、⌘C 复制由 `TextSelectionLayer` 统一处理。
+        body = body.child(
             div()
+                .w_full()
                 .font_family(theme::mono_font())
                 .text_size(px(12.))
-                .text_color(c(theme::TERM_PROMPT))
-                .child("$"),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .rounded(px(5.))
-                .bg(c(theme::TERM_BAR))
-                .px(px(6.))
+                .line_height(relative(lh))
+                .text_color(c(term_color(LineKind::Normal)))
                 .child(
-                    Input::new(&term_input)
-                        .id("term-input")
-                        .appearance(false)
-                        .bordered(false)
-                        .h(px(26.))
-                        .w_full()
-                        .px(px(4.))
-                        .text_size(px(12.))
-                        .text_color(c(theme::TERM_TEXT)),
+                    SelectableText::new("term-body-text", pane).highlights(pane_marks),
                 ),
         );
+    }
+
+    // 底部一条跟着当前标签走：普通终端是输入框（切终端就换成那个终端的输入框），
+    // 运行输出标签是状态条 —— 它不接收命令（命令由运行面板管）。
+    let input_row: AnyElement = match &term_kind {
+        TermKind::Shell => {
+            let term_input = app.ws.term_input();
+            h_flex()
+                .h(px(34.))
+                .w_full()
+                .flex_shrink_0()
+                .px(px(12.))
+                .gap(px(6.))
+                .items_center()
+                .bg(c(theme::TERM_BG))
+                .border_t_1()
+                .border_color(c(theme::TERM_SELECTED))
+                .child(
+                    div()
+                        .font_family(theme::mono_font())
+                        .text_size(px(12.))
+                        .text_color(c(theme::TERM_PROMPT))
+                        .child("$"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(26.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.))
+                        .bg(c(theme::TERM_BAR))
+                        .px(px(6.))
+                        .child(
+                            Input::new(&term_input)
+                                .id("term-input")
+                                .appearance(false)
+                                .bordered(false)
+                                .h(px(26.))
+                                .w_full()
+                                .px(px(4.))
+                                .text_size(px(12.))
+                                .text_color(c(theme::TERM_TEXT)),
+                        ),
+                )
+                .into_any_element()
+        }
+        TermKind::Run { target_id } => run_status_row(app, target_id, cx),
+    };
 
     let _ = window;
     v_flex()
@@ -1509,6 +1572,103 @@ pub(crate) fn terminal_panel(app: &mut App, window: &mut Window, cx: &mut Contex
         .child(body)
         .child(input_row)
         .into_any_element()
+}
+
+/// 运行会话已经不在了（被名额回收 / 换了工作区）时，正文与状态条上给的那句提示。
+fn run_session_gone() -> &'static str {
+    crate::ui::i18n::tr("（会话已结束，输出已释放）", "(session ended, output released)")
+}
+
+/// 运行输出标签底部那条状态条：状态点 / 转圈 + 状态文字，右边是这次跑的命令，
+/// 还活着时给一个「停止」。会话不在了（被名额回收）只留一句提示。
+fn run_status_row(app: &App, target_id: &str, cx: &mut Context<App>) -> AnyElement {
+    let mut row = h_flex()
+        .h(px(34.))
+        .w_full()
+        .flex_shrink_0()
+        .px(px(12.))
+        .gap(px(7.))
+        .items_center()
+        .bg(c(theme::TERM_BG))
+        .border_t_1()
+        .border_color(c(theme::TERM_SELECTED));
+    let Some(info) = app.run_row_info(target_id, false) else {
+        return row
+            .child(
+                div()
+                    .font_family(theme::mono_font())
+                    .text_size(px(11.5))
+                    .text_color(c(theme::TERM_DIM))
+                    .child(run_session_gone()),
+            )
+            .into_any_element();
+    };
+    let (spinning, text) = crate::views::run_panel::status_text(&info.status, info.elapsed_secs);
+    let hex = run_status_color(&info.status);
+    row = row
+        .when(spinning, |s| {
+            s.child(ui::spinning_icon(IconName::LoaderCircle, 11., hex))
+        })
+        .when(!spinning, |s| s.child(ui::dot(hex)))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .line_height(relative(1.))
+                .text_color(c(hex))
+                .child(text),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .font_family(theme::mono_font())
+                .text_size(px(11.))
+                .text_color(c(theme::TERM_DIM))
+                .child(crate::chat::truncate_chars(&info.command, 40)),
+        );
+    if info.status.is_live() {
+        let stop_id = target_id.to_string();
+        row = row.child(
+            div()
+                .id("term-run-stop")
+                .h(px(22.))
+                .px(px(8.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .bg(c(theme::TERM_SELECTED))
+                .text_size(px(11.))
+                .line_height(relative(1.))
+                .text_color(c(theme::TERM_TEXT))
+                .hover(|s| s.bg(c(theme::TERM_BAR)))
+                .child(ui::icon(IconName::Square, 8., theme::TERM_ERR))
+                .child(crate::ui::i18n::tr("停止", "Stop"))
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.run_target_stop(&stop_id, cx)),
+                ),
+        );
+    }
+    row.into_any_element()
+}
+
+/// 运行状态在深色终端底上的颜色（浅色底用 `views::run_panel` 那套）。
+fn run_status_color(status: &RunStatus) -> u32 {
+    match status {
+        RunStatus::Running => theme::TERM_OK,
+        RunStatus::Failed(_) => theme::TERM_ERR,
+        RunStatus::Exited { code, stopped }
+            if !stopped && matches!(code, Some(code) if *code != 0) =>
+        {
+            theme::TERM_ERR
+        }
+        _ => theme::TERM_DIM,
+    }
 }
 
 // -------------------------------------------------------------------------

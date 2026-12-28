@@ -6,6 +6,7 @@
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{ElementExt as _, SelectableText, TextSelection};
 use gpui_kit::component::input::{Editor, GutterStyle};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
@@ -17,7 +18,7 @@ use gpui_kit::*;
 use crate::app::App;
 use crate::ui::theme;
 use crate::ui::{self, c};
-use crate::workspace::git::DiffStats;
+use crate::workspace::git::{DiffStats, GitStatus};
 
 fn status_letter(letter: char, size: f32) -> Div {
     div()
@@ -66,13 +67,14 @@ fn copy_key(path: &str) -> String {
     format!("git-copy:{path}")
 }
 
-/// Right-click menu of a changed file: copy its path or just its file name,
-/// hand it to the conversation, or ignore it so it stops being committed.
+/// Right-click menu of a changed file: copy its path, its file name or its
+/// contents, hand the contents to the conversation, or ignore it so it stops
+/// being committed.
 fn file_context_menu(
     app: Entity<App>,
     path: String,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
-    move |menu, _, _| {
+    move |menu, _, cx| {
         let name = path.rsplit('/').next().unwrap_or(&path).to_string();
 
         let path_for_copy = path.clone();
@@ -82,58 +84,149 @@ fn file_context_menu(
         let path_for_ignore = path.clone();
         let app_for_ignore = app.clone();
 
-        menu.item(
+        let menu = menu
+            .item(
+                PopupMenuItem::new(crate::ui::i18n::tr("复制路径", "Copy path"))
+                    .icon(IconName::Copy)
+                    .on_click(move |_, _, cx| {
+                        let path = path_for_copy.clone();
+                        let key = copy_key(&path);
+                        app_for_path.update(cx, |this, cx| {
+                            this.copy_with_feedback(key, path, cx);
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(crate::ui::i18n::tr("复制文件名", "Copy file name"))
+                    .icon(IconName::File)
+                    .on_click(move |_, _, cx| {
+                        // Flash the row's hint too: it is keyed by the full path.
+                        let key = copy_key(&path_for_name);
+                        app_for_name.update(cx, |this, cx| {
+                            this.copy_with_feedback(key, name.clone(), cx);
+                        });
+                    }),
+            );
+        // 复制内容 / 添加到对话：变更列表给的是仓库相对路径，读文件前先换算成
+        // 工作区相对路径（与预览面板 `load_preview_file` 同一个口径）。
+        let content = {
+            let target = app.read(cx).ws.target();
+            let ws_rel = target.workspace_rel(&path);
+            read_menu_file_content(&target, &ws_rel)
+        };
+        file_content_menu_items(menu, app.clone(), path.clone(), content)
+            .separator()
+            // Ignoring writes the path into `.gitignore` and, for a file git
+            // already tracks, drops it from the index — otherwise the entry alone
+            // would not stop it from being committed.
+            .item(
+                PopupMenuItem::new(crate::ui::i18n::tr("添加到 .gitignore", "Add to .gitignore"))
+                    .icon(IconName::EyeOff)
+                    .on_click(move |_, window, cx| {
+                        let path = path_for_ignore.clone();
+                        app_for_ignore.update(cx, |this, cx| {
+                            this.git_ignore(&path, window, cx);
+                        });
+                    }),
+            )
+    }
+}
+
+/// 文件树里一个文件的右键菜单：复制路径 / 复制内容 / 添加到对话。`rel` 是工作区
+/// 相对路径（与变更列表那条路的差别：它不需要再换算一次）。
+pub(crate) fn tree_file_context_menu(
+    app: Entity<App>,
+    rel: String,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, cx| {
+        let path_for_copy = rel.clone();
+        let app_for_copy = app.clone();
+        let content = {
+            let target = app.read(cx).ws.target();
+            read_menu_file_content(&target, &rel)
+        };
+        let menu = menu.item(
             PopupMenuItem::new(crate::ui::i18n::tr("复制路径", "Copy path"))
                 .icon(IconName::Copy)
                 .on_click(move |_, _, cx| {
                     let path = path_for_copy.clone();
                     let key = copy_key(&path);
-                    app_for_path.update(cx, |this, cx| {
+                    app_for_copy.update(cx, |this, cx| {
                         this.copy_with_feedback(key, path, cx);
                     });
                 }),
-        )
-        .item(
-            PopupMenuItem::new(crate::ui::i18n::tr("复制文件名", "Copy file name"))
-                .icon(IconName::File)
-                .on_click(move |_, _, cx| {
-                    // Flash the row's hint too: it is keyed by the full path.
-                    let key = copy_key(&path_for_name);
-                    app_for_name.update(cx, |this, cx| {
-                        this.copy_with_feedback(key, name.clone(), cx);
-                    });
-                }),
-        )
-        .separator()
-        // Ignoring writes the path into `.gitignore` and, for a file git
-        // already tracks, drops it from the index — otherwise the entry alone
-        // would not stop it from being committed.
-        .item(
-            PopupMenuItem::new(crate::ui::i18n::tr("添加到 .gitignore", "Add to .gitignore"))
-                .icon(IconName::EyeOff)
-                .on_click(move |_, window, cx| {
-                    let path = path_for_ignore.clone();
-                    app_for_ignore.update(cx, |this, cx| {
-                        this.git_ignore(&path, window, cx);
-                    });
-                }),
-        )
-        .separator()
-        // Reserved slot: handing the file to the conversation. The path is
-        // what the composer would take first; its diff follows once the
-        // composer accepts attachments. Drop `.disabled(true)` and call
-        // `App::add_file_to_chat(&path, window, cx)` here to switch it on.
-        .item(
-            PopupMenuItem::new(crate::ui::i18n::tr("添加到对话", "Add to conversation"))
-                .icon(IconName::MessageSquarePlus)
-                .disabled(true),
-        )
+        );
+        file_content_menu_items(menu, app.clone(), rel.clone(), content)
     }
+}
+
+/// 右键菜单里「复制内容」「添加到对话」两行 —— 变更列表与文件树共用。`content`
+/// 是菜单打开那一刻读到的文件内容：读不出来（二进制、超过 1 MB、远程工作区）
+/// 时两项都置灰。
+fn file_content_menu_items(
+    menu: PopupMenu,
+    app: Entity<App>,
+    path: String,
+    content: Option<String>,
+) -> PopupMenu {
+    let empty = content.as_deref().map_or(true, |text| text.trim().is_empty());
+
+    let app_for_copy = app.clone();
+    let path_for_copy = path.clone();
+    let content_for_copy = content.clone();
+    let path_for_chat = path;
+    let content_for_chat = content;
+
+    menu.item(
+        PopupMenuItem::new(crate::ui::i18n::tr("复制内容", "Copy contents"))
+            .icon(IconName::File)
+            .disabled(empty)
+            .on_click(move |_, _, cx| {
+                let Some(text) = content_for_copy.clone() else {
+                    return;
+                };
+                let path = path_for_copy.clone();
+                app_for_copy.update(cx, |this, cx| {
+                    // 与「复制路径」同一个键：变更列表那一行也跟着亮「已复制」。
+                    this.copy_with_feedback(copy_key(&path), text, cx);
+                });
+            }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new(crate::ui::i18n::tr("添加到对话", "Add to conversation"))
+            .icon(IconName::MessageSquarePlus)
+            .disabled(empty)
+            .on_click(move |_, window, cx| {
+                let Some(text) = content_for_chat.clone() else {
+                    return;
+                };
+                let path = path_for_chat.clone();
+                app.update(cx, |this, cx| {
+                    // 引用块里写的就是文件的路径（工作区 / 仓库相对），与预览面板
+                    // 的「添加到对话」同一套格式。
+                    let language = crate::ui::highlight::language_for_path(&path);
+                    add_text_to_chat(this, &path, &text, language, window, cx);
+                });
+            }),
+    )
+}
+
+/// 右键菜单里「复制内容」「添加到对话」要用的文件内容：二进制、超过 1 MB、已被
+/// 删除，或远程工作区（读一次要走一趟 SSH，点开菜单就卡住界面）都给 `None`。
+fn read_menu_file_content(
+    target: &crate::workspace::target::WorkspaceTarget,
+    ws_rel: &str,
+) -> Option<String> {
+    if target.is_remote() {
+        return None;
+    }
+    target.read_text_file(ws_rel).ok().map(|file| file.content)
 }
 
 /// Momentary "已复制" hint in place of the old copy icon, shown after a copy
 /// from the right-click menu.
-fn copied_hint(path: &str) -> Option<Div> {
+pub(crate) fn copied_hint(path: &str) -> Option<Div> {
     crate::chat::live::chip_copied(&copy_key(path)).then(|| {
         div().flex_shrink_0().child(ui::t(
             crate::ui::i18n::tr("已复制", "Copied"),
@@ -150,7 +243,8 @@ fn copied_hint(path: &str) -> Option<Div> {
 fn section_row(
     label: &'static str,
     count: usize,
-    action: Option<(&'static str, &'static str, bool)>,
+    action: Option<(SharedString, &'static str, bool)>,
+    rel: &str,
     cx: &mut Context<App>,
     action_kind: u8,
 ) -> AnyElement {
@@ -170,11 +264,8 @@ fn section_row(
         )
         .child(div().flex_1());
     if let Some((id, text, enabled)) = action {
-        let label = if enabled {
-            text.to_string()
-        } else {
-            text.to_string()
-        };
+        let label = text.to_string();
+        let rel_for_click = rel.to_string();
         let mut btn = div()
             .id(id)
             .h(px(20.))
@@ -191,10 +282,13 @@ fn section_row(
             btn = btn
                 .cursor_pointer()
                 .hover(|s| s.bg(c(theme::BRAND_50)))
-                .on_click(cx.listener(move |this, _, window, cx| match action_kind {
-                    1 => this.git_stage_all(window, cx),
-                    2 => this.git_unstage_all(window, cx),
-                    _ => {}
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.git_focus_repo(&rel_for_click);
+                    match action_kind {
+                        1 => this.git_stage_all(window, cx),
+                        2 => this.git_unstage_all(window, cx),
+                        _ => {}
+                    }
                 }));
         }
         row = row.child(btn);
@@ -202,246 +296,434 @@ fn section_row(
     row.into_any_element()
 }
 
-/// Commit box + staged/unstaged change list. Rendered inside the sidebar's
-/// "Git" tab, so it fills whatever width the sidebar gives it.
+/// Git 面板「Git」页签：仓库列表。
+///
+/// 和 VS Code 的 Source Control 一样，仓库全部列出来，每个仓库一块自己的操作界面：
+/// 分组头（仓库名 / 相对路径 / 更改数 / ↑领先）+ 展开后的提交框与暂存 / 未暂存的
+/// 更改列表。没有更改的仓库默认折叠成一行；一个仓库都没有时只报一句错误。
 pub fn changes_list(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
-    let staged: Vec<(String, char)> = app
+    let repos: Vec<(String, String, GitStatus)> = app
         .git
-        .status
+        .repos
+        .iter()
+        .map(|repo| (repo.rel.clone(), repo.name.clone(), repo.status.clone()))
+        .collect();
+    let active_key = app.git_repo_key();
+    let commits = app.git.commits.clone();
+
+    let mut column = v_flex()
+        .id("git-changes")
+        .w_full()
+        .h_full()
+        .overflow_y_scroll()
+        .bg(c(theme::SURFACE));
+
+    if repos.is_empty() {
+        let message = app.git.status.error.clone().unwrap_or_else(|| {
+            crate::ui::i18n::tr(
+                "当前工作区不是 Git 仓库",
+                "Current workspace is not a Git repository",
+            )
+            .to_string()
+        });
+        return column
+            .child(div().px(px(12.)).py(px(10.)).child(
+                crate::chat::live::copyable_text(
+                    "git-status-error-copy",
+                    message,
+                    11.5,
+                    theme::INK_4,
+                    cx,
+                ),
+            ))
+            .into_any_element();
+    }
+
+    // 轻量模式：Git / 文件树的后台自动刷新被跳过了（`App::auto_refresh_workspace`），
+    // 这里给一个手动刷新的入口。
+    if app.prefs.light_mode {
+        column = column.child(
+            h_flex()
+                .w_full()
+                .px(px(12.))
+                .py(px(6.))
+                .gap(px(6.))
+                .items_center()
+                .border_b_1()
+                .border_color(c(theme::LINE_SOFT))
+                .child(ui::t(
+                    crate::ui::i18n::tr(
+                        "轻量模式 · 自动刷新已暂停",
+                        "Light mode · auto refresh paused",
+                    ),
+                    10.5,
+                    theme::INK_4,
+                ))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("git-light-refresh")
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .text_color(c(theme::BRAND_600))
+                        .hover(|s| s.text_color(c(theme::BRAND)))
+                        .child(crate::ui::i18n::tr("刷新", "Refresh"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.refresh_git(window, cx);
+                        })),
+                ),
+        );
+    }
+
+    let mut next_id = 0usize;
+    for (rel, name, status) in repos {
+        app.ensure_repo_ui(&rel, window, cx);
+        let collapsed = app
+            .git
+            .repo_ui
+            .get(&rel)
+            .and_then(|ui| ui.collapsed)
+            .unwrap_or(status.changed_count() == 0);
+        column = column.child(repo_header(&rel, &name, &status, collapsed, &mut next_id, cx));
+        if collapsed {
+            continue;
+        }
+        column = column.child(commit_box(app, window, cx, &rel, &status, &mut next_id));
+        column = column.child(repo_changes(app, window, cx, &rel, &status, &mut next_id));
+        if rel == active_key {
+            column = column.child(recent_commits(&commits, &mut next_id));
+        }
+    }
+    column.into_any_element()
+}
+
+/// 仓库分组头：`▼ 仓库名 相对路径 … ↑领先 / 更改数`，点一下折叠 / 展开这个仓库。
+fn repo_header(
+    rel: &str,
+    name: &str,
+    status: &GitStatus,
+    collapsed: bool,
+    next_id: &mut usize,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let id = *next_id;
+    *next_id += 1;
+    let changed = status.changed_count();
+    let ahead = status.ahead;
+    let rel_for_click = rel.to_string();
+    h_flex()
+        .id(("git-repo-head", id))
+        .h(px(34.))
+        .w_full()
+        .flex_shrink_0()
+        .px(px(8.))
+        .gap(px(6.))
+        .items_center()
+        .bg(c(theme::SURFACE_SOFT))
+        .border_b_1()
+        .border_color(c(theme::LINE))
+        .cursor_pointer()
+        .hover(|s| s.bg(c(theme::LINE_SOFT)))
+        .child(ui::icon(
+            if collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            },
+            12.,
+            theme::INK_4,
+        ))
+        .child(ui::icon(IconName::Folder, 12., theme::INK_3))
+        .child(ui::tb(name.to_string(), 12., theme::INK, ui::ui_semibold()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(ui::mono(rel.to_string(), 10.5, theme::INK_4)),
+        )
+        .when(ahead > 0, |s| {
+            s.child(ui::pill(
+                format!("↑{ahead}"),
+                theme::AMBER_50,
+                theme::AMBER_INK,
+            ))
+        })
+        .child(if changed > 0 {
+            ui::pill(
+                crate::trf!("{changed} 个更改", "{changed} changes"),
+                theme::GREEN_50,
+                theme::GREEN_INK,
+            )
+        } else {
+            ui::pill(
+                crate::ui::i18n::tr("无更改", "No changes"),
+                theme::LINE_SOFT,
+                theme::INK_4,
+            )
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if let Some(ui) = this.git.repo_ui.get_mut(&rel_for_click) {
+                ui.collapsed = Some(!collapsed);
+            }
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
+/// 一个仓库的更改列表：暂存的更改 + 未暂存的更改。每一行的动作先把这个仓库切成
+/// 当前仓库（[`App::git_focus_repo`]），再走原来那套单仓库的动作。
+fn repo_changes(
+    app: &mut App,
+    window: &mut Window,
+    cx: &mut Context<App>,
+    rel: &str,
+    status: &GitStatus,
+    next_id: &mut usize,
+) -> AnyElement {
+    let staged: Vec<(String, char)> = status
         .staged
         .iter()
         .map(|f| (f.path.clone(), f.status))
         .collect();
-    let unstaged: Vec<(String, char)> = app
-        .git
-        .status
+    let unstaged: Vec<(String, char)> = status
         .unstaged
         .iter()
         .map(|f| (f.path.clone(), f.status))
         .collect();
-    let selected = app.git.selected.clone();
-    let commits = app.git.commits.clone();
-    let is_repo = app.git.status.is_repo;
-    let auto_stage = app.git.auto_stage;
-    let status_error = app.git.status.error.clone();
-
-    // The commit box sits at the top of this column, right above the staged
-    // changes — there is no separate right-hand panel any more.
-    let commit_area = if is_repo {
-        Some(commit_box(app, window, cx))
+    let is_active = app.git_repo_key() == rel;
+    let selected = if is_active {
+        app.git.selected.clone()
     } else {
         None
     };
+    let auto_stage = app
+        .git
+        .repo_ui
+        .get(rel)
+        .map(|ui| ui.auto_stage)
+        .unwrap_or(true);
+    let _ = window;
 
-    let mut body = v_flex()
-        .id("git-changes")
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .overflow_y_scroll()
-        .py(px(2.));
+    let mut body = v_flex().w_full().py(px(2.));
 
-    if !is_repo {
-        let message = status_error.unwrap_or_else(|| crate::ui::i18n::tr("当前工作区不是 Git 仓库", "Current workspace is not a Git repository").to_string());
-        body = body.child(div().px(px(12.)).py(px(10.)).child(
-            crate::chat::live::copyable_text(
-                "git-status-error-copy",
-                message,
-                11.5,
-                theme::INK_4,
-                cx,
-            ),
-        ));
-    } else {
-        // Staged changes.
-        body = body.child(section_row(
-            crate::ui::i18n::tr("暂存的更改", "Staged changes"),
-            staged.len(),
-            Some(("git-unstage-all", crate::ui::i18n::tr("取消暂存", "Unstage"), !staged.is_empty())),
-            cx,
-            2,
-        ));
-        if staged.is_empty() {
-            // Nothing staged is not a dead end any more: ticking a checkbox
-            // picks files, and with no manual pick a commit takes the whole
-            // worktree — say which one is in effect.
-            let unstaged_len = unstaged.len();
-            let hint = if unstaged_len == 0 {
-                crate::ui::i18n::tr("还没有暂存的文件", "No staged files yet").to_string()
-            } else if auto_stage {
-                crate::trf!(
-                    "勾选复选框选择要提交的文件；不勾选则提交时自动暂存全部 {unstaged_len} 个更改",
-                    "Tick the checkboxes to pick files; with nothing ticked all {unstaged_len} changes are staged on commit"
-                )
-            } else {
-                crate::ui::i18n::tr(
-                    "勾选复选框选择要提交的文件",
-                    "Tick the checkboxes to pick the files to commit",
-                )
-                .to_string()
-            };
-            body = body.child(
-                div().px(px(14.)).pb(px(6.)).child(ui::t(hint, 11., theme::INK_4)),
-            );
-        }
-        for (index, (path, status)) in staged.iter().cloned().enumerate() {
-            let is_selected = selected.as_ref() == Some(&(path.clone(), true));
-            let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-            let path_for_btn = path.clone();
-            let path_for_check = path.clone();
-            let path_for_menu = path.clone();
-            let row = h_flex()
-                .id(("git-staged", index))
-                .h(px(28.))
-                .w_full()
-                .px(px(12.))
-                .gap(px(7.))
-                .items_center()
-                .cursor_pointer()
-                .when(is_selected, |s| s.bg(c(theme::BRAND_50)))
-                .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
-                .child(
-                    div()
-                        .id(("git-staged-check", index))
-                        // 只挡点击不挡滚轮：`occlude()` 会让后面的滚动列表收不到滚轮。
-                        .block_mouse_except_scroll()
-                        .cursor_pointer()
-                        .child(file_checkbox(true))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.git_toggle_file(&path_for_check, true, window, cx);
-                        })),
-                )
-                .child(status_letter(status, 11.))
-                .child(ui::icon(file_icon(&name), 12., theme::INK_4))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(ui::t(
-                            path.clone(),
-                            12.,
-                            if is_selected {
-                                theme::BRAND_600
-                            } else {
-                                theme::INK_2
-                            },
-                        )),
-                )
-                .when_some(copied_hint(&path), |s, hint| s.child(hint))
-                .child(
-                    div()
-                        .id(("git-unstage-row", index))
-                        .block_mouse_except_scroll()
-                        .size(px(20.))
-                        .rounded(px(4.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(c(theme::LINE_SOFT)))
-                        .child(ui::icon(IconName::Minus, 11., theme::INK_4))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.git_unstage(&path_for_btn, window, cx);
-                        })),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.git_dock_open_diff(&path, true, cx);
-                }))
-                .context_menu(file_context_menu(cx.entity(), path_for_menu));
-            body = body.child(row);
-        }
-
-        // Unstaged changes.
-        body = body.child(section_row(
-            crate::ui::i18n::tr("未暂存的更改", "Unstaged changes"),
-            unstaged.len(),
-            Some(("git-stage-all", crate::ui::i18n::tr("全部暂存", "Stage all"), !unstaged.is_empty())),
-            cx,
-            1,
-        ));
-        if unstaged.is_empty() {
-            body = body.child(
-                div().px(px(14.)).pb(px(6.)).child(ui::t(
-                    crate::ui::i18n::tr("工作区没有未提交的更改", "No uncommitted changes in the workspace"),
-                    11.,
-                    theme::INK_4,
-                )),
-            );
-        }
-        for (index, (path, status)) in unstaged.iter().cloned().enumerate() {
-            let is_selected = selected.as_ref() == Some(&(path.clone(), false));
-            let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-            let path_for_btn = path.clone();
-            let path_for_check = path.clone();
-            let path_for_menu = path.clone();
-            let row = h_flex()
-                .id(("git-unstaged", index))
-                .h(px(28.))
-                .w_full()
-                .px(px(12.))
-                .gap(px(7.))
-                .items_center()
-                .cursor_pointer()
-                .when(is_selected, |s| s.bg(c(theme::BRAND_50)))
-                .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
-                .child(
-                    div()
-                        .id(("git-unstaged-check", index))
-                        .block_mouse_except_scroll()
-                        .cursor_pointer()
-                        .child(file_checkbox(false))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.git_toggle_file(&path_for_check, false, window, cx);
-                        })),
-                )
-                .child(status_letter(status, 11.))
-                .child(ui::icon(file_icon(&name), 12., theme::INK_4))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(ui::t(
-                            path.clone(),
-                            12.,
-                            if is_selected {
-                                theme::BRAND_600
-                            } else {
-                                theme::INK_2
-                            },
-                        )),
-                )
-                .when_some(copied_hint(&path), |s, hint| s.child(hint))
-                .child(
-                    div()
-                        .id(("git-stage-row", index))
-                        .block_mouse_except_scroll()
-                        .size(px(20.))
-                        .rounded(px(4.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(c(theme::LINE_SOFT)))
-                        .child(ui::icon(IconName::Plus, 11., theme::INK_4))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.git_stage(&path_for_btn, window, cx);
-                        })),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.git_dock_open_diff(&path, false, cx);
-                }))
-                .context_menu(file_context_menu(cx.entity(), path_for_menu));
-            body = body.child(row);
-        }
+    // 暂存的更改。
+    body = body.child(section_row(
+        crate::ui::i18n::tr("暂存的更改", "Staged changes"),
+        staged.len(),
+        Some((
+            SharedString::from(format!("git-unstage-all-{rel}")),
+            crate::ui::i18n::tr("取消暂存", "Unstage"),
+            !staged.is_empty(),
+        )),
+        rel,
+        cx,
+        2,
+    ));
+    if staged.is_empty() {
+        // 没有暂存文件不是一个死胡同：勾选复选框挑文件，一个都不勾则提交时把整个
+        // 工作区暂存进来 —— 这里说清楚现在是哪一种。
+        let unstaged_len = unstaged.len();
+        let hint = if unstaged_len == 0 {
+            crate::ui::i18n::tr("还没有暂存的文件", "No staged files yet").to_string()
+        } else if auto_stage {
+            crate::trf!(
+                "勾选复选框选择要提交的文件；不勾选则提交时自动暂存全部 {unstaged_len} 个更改",
+                "Tick the checkboxes to pick files; with nothing ticked all {unstaged_len} changes are staged on commit"
+            )
+        } else {
+            crate::ui::i18n::tr(
+                "勾选复选框选择要提交的文件",
+                "Tick the checkboxes to pick the files to commit",
+            )
+            .to_string()
+        };
+        body = body.child(div().px(px(14.)).pb(px(6.)).child(ui::t(hint, 11., theme::INK_4)));
+    }
+    for (path, letter) in staged.iter().cloned() {
+        let id = *next_id;
+        *next_id += 1;
+        let is_selected = selected.as_ref() == Some(&(path.clone(), true));
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let rel_for_row = rel.to_string();
+        let rel_for_check = rel.to_string();
+        let rel_for_btn = rel.to_string();
+        let path_for_btn = path.clone();
+        let path_for_check = path.clone();
+        let path_for_menu = path.clone();
+        let row = h_flex()
+            .id(("git-staged", id))
+            .h(px(28.))
+            .w_full()
+            .px(px(12.))
+            .gap(px(7.))
+            .items_center()
+            .cursor_pointer()
+            .when(is_selected, |s| s.bg(c(theme::BRAND_50)))
+            .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
+            .child(
+                div()
+                    .id(("git-staged-check", id))
+                    // 只挡点击不挡滚轮：`occlude()` 会让后面的滚动列表收不到滚轮。
+                    .block_mouse_except_scroll()
+                    .cursor_pointer()
+                    .child(file_checkbox(true))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.git_focus_repo(&rel_for_check);
+                        this.git_toggle_file(&path_for_check, true, window, cx);
+                    })),
+            )
+            .child(status_letter(letter, 11.))
+            .child(ui::icon(file_icon(&name), 12., theme::INK_4))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(ui::t(
+                        path.clone(),
+                        12.,
+                        if is_selected {
+                            theme::BRAND_600
+                        } else {
+                            theme::INK_2
+                        },
+                    )),
+            )
+            .when_some(copied_hint(&path), |s, hint| s.child(hint))
+            .child(
+                div()
+                    .id(("git-unstage-row", id))
+                    .block_mouse_except_scroll()
+                    .size(px(20.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(theme::LINE_SOFT)))
+                    .child(ui::icon(IconName::Minus, 11., theme::INK_4))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.git_focus_repo(&rel_for_btn);
+                        this.git_unstage(&path_for_btn, window, cx);
+                    })),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.git_focus_repo(&rel_for_row);
+                this.git_dock_open_diff(&path, true, cx);
+            }))
+            .context_menu(file_context_menu(cx.entity(), path_for_menu));
+        body = body.child(row);
     }
 
-    // Divider + recent commits.
+    // 未暂存的更改。
+    body = body.child(section_row(
+        crate::ui::i18n::tr("未暂存的更改", "Unstaged changes"),
+        unstaged.len(),
+        Some((
+            SharedString::from(format!("git-stage-all-{rel}")),
+            crate::ui::i18n::tr("全部暂存", "Stage all"),
+            !unstaged.is_empty(),
+        )),
+        rel,
+        cx,
+        1,
+    ));
+    if unstaged.is_empty() {
+        body = body.child(div().px(px(14.)).pb(px(6.)).child(ui::t(
+            crate::ui::i18n::tr(
+                "工作区没有未提交的更改",
+                "No uncommitted changes in the workspace",
+            ),
+            11.,
+            theme::INK_4,
+        )));
+    }
+    for (path, letter) in unstaged.iter().cloned() {
+        let id = *next_id;
+        *next_id += 1;
+        let is_selected = selected.as_ref() == Some(&(path.clone(), false));
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let rel_for_row = rel.to_string();
+        let rel_for_check = rel.to_string();
+        let rel_for_btn = rel.to_string();
+        let path_for_btn = path.clone();
+        let path_for_check = path.clone();
+        let path_for_menu = path.clone();
+        let row = h_flex()
+            .id(("git-unstaged", id))
+            .h(px(28.))
+            .w_full()
+            .px(px(12.))
+            .gap(px(7.))
+            .items_center()
+            .cursor_pointer()
+            .when(is_selected, |s| s.bg(c(theme::BRAND_50)))
+            .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
+            .child(
+                div()
+                    .id(("git-unstaged-check", id))
+                    .block_mouse_except_scroll()
+                    .cursor_pointer()
+                    .child(file_checkbox(false))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.git_focus_repo(&rel_for_check);
+                        this.git_toggle_file(&path_for_check, false, window, cx);
+                    })),
+            )
+            .child(status_letter(letter, 11.))
+            .child(ui::icon(file_icon(&name), 12., theme::INK_4))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(ui::t(
+                        path.clone(),
+                        12.,
+                        if is_selected {
+                            theme::BRAND_600
+                        } else {
+                            theme::INK_2
+                        },
+                    )),
+            )
+            .when_some(copied_hint(&path), |s, hint| s.child(hint))
+            .child(
+                div()
+                    .id(("git-stage-row", id))
+                    .block_mouse_except_scroll()
+                    .size(px(20.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(theme::LINE_SOFT)))
+                    .child(ui::icon(IconName::Plus, 11., theme::INK_4))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.git_focus_repo(&rel_for_btn);
+                        this.git_stage(&path_for_btn, window, cx);
+                    })),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.git_focus_repo(&rel_for_row);
+                this.git_dock_open_diff(&path, false, cx);
+            }))
+            .context_menu(file_context_menu(cx.entity(), path_for_menu));
+        body = body.child(row);
+    }
+
+    body.into_any_element()
+}
+
+/// 「最近提交」：只给当前仓库画（`git log` 取的是当前仓库的提交）。
+fn recent_commits(commits: &[crate::workspace::git::GitCommit], next_id: &mut usize) -> AnyElement {
+    let mut body = v_flex().w_full();
     body = body.child(div().my(px(6.)).child(ui::hline(theme::LINE_SOFT)));
     body = body.child(
         h_flex()
@@ -451,7 +733,12 @@ pub fn changes_list(app: &mut App, window: &mut Window, cx: &mut Context<App>) -
             .gap(px(6.))
             .items_center()
             .flex_shrink_0()
-            .child(ui::tb(crate::ui::i18n::tr("最近提交", "Recent commits"), 11.5, theme::INK_2, ui::ui_medium()))
+            .child(ui::tb(
+                crate::ui::i18n::tr("最近提交", "Recent commits"),
+                11.5,
+                theme::INK_2,
+                ui::ui_medium(),
+            ))
             .child(div().flex_1())
             .child(
                 div()
@@ -469,14 +756,18 @@ pub fn changes_list(app: &mut App, window: &mut Window, cx: &mut Context<App>) -
             ),
     );
     if commits.is_empty() {
-        body = body.child(
-            div().px(px(12.)).py(px(4.)).child(ui::t(crate::ui::i18n::tr("暂无提交历史", "No commit history yet"), 11., theme::INK_4)),
-        );
+        body = body.child(div().px(px(12.)).py(px(4.)).child(ui::t(
+            crate::ui::i18n::tr("暂无提交历史", "No commit history yet"),
+            11.,
+            theme::INK_4,
+        )));
     }
-    for (index, commit) in commits.into_iter().enumerate() {
+    for commit in commits.iter().cloned() {
+        let id = *next_id;
+        *next_id += 1;
         body = body.child(
             h_flex()
-                .id(("git-commit-row", index))
+                .id(("git-commit-row", id))
                 .w_full()
                 .px(px(12.))
                 .py(px(5.))
@@ -498,12 +789,7 @@ pub fn changes_list(app: &mut App, window: &mut Window, cx: &mut Context<App>) -
                             div()
                                 .w_full()
                                 .overflow_hidden()
-                                .child(ui::tb(
-                                    commit.subject,
-                                    11.5,
-                                    theme::INK,
-                                    ui::ui_medium(),
-                                )),
+                                .child(ui::tb(commit.subject, 11.5, theme::INK, ui::ui_medium())),
                         )
                         .child(ui::t(
                             format!("{} · {}", commit.author, commit.time),
@@ -513,16 +799,7 @@ pub fn changes_list(app: &mut App, window: &mut Window, cx: &mut Context<App>) -
                 ),
         );
     }
-
-    let _ = window;
-    let mut column = v_flex()
-        .w_full()
-        .h_full()
-        .bg(c(theme::SURFACE));
-    if let Some(commit_area) = commit_area {
-        column = column.child(commit_area);
-    }
-    column.child(body).into_any_element()
+    body.into_any_element()
 }
 
 // -------------------------------------------------------------------------
@@ -1004,7 +1281,10 @@ impl DiffView {
     }
 }
 
-fn diff_row(line: &DiffLine) -> AnyElement {
+/// 一行差异。`order` 是它在这份差异里的序号：代码那一段交给 `SelectableText`
+/// 并带上这个序号，好让拖选跨行时复制的文字按行序接起来（窗口选区按
+/// `document_order` 拼各个参与者的文字，不给序号就会乱序）。
+fn diff_row(order: usize, line: &DiffLine) -> AnyElement {
     let (bg, fg) = match line.kind {
         DiffKind::Hunk => (theme::DIFF_HUNK_BG, theme::INK_3),
         DiffKind::Add => (theme::DIFF_ADD_BG, theme::INK_2),
@@ -1081,7 +1361,12 @@ fn diff_row(line: &DiffLine) -> AnyElement {
                 .text_size(px(11.5))
                 .line_height(relative(1.55))
                 .text_color(c(code_color))
-                .child(line.code.clone()),
+                // 行号那一列不进选区（复制出来的应该是代码本身）；代码这段选中、
+                // ⌘C 复制、右键「复制」都走窗口选区（`TextSelectionLayer`）。
+                .child(
+                    SelectableText::new(("diff-code", order), line.code.clone())
+                        .document_order(order as u64),
+                ),
         )
         .into_any_element()
 }
@@ -1129,7 +1414,7 @@ fn diff_body(
         .py(px(4.))
         .child(
             list(view.list.clone(), move |index, _window, _cx| {
-                diff_row(&rows[index])
+                diff_row(index, &rows[index])
             })
             .w_full()
             .h_full(),
@@ -1396,6 +1681,21 @@ fn preview_mode_chip(
         }))
 }
 
+/// 「添加到对话」的闪光键：内容贴进输入框之后，预览面板的路径那一行闪一下
+/// 「已添加」，复用 `chat::live` 的单个闪光槽（亮一下，过一会儿自己灭）。
+const PREVIEW_ADD_KEY: &str = "diff-preview-add-chat";
+
+/// 「已添加」：右键菜单里「添加到对话」把内容贴进输入框之后，在路径那一行闪一下。
+fn preview_added_hint() -> Option<Div> {
+    crate::chat::live::chip_copied(PREVIEW_ADD_KEY).then(|| {
+        div().flex_shrink_0().child(ui::t(
+            crate::ui::i18n::tr("已添加", "Added"),
+            10.5,
+            theme::BRAND_600,
+        ))
+    })
+}
+
 /// 右侧「文件预览」面板：头部（标题 / 增删行数 / 关闭）+ 视图与路径行（更改 /
 /// 文件 / 差异切换、路径、已暂存还是未暂存）+ 本体（这条对话的改动、只读语法高亮
 /// 的文件内容，或整份文件相对 git 的统一差异）。
@@ -1476,6 +1776,8 @@ pub fn diff_preview_panel(app: &mut App, cx: &mut Context<App>) -> AnyElement {
                 theme::RED_INK,
             ))
         })
+        // 「复制」「添加到对话」不在这里放按钮：内容区的右键菜单里有（见
+        // [`preview_context_menu`]），与文件列表的菜单同一个口径。
         .child(
             div()
                 .id("diff-preview-close")
@@ -1539,7 +1841,11 @@ pub fn diff_preview_panel(app: &mut App, cx: &mut Context<App>) -> AnyElement {
                 .whitespace_nowrap()
                 .child(ui::mono(path.clone(), 11.5, theme::INK_2)),
         )
-        .when(has_diff, |s| s.child(ui::t(mode_label, 10.5, theme::INK_4)));
+        .when(has_diff, |s| s.child(ui::t(mode_label, 10.5, theme::INK_4)))
+        // 右键菜单里「复制」「添加到对话」的结果提示：都落在路径这一行上（「复制」
+        // 和变更列表里那一行共用一个键，两边一起亮）。
+        .when_some(copied_hint(&path), |s, hint| s.child(hint))
+        .when_some(preview_added_hint(), |s, hint| s.child(hint));
 
     let body: AnyElement = match mode {
         // 「更改」：只有这条对话动过的部分。拿不到这条对话的记录时退回整份差异，
@@ -1614,8 +1920,198 @@ pub fn diff_preview_panel(app: &mut App, cx: &mut Context<App>) -> AnyElement {
         .border_color(c(theme::LINE))
         .child(header)
         .child(file_row)
-        .child(body)
+        // 内容区（「更改」「文件」「差异」三屏共用）上挂右键菜单：复制 / 添加到对话。
+        .child(
+            v_flex()
+                .id("diff-preview-body")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .context_menu(preview_context_menu(cx.entity(), path.clone()))
+                .child(body),
+        )
         .into_any_element()
+}
+
+/// 预览内容区的右键菜单：把当前视图里的文字（没有选区就整份内容）复制到剪贴板，
+/// 或作为一段带路径的引用块贴进输入框。
+///
+/// 要用的文字在菜单打开的那一刻就定下来：之后按在菜单项上的那一下左键会把窗口
+/// 选区清掉，等到点击时再读就只能读到空的。
+fn preview_context_menu(
+    app: Entity<App>,
+    path: String,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, window, cx| {
+        let window_selection = TextSelection::selected_text(window, cx);
+        let text = {
+            let panel = app.read(cx);
+            preview_menu_text(&panel, &window_selection, cx)
+        };
+        let empty = text.trim().is_empty();
+
+        let app_for_copy = app.clone();
+        let path_for_copy = path.clone();
+        let text_for_copy = text.clone();
+        let app_for_chat = app.clone();
+        let path_for_chat = path.clone();
+        let text_for_chat = text;
+
+        menu.item(
+            PopupMenuItem::new(crate::ui::i18n::tr("复制", "Copy"))
+                .icon(IconName::Copy)
+                .disabled(empty)
+                .on_click(move |_, _, cx| {
+                    let text = text_for_copy.clone();
+                    let path = path_for_copy.clone();
+                    app_for_copy.update(cx, |this, cx| {
+                        preview_copy_text(this, &path, text, cx)
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(crate::ui::i18n::tr("添加到对话", "Add to chat"))
+                .icon(IconName::MessageSquarePlus)
+                .disabled(empty)
+                .on_click(move |_, window, cx| {
+                    let text = text_for_chat.clone();
+                    let path = path_for_chat.clone();
+                    app_for_chat.update(cx, |this, cx| {
+                        preview_add_text_to_chat(this, &path, text, window, cx)
+                    });
+                }),
+        )
+    }
+}
+
+/// 右键菜单打开时把「复制」「添加到对话」要用的文字定下来：当前视图里选中的文字
+/// 优先，没有选区时退回这一屏的整份内容。
+///
+/// 「文件」视图的选区在只读编辑器自己身上（在编辑器里按下会压掉窗口选区），所以那
+/// 一种要先问编辑器；「更改」「差异」是 `SelectableText` 的窗口选区，由调用方在
+/// 菜单打开前读好传进来（`window_selection`）。
+fn preview_menu_text(app: &App, window_selection: &str, cx: &gpui_kit::App) -> String {
+    if app.preview.mode == crate::app::PreviewMode::File {
+        let selected = app.preview.editor.read(cx).selected_value().to_string();
+        return if selected.trim().is_empty() {
+            preview_view_text(app, cx)
+        } else {
+            selected
+        };
+    }
+    if window_selection.trim().is_empty() {
+        preview_view_text(app, cx)
+    } else {
+        window_selection.to_string()
+    }
+}
+
+/// 「文件预览」右键菜单里的「复制」：把 `text` 写进剪贴板，并在路径那一行闪一下
+/// 「已复制」（和变更列表里同一行的提示共用一个键，两边一起亮）。
+fn preview_copy_text(app: &mut App, path: &str, text: String, cx: &mut Context<App>) {
+    if text.trim().is_empty() {
+        return;
+    }
+    app.copy_with_feedback(copy_key(path), text, cx);
+}
+
+/// 「文件预览」右键菜单里的「添加到对话」：把 `text` 作为一段带路径的引用块追加到
+/// 输入框末尾，光标停在它后面 —— 接着补一句就能发出去。
+fn preview_add_text_to_chat(
+    app: &mut App,
+    path: &str,
+    text: String,
+    window: &mut Window,
+    cx: &mut Context<App>,
+) {
+    if text.trim().is_empty() {
+        return;
+    }
+    // 面板路径行上显示的就是这个路径，引用块里也写它，输入框里才认得出是哪份文件。
+    let language = if app.preview.language.is_empty() {
+        crate::ui::highlight::language_for_path(path).to_string()
+    } else {
+        app.preview.language.clone()
+    };
+    add_text_to_chat(app, path, &text, &language, window, cx);
+}
+
+/// 把一段文字作为引用块贴进输入框，并让预览面板的路径那一行闪一下「已添加」。
+fn add_text_to_chat(
+    app: &mut App,
+    path: &str,
+    text: &str,
+    language: &str,
+    window: &mut Window,
+    cx: &mut Context<App>,
+) {
+    let block = chat_snippet(path, language, text);
+    append_composer_snippet(app, &block, window, cx);
+    app.flash_chip(PREVIEW_ADD_KEY, cx);
+}
+
+/// 贴进输入框的那段引用：一行路径 + 一段带语言名的代码围栏。内容里本来就有围栏
+/// （` ``` `）时换用更长的围栏，免得代码块被提前截断。
+fn chat_snippet(path: &str, language: &str, text: &str) -> String {
+    let body = text.trim_end_matches('\n');
+    let mut fence = String::from("```");
+    while body.contains(fence.as_str()) {
+        fence.push('`');
+    }
+    if language.is_empty() {
+        format!("{path}\n{fence}\n{body}\n{fence}\n")
+    } else {
+        format!("{path}\n{fence}{language}\n{body}\n{fence}\n")
+    }
+}
+
+/// 把 `block` 追加到输入框末尾：框里已经有字就空一行隔开，免得粘在上一句后面。
+/// 光标停在追加内容之后，焦点交回输入框。
+///
+/// 预览面板「选择元素」选中的那一行也走这里（`App::flush_picked_element`）：两处
+/// 都是「往对话里加一段现成的文字」，追加的写法只留一份。
+pub(crate) fn append_composer_snippet(
+    app: &mut App,
+    block: &str,
+    window: &mut Window,
+    cx: &mut Context<App>,
+) {
+    let current = app.ws.ai_input.read(cx).value().to_string();
+    let mut next = current.trim_end().to_string();
+    if !next.is_empty() {
+        next.push_str("\n\n");
+    }
+    next.push_str(block);
+    let caret = crate::app::caret_position_at(&next, next.chars().count());
+    app.ws.ai_input.update(cx, |state, cx| {
+        state.set_value(next, window, cx);
+        state.set_cursor_position(caret, window, cx);
+        state.focus(window, cx);
+    });
+    cx.notify();
+}
+
+/// 当前视图的整份文本：没有选区时「复制」「添加到对话」用的就是它。口径与
+/// [`diff_preview_panel`] 的 body 分支一致（「更改」拿不到这条对话的记录时退回整份
+/// 差异；「差异」没得看时退回文件内容）。
+fn preview_view_text(app: &App, cx: &gpui_kit::App) -> String {
+    match app.preview.mode {
+        crate::app::PreviewMode::File => app.preview.editor.read(cx).value().to_string(),
+        crate::app::PreviewMode::Changes => {
+            if app.preview.changes_fallback {
+                app.git.diff_text.clone()
+            } else {
+                app.preview.changes_diff.clone()
+            }
+        }
+        crate::app::PreviewMode::Diff => {
+            if app.git.diff_text.trim().is_empty() {
+                app.preview.editor.read(cx).value().to_string()
+            } else {
+                app.git.diff_text.clone()
+            }
+        }
+    }
 }
 
 /// 「更改」退回整份差异时那一行说明：这条对话没有这个文件的改动记录（远程工作区、
@@ -1680,9 +2176,203 @@ fn preview_editor_view(app: &App) -> AnyElement {
 // Commit box: compact, sits above the staged changes in the left column
 // -------------------------------------------------------------------------
 
-/// Small toggle chip for the pre-commit checks; same 24px height as the
-/// action row keeps the whole commit box short.
-fn check_chip(
+/// 提交框右侧的「▼」下拉按钮：拉取 / 推送 / 常用操作与三个开关都收进这个菜单
+/// 里，菜单贴着按钮右下方展开（`deferred` 延后绘制，否则下面的更改列表会盖住它）。
+fn commit_menu_button(app: &mut App, rel: &str, id: usize, cx: &mut Context<App>) -> AnyElement {
+    let open = app.git_menu_open.as_deref() == Some(rel);
+    let rel_for_click = rel.to_string();
+    let trigger = h_flex()
+        .id(("commit-menu", id))
+        .w(px(30.))
+        .h(px(30.))
+        .flex_shrink_0()
+        .rounded(px(7.))
+        .border_1()
+        .border_color(c(if open { theme::BRAND } else { theme::LINE }))
+        .bg(c(if open { theme::BRAND_50 } else { theme::SURFACE }))
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
+        .child(ui::icon(
+            IconName::ChevronDown,
+            12.,
+            if open { theme::BRAND_600 } else { theme::INK_3 },
+        ))
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_git_menu(&rel_for_click, cx)));
+    div()
+        .relative()
+        .flex_shrink_0()
+        .child(trigger)
+        .when(open, |s| s.child(deferred(git_menu_card(app, rel, cx))))
+        .into_any_element()
+}
+
+/// 「▼」下拉菜单：拉取（变基 / 合并）、推送，常用操作（暂存全部 / 取消暂存全部 /
+/// 打开工作目录 / 打开日志文件夹），以及三个开关（提交前检查敏感信息 / 推送前变基 /
+/// 改动自动暂存）。菜单里的动作先把这个仓库切成当前仓库。
+fn git_menu_card(app: &App, rel: &str, cx: &mut Context<App>) -> AnyElement {
+    let status = app
+        .git
+        .repos
+        .iter()
+        .find(|repo| repo.rel == rel)
+        .map(|repo| repo.status.clone())
+        .unwrap_or_else(|| app.git.status.clone());
+    let staged = !status.staged.is_empty();
+    let unstaged = !status.unstaged.is_empty();
+    let check_secrets = app.prefs.check_secrets;
+    let pull_rebase = app.prefs.pull_rebase;
+    let auto_stage_ai = app.prefs.auto_stage_ai;
+    v_flex()
+        .id("commit-menu-card")
+        .absolute()
+        .top(px(34.))
+        .right(px(0.))
+        .w(px(196.))
+        .p(px(6.))
+        .gap(px(2.))
+        .rounded(px(10.))
+        .bg(c(theme::SURFACE))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .shadow_md()
+        .occlude()
+        .child(git_menu_item(
+            "commit-menu-pull-rebase",
+            IconName::ArrowDown,
+            crate::ui::i18n::tr("拉取（变基）", "Pull (rebase)").to_string(),
+            true,
+            Some(rel),
+            cx,
+            Box::new(|this, window, cx| this.git_pull(window, cx)),
+        ))
+        .child(git_menu_item(
+            "commit-menu-pull-merge",
+            IconName::ArrowDown,
+            crate::ui::i18n::tr("拉取（合并）", "Pull (merge)").to_string(),
+            true,
+            Some(rel),
+            cx,
+            Box::new(|this, window, cx| this.git_pull_merge(window, cx)),
+        ))
+        .child(git_menu_item(
+            "commit-menu-push",
+            IconName::ArrowUp,
+            crate::ui::i18n::tr("推送", "Push").to_string(),
+            true,
+            Some(rel),
+            cx,
+            Box::new(|this, window, cx| this.git_push(window, cx)),
+        ))
+        .child(div().my(px(4.)).child(ui::hline(theme::LINE_SOFT)))
+        .child(git_menu_item(
+            "commit-menu-stage-all",
+            IconName::Plus,
+            crate::ui::i18n::tr("暂存全部", "Stage all").to_string(),
+            unstaged,
+            Some(rel),
+            cx,
+            Box::new(|this, window, cx| this.git_stage_all(window, cx)),
+        ))
+        .child(git_menu_item(
+            "commit-menu-unstage-all",
+            IconName::Minus,
+            crate::ui::i18n::tr("取消暂存全部", "Unstage all").to_string(),
+            staged,
+            Some(rel),
+            cx,
+            Box::new(|this, window, cx| this.git_unstage_all(window, cx)),
+        ))
+        .child(div().my(px(4.)).child(ui::hline(theme::LINE_SOFT)))
+        .child(git_menu_item(
+            "commit-menu-open-dir",
+            IconName::FolderPlus,
+            crate::ui::i18n::tr("打开工作目录", "Open working directory").to_string(),
+            true,
+            None,
+            cx,
+            Box::new(|this, window, cx| this.open_dir_modal(window, cx)),
+        ))
+        .child(git_menu_item(
+            "commit-menu-open-logs",
+            IconName::FolderOpen,
+            crate::ui::i18n::tr("打开日志文件夹", "Open logs folder").to_string(),
+            true,
+            None,
+            cx,
+            Box::new(|this, _window, cx| this.open_logs_folder(cx)),
+        ))
+        .child(div().my(px(4.)).child(ui::hline(theme::LINE_SOFT)))
+        .child(git_menu_check_item(
+            "commit-menu-check-secrets",
+            check_secrets,
+            crate::ui::i18n::tr("提交前检查敏感信息", "Check secrets").to_string(),
+            cx,
+            0,
+        ))
+        .child(git_menu_check_item(
+            "commit-menu-check-rebase",
+            pull_rebase,
+            crate::ui::i18n::tr("推送前变基", "Rebase before push").to_string(),
+            cx,
+            1,
+        ))
+        .child(git_menu_check_item(
+            "commit-menu-check-auto-stage",
+            auto_stage_ai,
+            crate::ui::i18n::tr("改动自动暂存", "Auto-stage changes").to_string(),
+            cx,
+            2,
+        ))
+        .into_any_element()
+}
+
+/// 「▼」菜单里的一行：`enabled == false` 时置灰、点不动。`rel` 是这一行作用在哪个
+/// 仓库上（`None` = 与仓库无关，不动当前仓库）。
+fn git_menu_item(
+    id: &'static str,
+    icon: IconName,
+    label: String,
+    enabled: bool,
+    rel: Option<&str>,
+    cx: &mut Context<App>,
+    action: Box<dyn Fn(&mut App, &mut Window, &mut Context<App>)>,
+) -> Stateful<Div> {
+    let rel = rel.map(|rel| rel.to_string());
+    h_flex()
+        .id(id)
+        .h(px(30.))
+        .px(px(8.))
+        .gap(px(8.))
+        .rounded(px(7.))
+        .items_center()
+        .flex_shrink_0()
+        .text_size(px(12.))
+        .text_color(c(if enabled { theme::INK_2 } else { theme::INK_4 }))
+        .when(enabled, |s| {
+            s.cursor_pointer()
+                .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.git_menu_open = None;
+                    if let Some(rel) = &rel {
+                        this.git_focus_repo(rel);
+                    }
+                    action(this, window, cx);
+                    cx.notify();
+                }))
+        })
+        .child(ui::icon(
+            icon,
+            13.,
+            if enabled { theme::INK_3 } else { theme::INK_4 },
+        ))
+        .child(label)
+}
+
+/// 「▼」菜单里的一个检查开关（勾选 / 不勾选）：点一下切过去，菜单不收起，方便连着
+/// 调两个开关。
+fn git_menu_check_item(
     id: &'static str,
     checked: bool,
     label: String,
@@ -1708,17 +2398,18 @@ fn check_chip(
     };
     h_flex()
         .id(id)
-        .h(px(24.))
-        .px(px(5.))
-        .rounded(px(5.))
-        .gap(px(5.))
+        .h(px(30.))
+        .px(px(8.))
+        .gap(px(8.))
+        .rounded(px(7.))
         .items_center()
+        .flex_shrink_0()
         .cursor_pointer()
         .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
         .child(box_div)
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(12.))
                 .line_height(relative(1.))
                 .text_color(c(if checked {
                     theme::INK_2
@@ -1729,36 +2420,70 @@ fn check_chip(
         )
         .on_click(cx.listener(move |this, _, _, cx| match kind {
             0 => this.toggle_check_secrets(cx),
-            _ => this.toggle_pull_rebase(cx),
+            1 => this.toggle_pull_rebase(cx),
+            _ => this.toggle_auto_stage_ai(cx),
         }))
 }
 
-fn commit_box(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
-    let staged_count = app.git.status.staged.len();
-    let unstaged_count = app.git.status.unstaged.len();
-    let changed_count = app.git.status.changed_count();
-    let branch = app
+/// 一个仓库的提交框：提交信息、主按钮（提交 / 同步）、▼ 菜单、结果提示。
+fn commit_box(
+    app: &mut App,
+    window: &mut Window,
+    cx: &mut Context<App>,
+    rel: &str,
+    status: &GitStatus,
+    next_id: &mut usize,
+) -> AnyElement {
+    let box_id = *next_id;
+    *next_id += 1;
+    let message_input = app
         .git
-        .status
+        .repo_ui
+        .get(rel)
+        .map(|ui| ui.message.clone())
+        .expect("repo ui ensured by changes_list");
+    let message_text = message_input.read(cx).value().to_string();
+    let message_ai = app
+        .git
+        .repo_ui
+        .get(rel)
+        .map(|ui| ui.message_ai)
+        .unwrap_or(false);
+    // 正在向模型要提交信息：按钮显示「生成中…」并置灰，挡住重复点击。
+    let message_pending = app
+        .git
+        .repo_ui
+        .get(rel)
+        .map(|ui| ui.message_pending)
+        .unwrap_or(false);
+    let auto_stage = app
+        .git
+        .repo_ui
+        .get(rel)
+        .map(|ui| ui.auto_stage)
+        .unwrap_or(true);
+    let last_result = app.git.repo_ui.get(rel).and_then(|ui| ui.result.clone());
+    let secret_blocked = app.git.repo_ui.get(rel).and_then(|ui| ui.secret_blocked);
+
+    let staged_count = status.staged.len();
+    let unstaged_count = status.unstaged.len();
+    let changed_count = status.changed_count();
+    let branch = status
         .branch
         .clone()
         .unwrap_or_else(|| app.prefs.default_branch.clone());
-    let upstream_target = app
-        .git
-        .status
+    let upstream_target = status
         .upstream
         .clone()
         .unwrap_or_else(|| format!("origin/{branch}"));
-    let message_ai = app.git.message_ai;
-    let message_len = app.git.message_text.chars().count();
-    let auto_stage = app.git.auto_stage;
-    let check_secrets = app.prefs.check_secrets;
-    let pull_rebase = app.prefs.pull_rebase;
-    let ahead = app.git.status.ahead;
-    let last_result = app.git.last_result.clone();
-    let secret_blocked = app.git.secret_blocked;
-    // 当前对话的影分支（一条对话一份改动记录）：没有就是 `None`，整行不画。
-    let conv_branch = app.conv_branch_info();
+    let ahead = status.ahead;
+    let message_len = message_text.chars().count();
+    // 当前对话的影分支（一条对话一份改动记录）：只挂在当前仓库那一块上。
+    let conv_branch = if app.git_repo_key() == rel {
+        app.conv_branch_info()
+    } else {
+        None
+    };
 
     // Files that would actually end up in the commit: the hand-picked
     // selection, or — while no checkbox was touched — the whole worktree.
@@ -1769,10 +2494,31 @@ fn commit_box(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
     } else {
         0
     };
-    let push_ahead = ahead + if files_in_commit > 0 { 1 } else { 0 };
+    // 主按钮只有一个：有改动要提交就是「提交」（提交信息为空时置灰）；改动已经提交
+    // 完、还有没推送的提交就是「同步更改 N 个 ↑」；两样都没有就只是「同步」。
+    let commit_ready = !message_text.trim().is_empty();
+    let (primary_label, primary_enabled, primary_sync) = if files_in_commit > 0 {
+        (
+            crate::ui::i18n::tr("提交", "Commit").to_string(),
+            commit_ready,
+            false,
+        )
+    } else if ahead > 0 {
+        (
+            crate::trf!("同步更改 {ahead} 个 ↑", "Sync {ahead} changes ↑"),
+            true,
+            true,
+        )
+    } else {
+        (
+            crate::ui::i18n::tr("同步", "Sync").to_string(),
+            true,
+            true,
+        )
+    };
 
     let header = h_flex()
-        .h(px(30.))
+        .h(px(28.))
         .w_full()
         .px(px(12.))
         .gap(px(6.))
@@ -1784,11 +2530,6 @@ fn commit_box(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
             theme::INK_2,
             ui::ui_medium(),
         ))
-        .child(ui::pill(
-            crate::trf!("{changed_count} 个文件", "{changed_count} files"),
-            theme::GREEN_50,
-            theme::GREEN_INK,
-        ))
         .child(div().flex_1())
         .child(ui::mono(
             format!("{branch} → {upstream_target}"),
@@ -1796,13 +2537,22 @@ fn commit_box(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
             theme::INK_4,
         ));
 
+    // 生成按钮只在有改动时可用：面板不自动生成提交信息，点它才向模型要一条；
+    // 请求在路上时显示「生成中…」并点不动。
+    let can_generate = changed_count > 0 && !message_pending;
+    let rel_for_regen = rel.to_string();
+    let rel_for_primary = rel.to_string();
+    let rel_for_force = rel.to_string();
+    let ok_copy_key = SharedString::from(format!("git-result-ok-copy-{box_id}"));
+    let err_copy_key = SharedString::from(format!("git-result-err-copy-{box_id}"));
+
     let mut body = v_flex()
         .w_full()
         .px(px(12.))
         .pb(px(9.))
         .gap(px(7.))
         .child(ui::textarea_box(
-            &app.git.message,
+            &message_input,
             "commit-message",
             64.,
             theme::SURFACE,
@@ -1829,15 +2579,28 @@ fn commit_box(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
                 .child(div().flex_1())
                 .child(
                     div()
-                        .id("commit-regenerate")
-                        .cursor_pointer()
+                        .id(("commit-regenerate", box_id))
                         .text_size(px(10.5))
-                        .text_color(c(theme::BRAND_600))
-                        .hover(|s| s.text_color(c(theme::BRAND)))
-                        .child(crate::ui::i18n::tr("重新生成", "Regenerate"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.regenerate_commit_message(window, cx);
-                        })),
+                        .when(can_generate, |s| {
+                            s.cursor_pointer()
+                                .text_color(c(theme::BRAND_600))
+                                .hover(|s| s.text_color(c(theme::BRAND)))
+                        })
+                        // 没有改动：没东西可生成，按钮置灰。
+                        .when(!can_generate, |s| s.text_color(c(theme::INK_4)))
+                        .child(if message_pending {
+                            crate::ui::i18n::tr("生成中…", "Drafting…")
+                        } else if message_text.trim().is_empty() {
+                            crate::ui::i18n::tr("AI 生成", "AI draft")
+                        } else {
+                            crate::ui::i18n::tr("重新生成", "Regenerate")
+                        })
+                        .when(can_generate, |s| {
+                            s.on_click(cx.listener(move |this, _, window, cx| {
+                                this.git_focus_repo(&rel_for_regen);
+                                this.regenerate_commit_message(window, cx);
+                            }))
+                        }),
                 ),
         )
         .child(
@@ -1846,58 +2609,58 @@ fn commit_box(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
                 .gap(px(6.))
                 .child(
                     h_flex()
-                        .id("commit-push")
+                        .id(("commit-primary", box_id))
                         .flex_1()
                         .h(px(30.))
                         .rounded(px(7.))
-                        .bg(c(theme::BRAND))
-                        .hover(|s| s.bg(c(theme::BRAND_600)))
-                        .cursor_pointer()
                         .items_center()
                         .justify_center()
                         .gap(px(5.))
                         .text_size(px(12.))
                         .font_weight(ui::ui_semibold())
-                        .text_color(c(theme::SURFACE))
-                        .child(ui::icon(IconName::GitMerge, 12., theme::SURFACE))
-                        .child(crate::ui::i18n::tr("提交并推送", "Commit & push"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.git_commit(true, window, cx);
-                        })),
+                        .when(primary_enabled, |s| {
+                            s.bg(c(theme::BRAND))
+                                .text_color(c(theme::SURFACE))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c(theme::BRAND_600)))
+                        })
+                        // 提交信息为空：按钮置灰，点不动。
+                        .when(!primary_enabled, |s| {
+                            s.bg(c(theme::LINE)).text_color(c(theme::INK_4))
+                        })
+                        .child(ui::icon(
+                            if primary_sync {
+                                IconName::RefreshCw
+                            } else {
+                                IconName::GitMerge
+                            },
+                            12.,
+                            if primary_enabled {
+                                theme::SURFACE
+                            } else {
+                                theme::INK_4
+                            },
+                        ))
+                        .child(primary_label)
+                        .when(primary_enabled, |s| {
+                            s.on_click(cx.listener(move |this, _, window, cx| {
+                                this.git_menu_open = None;
+                                this.git_focus_repo(&rel_for_primary);
+                                if primary_sync {
+                                    this.git_sync(window, cx);
+                                } else {
+                                    this.git_commit(false, window, cx);
+                                }
+                            }))
+                        }),
                 )
-                .child(
-                    ui::btn_outline("commit-only", crate::ui::i18n::tr("仅提交", "Commit only"))
-                        .h(px(30.))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.git_commit(false, window, cx);
-                        })),
-                ),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .gap(px(2.))
-                .items_center()
-                .child(check_chip(
-                    "commit-check-secrets",
-                    check_secrets,
-                    crate::ui::i18n::tr("提交前检查敏感信息", "Check secrets").to_string(),
-                    cx,
-                    0,
-                ))
-                .child(check_chip(
-                    "commit-check-rebase",
-                    pull_rebase,
-                    crate::ui::i18n::tr("推送前变基", "Rebase before push").to_string(),
-                    cx,
-                    1,
-                )),
+                .child(commit_menu_button(app, rel, box_id, cx)),
         )
         .child(div().w_full().child(ui::t(
             if files_in_commit > 0 {
                 crate::trf!(
-                    "本次提交包含 {files_in_commit} 个文件 · 将推送 {push_ahead} 个新提交",
-                    "This commit includes {files_in_commit} files · {push_ahead} commits will be pushed"
+                    "本次提交包含 {files_in_commit} 个文件",
+                    "This commit includes {files_in_commit} files"
                 )
             } else {
                 crate::ui::i18n::tr(
@@ -1945,7 +2708,7 @@ fn commit_box(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
                         .child(msg.clone()),
                 )
                 .child(crate::chat::live::feedback_copy_chip(
-                    "git-result-ok-copy",
+                    ok_copy_key,
                     msg.clone(),
                     cx,
                 )),
@@ -1966,7 +2729,7 @@ fn commit_box(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
                 if let Some(push) = secret_blocked {
                     text = text.child(
                         div()
-                            .id("commit-force")
+                            .id(("commit-force", box_id))
                             .cursor_pointer()
                             .text_size(px(10.5))
                             .font_weight(ui::ui_medium())
@@ -1977,6 +2740,7 @@ fn commit_box(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
                                 "Commit anyway (skip the secret check)",
                             ))
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                this.git_focus_repo(&rel_for_force);
                                 this.git_commit_with(push, false, window, cx);
                             })),
                     );
@@ -1991,7 +2755,7 @@ fn commit_box(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
                     .child(ui::icon(IconName::CircleAlert, 12., theme::RED_INK))
                     .child(text)
                     .child(crate::chat::live::feedback_copy_chip(
-                        "git-result-err-copy",
+                        err_copy_key,
                         msg.clone(),
                         cx,
                     ))
@@ -2073,4 +2837,67 @@ fn conv_branch_row(summary: String, has_tip: bool, cx: &mut Context<App>) -> Any
             );
     }
     row.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{chat_snippet, read_menu_file_content};
+    use crate::workspace::target::WorkspaceTarget;
+
+    /// 引用块就是「一行路径 + 带语言名的代码围栏」，这样贴进输入框后模型能看出
+    /// 这段来自哪个文件；末尾多余的空行不跟着进去。
+    #[test]
+    fn chat_snippet_wraps_text_under_its_path() {
+        let block = chat_snippet("src/app/chat.rs", "rust", "let a = 1;\nlet b = 2;\n\n");
+        assert_eq!(
+            block,
+            "src/app/chat.rs\n```rust\nlet a = 1;\nlet b = 2;\n```\n"
+        );
+    }
+
+    /// 内容里本来就有 ``` 时换更长的围栏：否则代码块会被这段内容提前闭合，
+    /// 后面的文字掉到块外面去。
+    #[test]
+    fn chat_snippet_widens_the_fence_when_the_text_contains_one() {
+        let block = chat_snippet("docs/note.md", "markdown", "```js\nx\n```");
+        assert_eq!(
+            block,
+            "docs/note.md\n````markdown\n```js\nx\n```\n````\n"
+        );
+
+        let deeper = chat_snippet("docs/note.md", "markdown", "````\nx\n````");
+        assert!(deeper.starts_with("docs/note.md\n`````markdown\n"));
+        assert!(deeper.ends_with("\n`````\n"));
+    }
+
+    /// 语言名认不出来（`language_for_path` 给的是 `text`，也可能传空）时围栏照样
+    /// 合得上，不会少一行或多一个空语言名。
+    #[test]
+    fn chat_snippet_without_a_language_keeps_the_fence_on_its_own_line() {
+        assert_eq!(
+            chat_snippet("bin/tool", "", "hi"),
+            "bin/tool\n```\nhi\n```\n"
+        );
+    }
+
+    /// 右键菜单的「复制内容」「添加到对话」读的就是工作区里的那个文本文件：目录、
+    /// 不存在、二进制都读不出东西，那两项菜单跟着置灰。
+    #[test]
+    fn menu_file_content_reads_only_text_files() {
+        let root = std::env::temp_dir().join(format!("aiapp-menu-content-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("logo.bin"), [0u8, 1, 2, 3]).unwrap();
+
+        let target = WorkspaceTarget::local(&root);
+        assert_eq!(
+            read_menu_file_content(&target, "src/main.rs").as_deref(),
+            Some("fn main() {}\n")
+        );
+        assert_eq!(read_menu_file_content(&target, "src"), None);
+        assert_eq!(read_menu_file_content(&target, "src/missing.rs"), None);
+        assert_eq!(read_menu_file_content(&target, "logo.bin"), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -43,6 +43,26 @@ fn artifacts_scan_is_recursive_so_repository_sub_folders_stay_reachable() {
 }
 
 #[test]
+fn a_temp_workspace_chat_gets_file_tools_but_no_project_level_tools() {
+    use super::temp_workspace_tool_whitelist;
+    use crate::chat::{ChatMode, PermissionMode};
+
+    let tools = temp_workspace_tool_whitelist(PermissionMode::AutoEdit, ChatMode::Edit);
+    // 临时文件夹里的活要能干：读文件 / 写文件的工具照常给。
+    assert!(tools.iter().any(|name| name == "read_file"));
+    assert!(tools.iter().any(|name| name == "write_file"));
+    // 问答类工具还在。
+    assert!(tools.iter().any(|name| name == crate::agent::CONFIRMATION_TOOL));
+    // 两个落在项目上的工具拿掉：临时工作区不是项目，结果用户无处可看。
+    assert!(!tools
+        .iter()
+        .any(|name| name == crate::agent::items::ITEMS_TOOL));
+    assert!(!tools
+        .iter()
+        .any(|name| name == crate::agent::capture::CAPTURE_TOOL));
+}
+
+#[test]
 fn ai_team_mode_forces_team_collaboration_on() {
     use super::team_collab_effective;
     use crate::core::prefs::UiMode;
@@ -150,7 +170,7 @@ fn live_timeline_keeps_pre_tool_text_above_the_running_tool() {
     use crate::agent::Progress;
 
     let mut turn = LiveTurn::default();
-    apply_live_progress(&mut turn, &Progress::CallingModel { round: 1 });
+    apply_live_progress(&mut turn, &Progress::CallingModel { round: 1, model: "deepseek-chat".into() });
     apply_live_progress(
         &mut turn,
         &Progress::ReasoningDelta {
@@ -205,7 +225,7 @@ fn live_timeline_keeps_pre_tool_text_above_the_running_tool() {
     assert_eq!(turn.output.current_traces.len(), 2);
 
     // The next model round streams its answer below the tools.
-    apply_live_progress(&mut turn, &Progress::CallingModel { round: 2 });
+    apply_live_progress(&mut turn, &Progress::CallingModel { round: 2, model: "deepseek-chat".into() });
     apply_live_progress(
         &mut turn,
         &Progress::ContentDelta {
@@ -232,7 +252,10 @@ fn status_line_carries_the_employee_that_is_speaking() {
 
     let speaker = "前端工程师 · 前端实现";
     let other = "产品经理 · 需求分析";
-    let calling = |round: usize| Progress::CallingModel { round };
+    let calling = |round: usize| Progress::CallingModel {
+        round,
+        model: "deepseek-chat".into(),
+    };
 
     // 普通对话（没有 Speaking）：状态行还是原来那句，不带任何前缀。
     let mut plain = LiveTurn::default();
@@ -313,6 +336,55 @@ fn status_line_carries_the_employee_that_is_speaking() {
     assert_eq!(snapshot.speaker_id.as_deref(), Some("pm"));
 }
 
+/// 状态行要说清楚当前用的是哪个模型：「正在调用模型（第 18 轮 · deepseek-chat）…」，
+/// 员工发言时模型名跟着挂在发言人名下，不被前缀吃掉；模型名未知时才退回只报轮次。
+#[test]
+fn calling_model_status_names_the_model_in_use() {
+    use super::{apply_live_progress, LiveTurn};
+    use crate::agent::Progress;
+
+    let mut turn = LiveTurn::default();
+    apply_live_progress(
+        &mut turn,
+        &Progress::CallingModel {
+            round: 18,
+            model: "deepseek-chat".into(),
+        },
+    );
+    assert_eq!(turn.status, "正在调用模型（第 18 轮 · deepseek-chat）…");
+
+    // 带发言人时名字与模型名都在同一句状态行里。
+    apply_live_progress(
+        &mut turn,
+        &Progress::Speaking {
+            id: "fe".into(),
+            name: "前端工程师 · 前端实现".into(),
+            detail: String::new(),
+        },
+    );
+    apply_live_progress(
+        &mut turn,
+        &Progress::CallingModel {
+            round: 2,
+            model: "gpt-5-codex".into(),
+        },
+    );
+    assert_eq!(
+        turn.status,
+        "前端工程师 · 前端实现 正在调用模型（第 2 轮 · gpt-5-codex）…"
+    );
+
+    // 模型名未知（空串 / 只有空白）：回到原来那句，只报轮次。
+    apply_live_progress(
+        &mut turn,
+        &Progress::CallingModel {
+            round: 3,
+            model: "  ".into(),
+        },
+    );
+    assert_eq!(turn.status, "前端工程师 · 前端实现 正在调用模型（第 3 轮）…");
+}
+
 /// 状态行不重复署同一位：协作成员的卡片状态本身已经点了名（「正在执行 前端工程师
 /// · 前端实现：…」），组长接手后同一句话不再前缀一遍；没有发言人时原样返回。
 #[test]
@@ -320,7 +392,7 @@ fn status_line_does_not_repeat_the_speaker_name() {
     use super::with_speaker;
 
     let speaker = "前端工程师 · 前端实现";
-    let calling = "正在调用模型（第 18 轮）…".to_string();
+    let calling = "正在调用模型（第 18 轮 · deepseek-chat）…".to_string();
     assert_eq!(
         with_speaker(Some(speaker), calling.clone()),
         format!("{speaker} {calling}")
@@ -442,7 +514,7 @@ fn running_command_status_carries_the_command_and_heartbeat() {
     use crate::agent::Progress;
 
     let mut turn = LiveTurn::default();
-    apply_live_progress(&mut turn, &Progress::CallingModel { round: 1 });
+    apply_live_progress(&mut turn, &Progress::CallingModel { round: 1, model: "deepseek-chat".into() });
     apply_live_progress(
         &mut turn,
         &Progress::RunningTool {
@@ -532,7 +604,7 @@ fn verification_command_status_names_its_category_and_the_wait() {
     use crate::agent::Progress;
 
     let mut turn = LiveTurn::default();
-    apply_live_progress(&mut turn, &Progress::CallingModel { round: 1 });
+    apply_live_progress(&mut turn, &Progress::CallingModel { round: 1, model: "deepseek-chat".into() });
     apply_live_progress(
         &mut turn,
         &Progress::RunningTool {
@@ -1803,4 +1875,355 @@ fn builtin_agent_is_the_assistant_and_has_no_id() {
     // 可勾选的工具名单里每一项都是非空的名字 + 说明。
     assert!(AGENT_TOOLS.iter().all(|(name, desc)| !name.is_empty() && !desc.is_empty()));
     assert!(AGENT_TOOLS.iter().any(|(name, _)| *name == "run_command"));
+}
+
+#[test]
+fn window_origin_restores_inside_the_screen_and_pulls_offscreen_positions_back() {
+    use super::clamp_window_origin;
+    use gpui_kit::{point, px, size, Bounds};
+
+    let screen = Bounds {
+        origin: point(px(0.), px(0.)),
+        size: size(px(1440.), px(900.)),
+    };
+    let window_size = (1320., 860.);
+
+    // 记下的位置在屏幕里：原样还原。
+    assert_eq!(
+        clamp_window_origin((60., 40.), window_size, Some(screen)),
+        (60., 40.)
+    );
+    // 记在右边 / 下边（换了小屏或拔掉外接屏）：拉回到窗口能完整放下的位置。
+    assert_eq!(
+        clamp_window_origin((2400., 1200.), window_size, Some(screen)),
+        (1440. - 1320., 900. - 860.)
+    );
+    // 记在左边的（外接屏在主屏左侧）：同样拉回来，且不跑到屏幕上方。
+    assert_eq!(
+        clamp_window_origin((-1200., -80.), window_size, Some(screen)),
+        (0., 0.)
+    );
+    // 屏幕比窗口还窄（尺寸那边漏了收）：至少落在屏幕左上角，不往右溢出。
+    assert_eq!(
+        clamp_window_origin((70., 50.), (1800., 1065.), Some(screen)),
+        (0., 0.)
+    );
+    // 平台没给屏幕信息：原样返回，不做兜底。
+    assert_eq!(
+        clamp_window_origin((2400., 1200.), window_size, None),
+        (2400., 1200.)
+    );
+}
+
+#[test]
+fn window_bounds_shrink_into_the_screen_after_a_maximized_quit() {
+    use super::clamp_window_bounds;
+    use gpui_kit::{point, px, size, Bounds};
+
+    // macOS 上 1800×1169 的屏（菜单栏 37、底部程序坞 67）：可见区域 1800×1065。
+    let screen = Bounds {
+        origin: point(px(0.), px(37.)),
+        size: size(px(1800.), px(1065.)),
+    };
+
+    // 报的正是这个情形：上次退出时窗口占满整屏（记下的尺寸＝可见区域），位置没记过
+    // （默认 70,50）。开出来不能往右下溢出，而是刚好铺满可见区域。
+    assert_eq!(
+        clamp_window_bounds((70., 50.), (1800., 1065.), Some(screen)),
+        ((0., 37.), (1800., 1065.))
+    );
+    // 记下的尺寸比屏幕还大（换了小屏 / 拔掉外接屏）：尺寸也收到屏幕那么大。
+    assert_eq!(
+        clamp_window_bounds((70., 50.), (2560., 1440.), Some(screen)),
+        ((0., 37.), (1800., 1065.))
+    );
+    // 正常状态（位置与尺寸都在屏幕里）：原样还原。
+    assert_eq!(
+        clamp_window_bounds((120., 90.), (1320., 860.), Some(screen)),
+        ((120., 90.), (1320., 860.))
+    );
+    // 平台没给屏幕信息：原样返回，不做兜底。
+    assert_eq!(
+        clamp_window_bounds((70., 50.), (1800., 1065.), None),
+        ((70., 50.), (1800., 1065.))
+    );
+}
+
+#[test]
+fn a_window_filling_the_visible_screen_counts_as_maximized() {
+    use super::fills_visible_screen;
+    use gpui_kit::{point, px, size, Bounds};
+
+    let visible = Bounds {
+        origin: point(px(0.), px(37.)),
+        size: size(px(1800.), px(1065.)),
+    };
+    // 缩放到整屏：算最大化。
+    assert!(fills_visible_screen(
+        Bounds {
+            origin: point(px(0.), px(37.)),
+            size: size(px(1800.), px(1065.)),
+        },
+        Some(visible)
+    ));
+    // 动画收尾差一两个像素：仍然按最大化算。
+    assert!(fills_visible_screen(
+        Bounds {
+            origin: point(px(0.), px(37.)),
+            size: size(px(1799.), px(1064.)),
+        },
+        Some(visible)
+    ));
+    // 只是宽度碰巧一样（高度还有富余）：不算最大化。
+    assert!(!fills_visible_screen(
+        Bounds {
+            origin: point(px(0.), px(37.)),
+            size: size(px(1800.), px(860.)),
+        },
+        Some(visible)
+    ));
+    // 平台没给屏幕信息：不猜。
+    assert!(!fills_visible_screen(
+        Bounds {
+            origin: point(px(0.), px(37.)),
+            size: size(px(1800.), px(1065.)),
+        },
+        None
+    ));
+}
+
+#[test]
+fn permission_choice_labels_round_trip_and_old_answers_still_parse() {
+    use super::{
+        PermissionChoice, PermissionScope, ALLOW_CHAT, ALLOW_FOREVER, ALLOW_ONCE, DENY_CHAT,
+        DENY_FOREVER, DENY_ONCE,
+    };
+    use crate::ui::i18n::tr;
+
+    let choices = [
+        ALLOW_ONCE,
+        ALLOW_CHAT,
+        ALLOW_FOREVER,
+        DENY_ONCE,
+        DENY_CHAT,
+        DENY_FOREVER,
+    ];
+    for choice in choices {
+        assert_eq!(PermissionChoice::from_label(&choice.label()), Some(choice));
+    }
+
+    // 旧卡片上的「允许 / 拒绝」两个按钮只当「本次」，不做范围上的改动。
+    assert_eq!(
+        PermissionChoice::from_label(tr("允许修改", "Allow changes")),
+        Some(ALLOW_ONCE)
+    );
+    assert_eq!(
+        PermissionChoice::from_label(tr("允许执行", "Run")),
+        Some(ALLOW_ONCE)
+    );
+    assert_eq!(
+        PermissionChoice::from_label(tr("拒绝修改", "Deny changes")),
+        Some(DENY_ONCE)
+    );
+    assert_eq!(
+        PermissionChoice::from_label(tr("拒绝执行", "Deny")),
+        Some(DENY_ONCE)
+    );
+
+    // 自定义输入不是选择，仍然当拒绝并把它当说明带给模型。
+    assert_eq!(PermissionChoice::from_label("换一条命令试试"), None);
+
+    // 六个文案两两不同，允许 / 拒绝与范围各自对得上。
+    let mut labels: Vec<String> = choices.iter().map(|choice| choice.label()).collect();
+    labels.sort();
+    labels.dedup();
+    assert_eq!(labels.len(), choices.len());
+    assert!(ALLOW_CHAT.allow && ALLOW_FOREVER.allow && !DENY_CHAT.allow);
+    assert_eq!(ALLOW_CHAT.scope, PermissionScope::Chat);
+    assert_eq!(DENY_FOREVER.scope, PermissionScope::Always);
+    assert_eq!(DENY_ONCE.scope, PermissionScope::Once);
+}
+
+#[test]
+fn high_risk_deny_flags_default_to_off_for_old_data() {
+    use crate::chat::{ChatMode, Conversation, PermissionMode};
+    use crate::core::prefs::Prefs;
+
+    // 老对话 / 老配置里没有这两个字段，读进来必须是「没拒绝过」。
+    let conv: Conversation = serde_json::from_str(
+        r#"{"id":"c1","title":"旧对话","permission":"auto_edit","mode":"edit","messages":[]}"#,
+    )
+    .expect("old conversation should still parse");
+    assert!(!conv.deny_high_risk);
+
+    let prefs: Prefs = serde_json::from_str("{}").expect("old prefs should still parse");
+    assert!(!prefs.deny_high_risk_commands);
+
+    let mut conv = Conversation::new(
+        "c2",
+        "新对话",
+        PermissionMode::AutoEdit,
+        ChatMode::Edit,
+        Vec::new(),
+        0,
+    );
+    conv.deny_high_risk = true;
+    let saved = serde_json::to_string(&conv).expect("conversation should serialize");
+    let back: Conversation =
+        serde_json::from_str(&saved).expect("conversation should round trip");
+    assert!(back.deny_high_risk);
+}
+
+/// 上下文统计：只有主循环的请求（round ≥ 1）代表这条对话的上下文，摘要压缩调用与
+/// 团队成员的用量不能盖掉它；用量事件带的 `calls` 才是真正发出去的调用次数。
+#[test]
+fn live_timeline_pairs_the_main_request_with_the_context_footprint() {
+    use super::{apply_live_progress, LiveTurn};
+    use crate::agent::Progress;
+    use crate::chat::ContextBreakdown;
+    use crate::model::api::Usage;
+
+    let mut turn = LiveTurn::default();
+    let sent = ContextBreakdown {
+        system: 100,
+        tools: 200,
+        history: 300,
+        tool_results: 0,
+        other: 0,
+    };
+    let full = ContextBreakdown {
+        system: 100,
+        tools: 200,
+        history: 300,
+        tool_results: 400,
+        other: 0,
+    };
+    // 这一轮请求被压缩掉了 500 token 的历史（每轮先压缩，再报请求估算）。
+    apply_live_progress(
+        &mut turn,
+        &Progress::ContextCompacted {
+            summarized: 4,
+            dropped: 0,
+            removed_tokens: 500,
+        },
+    );
+    apply_live_progress(
+        &mut turn,
+        &Progress::ContextEstimate {
+            total: 600,
+            breakdown: sent,
+            full_total: 1_500,
+            full_breakdown: full,
+        },
+    );
+    // 完整请求 = 本轮报的完整请求 + 被压缩掉的部分；它才是这条对话的真实体积。
+    let footprint = turn.context.expect("footprint");
+    assert_eq!(footprint.sent.total, 600);
+    assert_eq!(footprint.full.total, 2_000);
+    assert_eq!(footprint.full.breakdown.tool_results, 400);
+    assert_eq!(footprint.full.breakdown.history, 800);
+    assert_eq!(footprint.compacted, 500);
+
+    // 服务器的真实数字：发出去的请求是 700 token，我们估的是 600。
+    apply_live_progress(
+        &mut turn,
+        &Progress::ModelUsage {
+            round: 1,
+            usage: Usage {
+                prompt_tokens: 700,
+                completion_tokens: 20,
+                total_tokens: 720,
+                cached_tokens: 350,
+                reasoning_tokens: 0,
+            },
+            calls: 1,
+        },
+    );
+    assert_eq!(turn.paired_prompt, 700);
+    assert_eq!(turn.paired_sent, 600);
+    assert_eq!(turn.paired_full, 2_000);
+    assert_eq!(turn.last_usage.prompt_tokens, 700);
+    assert_eq!(turn.model_calls, 1);
+
+    // 摘要压缩调用（round 0）与协作成员（round 0）都是辅助调用：算进累计用量与
+    // 调用次数，但不能当作这条对话的上下文占用，也不能按 1 次调用计数。
+    apply_live_progress(
+        &mut turn,
+        &Progress::ModelUsage {
+            round: 0,
+            usage: Usage {
+                prompt_tokens: 40,
+                completion_tokens: 10,
+                total_tokens: 50,
+                cached_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            calls: 1,
+        },
+    );
+    apply_live_progress(
+        &mut turn,
+        &Progress::ModelUsage {
+            round: 0,
+            usage: Usage {
+                prompt_tokens: 3_000,
+                completion_tokens: 600,
+                total_tokens: 3_600,
+                cached_tokens: 2_000,
+                reasoning_tokens: 0,
+            },
+            calls: 3,
+        },
+    );
+    assert_eq!(turn.last_usage.prompt_tokens, 700);
+    assert_eq!(turn.paired_prompt, 700);
+    assert_eq!(turn.model_calls, 5);
+    assert_eq!(turn.usage.prompt_tokens, 3_740);
+}
+
+/// 外部 CLI 报回来的用量（codex 的 turn.completed）：累计值进累计统计，摊出来的
+/// 「一次请求」用量当这条对话的上下文占用，一次请求的输入 / 缓存 / 输出也都记下来。
+#[test]
+fn cli_usage_records_totals_and_the_per_request_context_size() {
+    use super::{apply_live_progress, LiveTurn};
+    use crate::agent::Progress;
+    use crate::model::api::Usage;
+
+    let mut turn = LiveTurn::default();
+    apply_live_progress(
+        &mut turn,
+        &Progress::CliUsage {
+            total: Usage {
+                prompt_tokens: 33_714,
+                completion_tokens: 226,
+                total_tokens: 33_940,
+                cached_tokens: 33_280,
+                reasoning_tokens: 145,
+            },
+            last: Usage {
+                prompt_tokens: 16_857,
+                completion_tokens: 113,
+                total_tokens: 16_970,
+                cached_tokens: 16_640,
+                reasoning_tokens: 72,
+            },
+            calls: 2,
+        },
+    );
+    // 累计统计用 turn.completed 的原数，不摊。
+    assert_eq!(turn.usage.prompt_tokens, 33_714);
+    assert_eq!(turn.usage.completion_tokens, 226);
+    assert_eq!(turn.usage.cached_tokens, 33_280);
+    assert_eq!(turn.model_calls, 2);
+    // 「最近一次请求」是摊出来的那次：上下文占用与缓存命中率都按它算。
+    assert_eq!(turn.last_usage.prompt_tokens, 16_857);
+    assert_eq!(turn.last_usage.cached_tokens, 16_640);
+    assert_eq!(turn.last_usage.completion_tokens, 113);
+    assert_eq!(turn.last_usage.reasoning_tokens, 72);
+
+    // 一条没报用量的 CLI（没带 --json / 别的 CLI）：什么都不记。
+    let mut quiet = LiveTurn::default();
+    apply_live_progress(&mut quiet, &Progress::ToolOutput { text: "hi\n".to_string() });
+    assert!(quiet.last_usage.is_zero());
+    assert_eq!(quiet.model_calls, 0);
 }

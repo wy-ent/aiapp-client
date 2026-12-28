@@ -9,9 +9,12 @@
 //! * `chat`：会话与消息输入：列表、草稿、搜索、删除
 //! * `confirm`：待批准写操作与需求确认
 //! * `connectors`：连接器（外部服务）：去连接、连接 / 断开的动作
+//! * `files`：打开文件：菜单 / 拖放 / 命令行 / 最近打开
 //! * `git`：Git 与 AI 补丁
+//! * `inspector`：dev 模式下拾取 aiapp 自己的界面元素（GPUI 侧，⌘⌥I）
 //! * `items`：项目需求与待办（项目详情 tab、对话里勾选、AI 记入条目的记账与撤销）
 //! * `lsp`：语言服务（LSP）：起停、文档同步、诊断上屏与一键安装
+//! * `menu`：菜单栏（文件 / 编辑 / 视图 / 窗口 / 帮助）与菜单动作
 //! * `models`：模型配置与凭据
 //! * `preview`：预览服务与内置浏览器面板
 //! * `project`：项目详情页与项目级动作
@@ -30,9 +33,12 @@ mod capture;
 mod chat;
 mod confirm;
 mod connectors;
+mod files;
 mod git;
+mod inspector;
 mod items;
 mod lsp;
+mod menu;
 mod models;
 mod preview;
 mod project;
@@ -54,9 +60,12 @@ pub(crate) use self::capture::*;
 pub(crate) use self::chat::*;
 pub(crate) use self::confirm::*;
 pub(crate) use self::connectors::*;
+pub(crate) use self::files::*;
 pub(crate) use self::git::*;
+pub(crate) use self::inspector::*;
 pub(crate) use self::items::*;
 pub(crate) use self::lsp::*;
+pub(crate) use self::menu::*;
 pub(crate) use self::models::*;
 pub(crate) use self::preview::*;
 pub(crate) use self::project::*;

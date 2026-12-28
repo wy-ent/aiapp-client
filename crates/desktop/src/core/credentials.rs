@@ -478,6 +478,18 @@ pub fn write_ssh_password(host_name: &str, password: &str) -> Result<(), String>
     }
 }
 
+/// Drop the saved password of an SSH host (after the host was renamed or
+/// deleted, the entry under the old name is stale). Nothing stored is not an
+/// error.
+pub fn delete_ssh_password(host_name: &str) -> Result<(), String> {
+    let account = ssh_keychain_account(host_name);
+    let url = ssh_credential_url(host_name);
+    match backend() {
+        Backend::Keychain => keychain::delete(&account),
+        Backend::LocalFile => local_file_delete(&url),
+    }
+}
+
 /// One model whose secret must be resolved at startup: the stable id plus any
 /// legacy plaintext key still sitting in `prefs.json`.
 pub struct ModelSecretTask {

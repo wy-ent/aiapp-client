@@ -13,11 +13,11 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::shell::{set_input, set_textarea};
-use super::state::App;
+use super::state::{App, CliModelsState};
 use crate::agent::cli;
 use crate::chat;
 use crate::chat::PermissionMode;
-use crate::core::prefs::{self, AgentKind, AgentProfile, CliConfig};
+use crate::core::prefs::{self, AgentKind, AgentPreset, AgentProfile, CliConfig};
 
 /// 开发者设置里「智能体」那一项的导航下标（`views::settings::render` 的 `settings_selected`）。
 pub(crate) const SETTINGS_AGENTS: usize = 10;
@@ -34,6 +34,36 @@ pub(crate) const AGENT_TOOLS: [(&str, &str); 9] = [
     ("project_items", "记需求待办"),
     ("remember_project_capability", "沉淀能力"),
 ];
+
+/// 未绑定项目的对话能用的工具：只留问答类 —— 需求确认与执行计划。读写工作区文件、
+/// 跑命令、往项目里记需求 / 沉淀能力都要有一个项目（工作目录），未绑定时一律不给。
+fn unbound_tool_whitelist() -> Vec<String> {
+    [crate::agent::CONFIRMATION_TOOL, crate::agent::PLAN_TOOL]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+/// 只有临时工作区的对话能用的工具：默认工具集（按权限 / 模式生成）去掉落在**项目**
+/// 上的两个 —— `project_items`（需求与待办记在项目详情页里）与
+/// `remember_project_capability`（技能 / 规则 / 记忆写进项目根）。临时工作区不是项目，
+/// 这两个工具的结果用户无处可看。
+pub(crate) fn temp_workspace_tool_whitelist(
+    permission: PermissionMode,
+    mode: chat::ChatMode,
+) -> Vec<String> {
+    crate::agent::agent_tool_definitions(permission, mode)
+        .iter()
+        .filter_map(|tool| {
+            tool.pointer("/function/name")
+                .and_then(|name| name.as_str())
+                .map(str::to_string)
+        })
+        .filter(|name| {
+            name != crate::agent::items::ITEMS_TOOL && name != crate::agent::capture::CAPTURE_TOOL
+        })
+        .collect()
+}
 
 /// 内置的通用助手：不在 `prefs.agents` 里，永远存在，字段不可改。
 pub(crate) fn builtin_agent() -> AgentProfile {
@@ -79,14 +109,78 @@ impl App {
             .unwrap_or_else(builtin_agent)
     }
 
-    /// 这条对话的工具白名单：模型型档案显式列了工具时是 `Some(名单)`，否则 `None`
-    /// （默认工具集，按权限 / 模式生成）。
-    pub(crate) fn agent_allowed_tools(&self, conversation_id: &str) -> Option<Vec<String>> {
-        let agent = self.conversation_agent(conversation_id)?;
-        if agent.kind != AgentKind::Model || !agent.tools_explicit || agent.tools.is_empty() {
+    /// 这条对话在用的外部 CLI 智能体的可执行文件（内置模型 / 没填可执行文件 = `None`）：
+    /// 模型清单与模型开关都跟着它走。
+    pub(crate) fn active_cli_agent_program(&self) -> Option<String> {
+        let conversation_id = self.chat.active_conversation.clone()?;
+        let agent = self.effective_agent(&conversation_id);
+        if agent.kind != AgentKind::Cli {
             return None;
         }
-        Some(agent.tools.clone())
+        let program = agent.program().to_string();
+        (!program.is_empty()).then_some(program)
+    }
+
+    /// 这条对话的工具白名单：模型型档案显式列了工具时是 `Some(名单)`，否则 `None`
+    /// （默认工具集，按权限 / 模式生成）。
+    ///
+    /// 没有工作目录的对话（侧栏顶部「新对话」开出来、既没绑定项目也没临时选文件夹）
+    /// 只留问答类工具（需求确认 / 计划）：这条对话不该读写任何项目的文件、跑命令，
+    /// 也不该往某个项目里记东西（见 [`unbound_tool_whitelist`]）。
+    ///
+    /// 只有临时工作区的对话（有工作目录、但不属于任何项目）：文件与命令工具照常给，
+    /// 但项目级的两个工具（记需求待办、沉淀能力）拿掉 —— 它们落在项目上，而这个文件夹
+    /// 没有项目，写进去只会掉进侧栏看不到的未归属桶里。
+    pub(crate) fn agent_allowed_tools(&self, conversation_id: &str) -> Option<Vec<String>> {
+        let agent_allowed = self
+            .conversation_agent(conversation_id)
+            .filter(|agent| {
+                agent.kind == AgentKind::Model && agent.tools_explicit && !agent.tools.is_empty()
+            })
+            .map(|agent| agent.tools.clone());
+        if !self.conversation_has_workspace(conversation_id) {
+            return Some(match agent_allowed {
+                Some(list) => {
+                    let restricted: Vec<String> = list
+                        .into_iter()
+                        .filter(|name| unbound_tool_whitelist().contains(name))
+                        .collect();
+                    // 白名单是空名单时工具层会当成「默认工具集」（见
+                    // `agent::filter_tools`），所以交集为空时退回最基本的问答工具。
+                    if restricted.is_empty() {
+                        vec![crate::agent::CONFIRMATION_TOOL.to_string()]
+                    } else {
+                        restricted
+                    }
+                }
+                None => unbound_tool_whitelist(),
+            });
+        }
+        if self.chat.conversation_is_unbound(conversation_id) {
+            // 临时工作区：默认工具集去掉两个项目级工具。名单从默认工具集本身取，
+            // 权限 / 模式怎么变都跟着走；档案显式列过工具就按档案再过滤一次。
+            let (permission, mode) = self
+                .chat
+                .conversation(conversation_id)
+                .map(|conv| (conv.permission, conv.mode))
+                .unwrap_or_default();
+            let defaults = temp_workspace_tool_whitelist(permission, mode);
+            return Some(match agent_allowed {
+                Some(list) => {
+                    let restricted: Vec<String> = list
+                        .into_iter()
+                        .filter(|name| defaults.contains(name))
+                        .collect();
+                    if restricted.is_empty() {
+                        defaults
+                    } else {
+                        restricted
+                    }
+                }
+                None => defaults,
+            });
+        }
+        agent_allowed
     }
 
     /// 切换这条对话的智能体（`""` / 空 = 内置的通用助手）：按对话存进
@@ -235,6 +329,7 @@ impl App {
     ) {
         self.settings_agent_status = None;
         self.settings_agent_testing = false;
+        self.settings_agent_notice = None;
         let profile = id
             .filter(|id| !id.trim().is_empty())
             .and_then(|id| self.prefs.agent(id).cloned());
@@ -264,7 +359,43 @@ impl App {
         self.settings_agent_new = true;
         self.settings_agent_status = None;
         self.settings_agent_testing = false;
+        self.settings_agent_notice = None;
         self.load_agent_editor(&profile, window, cx);
+        cx.notify();
+    }
+
+    /// 从「常用外部智能体」预设添加一个档案：直接把参数填好的 CLI 档案写进
+    /// `prefs.agents` 并落盘，然后选中它打开编辑器。已经有一份对得上的档案时不重复
+    /// 添加，直接选中它。
+    pub(crate) fn add_agent_from_preset(
+        &mut self,
+        preset: AgentPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = self
+            .prefs
+            .agents
+            .iter()
+            .find(|agent| preset.matches(agent))
+            .map(|agent| agent.id.clone())
+        {
+            self.select_agent_for_edit(Some(&existing), window, cx);
+            return;
+        }
+        let profile = preset.profile(self.prefs.fresh_agent_id());
+        self.prefs.upsert_agent(profile.clone());
+        let _ = prefs::save_prefs(&self.prefs);
+        self.settings_agent_selected = Some(profile.id.clone());
+        self.settings_agent_new = false;
+        self.settings_agent_status = None;
+        self.settings_agent_testing = false;
+        self.load_agent_editor(&profile, window, cx);
+        self.settings_agent_notice = Some(crate::ui::i18n::tr(
+            "已从预设添加，参数已填好；需要的话改完点保存",
+            "Added from the preset with the arguments filled in; save after tweaking",
+        )
+        .to_string());
         cx.notify();
     }
 
@@ -282,6 +413,7 @@ impl App {
         self.settings_agent_new = true;
         self.settings_agent_status = None;
         self.settings_agent_testing = false;
+        self.settings_agent_notice = None;
         self.load_agent_editor(&profile, window, cx);
         cx.notify();
     }
@@ -324,6 +456,7 @@ impl App {
         let _ = prefs::save_prefs(&self.prefs);
         self.settings_agent_new = false;
         self.settings_agent_draft = stored;
+        self.settings_agent_notice = None;
         cx.notify();
     }
 
@@ -564,6 +697,64 @@ impl App {
         cx.notify();
     }
 
+    /// 切换这条对话给外部 CLI 智能体选的模型（`None` / 空 = 由 CLI 自己决定，不传
+    /// 模型参数）：按对话存进 chat_store.json，重启后还在。和内置模型的
+    /// [`App::set_conversation_model`] 是两条线——这里存的是 CLI 自己报出来的 slug。
+    pub(crate) fn set_conversation_cli_model(
+        &mut self,
+        conversation_id: &str,
+        model: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = chat::now_ms();
+        let next = model
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_string);
+        let Some(conv) = self.chat.conversation_mut(conversation_id) else {
+            return;
+        };
+        if conv.cli_model == next {
+            return;
+        }
+        conv.cli_model = next;
+        conv.updated_at = now;
+        self.mark_chat_dirty(cx);
+        cx.notify();
+    }
+
+    /// 取某个外部 CLI 的模型清单（第一次展开模型下拉时调一次）：已经在取 / 取到了
+    /// 就什么都不做；进程级缓存里有就直接写进来（不再起子进程）。
+    pub(crate) fn ensure_cli_models(&mut self, program: &str, cx: &mut Context<Self>) {
+        let program = program.trim();
+        if program.is_empty() || self.cli_models.contains_key(program) {
+            return;
+        }
+        if let Some(cached) = cli::cached_models(program) {
+            self.cli_models
+                .insert(program.to_string(), CliModelsState::Ready(cached));
+            return;
+        }
+        self.cli_models
+            .insert(program.to_string(), CliModelsState::Loading);
+        let program_for_task = program.to_string();
+        let task = cx.background_spawn(async move { cli::models(&program_for_task) });
+        let key = program.to_string();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let state = match result {
+                    Ok(models) => CliModelsState::Ready(models),
+                    Err(message) => CliModelsState::Failed(message),
+                };
+                this.cli_models.insert(key, state);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// 外部 CLI 智能体的一轮：把（最近的对话记录 + 当前请求）交给本机命令行进程，
     /// 输出流式显示在对话里。标题按第一行兜底（外部 CLI 不生成标题）。
     pub(crate) fn dispatch_cli_turn(
@@ -575,6 +766,10 @@ impl App {
     ) {
         let now = chat::now_ms();
         let prompt = self.cli_prompt_for(&conversation_id, &agent);
+        // 模型清单里带着每个模型的上下文窗口：先把清单取好（进程级缓存，取过一次
+        // 就不再起子进程），这一轮结束报回用量时输入框上方才画得出占比圆圈。
+        let program = agent.program().to_string();
+        self.ensure_cli_models(&program, cx);
         let target = self.ws.target();
         let first_text = self
             .chat
@@ -591,6 +786,13 @@ impl App {
             conv.updated_at = now;
             (conv.permission, conv.mode)
         };
+        // 这条对话在模型下拉里给这个 CLI 选的模型（`None` = 由 CLI 自己决定）。
+        let cli_model = self
+            .chat
+            .conversation(&conversation_id)
+            .and_then(|conv| conv.cli_model.clone())
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty());
         // `launch_agent_turn` 的 `config` 只用于确认卡片续跑（外部 CLI 不走那一步）：
         // 没有配置好的模型时用默认值兜底，不让「没配模型」挡住外部 CLI 智能体。
         let config = self
@@ -609,7 +811,14 @@ impl App {
             mode,
             None,
             move |cancel, progress| {
-                crate::agent::cli::run(&agent, root.as_deref(), &prompt, cancel, progress)
+                crate::agent::cli::run(
+                    &agent,
+                    root.as_deref(),
+                    cli_model.as_deref(),
+                    &prompt,
+                    cancel,
+                    progress,
+                )
             },
             window,
             cx,

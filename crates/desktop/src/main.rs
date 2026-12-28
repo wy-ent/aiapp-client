@@ -77,41 +77,66 @@ fn main() {
     let prefs = core::prefs::load_prefs();
     ui::i18n::set_language(prefs.language);
     ui::theme::set_theme(prefs.theme);
+    ui::set_chat_font_size(prefs.chat_font_size_clamped());
     if launch.show_mode_select {
         eprintln!("{}", crate::ui::i18n::tr("aiapp: 模式选择页（--choose-mode / --developer-edition）", "aiapp: mode chooser (--choose-mode / --developer-edition)"));
     }
-    gpui_kit::application()
+    let application = gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            // 输入框候选弹层的键位（`@` 文件 / `/` 技能）：只在候选打开时接管按键。
-            app::init_picker_key_bindings(cx);
-            crate::ui::theme::apply_component_theme(cx);
-            // Must run after gpui-fast-macos creates its GPUIApplication
-            // subclass: calling NSApplication::sharedApplication earlier
-            // instantiates a plain NSApplication without the `platform`
-            // ivar and makes the platform panic on launch.
-            set_dock_icon();
-            // 主窗是应用的壳：关掉它就退出（后台没有别的窗口值得留着）。独立预览窗
-            // 只是主窗的附属窗口，关掉它不该让整个应用退出，所以按窗口 id 区分：
-            // 只有主窗关闭才 `quit`。
-            let main_window = Rc::new(Cell::new(None));
-            let main_window_closed = main_window.clone();
-            cx.on_window_closed(move |cx, closed| {
-                if main_window_closed.get() == Some(closed) {
-                    cx.quit();
-                }
-            })
-            .detach();
-            let launch = launch.clone();
-            let prefs = prefs.clone();
-            // 窗口按上次退出时记住的尺寸打开（`prefs.window_w/h`）。
-            let window_options = app::main_window_options(&prefs);
-            gpui_kit::open_window(window_options, cx, move |window, cx| {
-                main_window.set(Some(window.window_handle().window_id()));
-                cx.new(|cx| app::App::new(launch.clone(), prefs.clone(), window, cx))
-            })
-            .detach_and_log_err(cx);
+        .with_quit_mode(QuitMode::Explicit);
+    // macOS：把文件拖到 Dock 图标、用「打开方式」启动时，系统发的是
+    // `application:openURLs:` 事件，这里把 URL 解成路径排进打开队列（主窗渲染里消费）。
+    application.on_open_urls(|urls| app::queue_open_urls(urls));
+    application.run(move |cx| {
+        gpui_kit::init(cx);
+        // dev 构建里把 inspector 的面板换成本项目自己的「界面元素」面板（⌘⌥I 是
+        // `gpui_component::init` 绑好的）；release 里这个函数是空壳。
+        app::install_inspector(cx);
+        // 输入框候选弹层的键位（`@` 文件 / `/` 技能）：只在候选打开时接管按键。
+        app::init_picker_key_bindings(cx);
+        // 「需求与待办」弹窗的行内编辑：Esc 取消编辑。
+        app::init_item_tray_key_bindings(cx);
+        // 文件菜单的快捷键：macOS 是 ⌘O / ⇧⌘O / ⌘S / ⌘W / ⌘,，Windows・Linux 是
+        // Ctrl 版本（`secondary`）。菜单里显示的键位也是从这份键位表来的。
+        app::init_menu_key_bindings(cx);
+        // 命令行 / 拖到图标上（Windows 的 exe・快捷方式，macOS 的图标）启动：位置参数
+        // 就是要打开的文件，先排进队列，主窗渲染起来后消费。
+        for path in &launch.open_paths {
+            app::queue_open_path(path.clone());
+        }
+        crate::ui::theme::apply_component_theme(cx);
+        // Must run after gpui-fast-macos creates its GPUIApplication
+        // subclass: calling NSApplication::sharedApplication earlier
+        // instantiates a plain NSApplication without the `platform`
+        // ivar and makes the platform panic on launch.
+        set_dock_icon();
+        // 主窗是应用的壳：关掉它就退出（后台没有别的窗口值得留着）。独立预览窗
+        // 只是主窗的附属窗口，关掉它不该让整个应用退出，所以按窗口 id 区分：
+        // 只有主窗关闭才 `quit`。
+        let main_window = Rc::new(Cell::new(None));
+        let main_window_closed = main_window.clone();
+        cx.on_window_closed(move |cx, closed| {
+            if main_window_closed.get() == Some(closed) {
+                cx.quit();
+            }
+        })
+        .detach();
+        let launch = launch.clone();
+        let prefs = prefs.clone();
+        // 窗口按上次退出时记住的位置与尺寸打开（`prefs.window_x/y/window_w/h`）：记着的
+        // 那块屏还在就开回它上面，拔掉了（或换了机器）就落回主屏；上次退出时是最大化 /
+        // 全屏的按最大化打开（`prefs.window_maximized`）。
+        let display = prefs.window_display.as_deref().and_then(|saved| {
+            cx.displays()
+                .into_iter()
+                .find(|d| d.uuid().is_ok_and(|uuid| uuid.to_string() == saved))
+        });
+        let display = display.or_else(|| cx.primary_display());
+        let window_options = app::main_window_options(&prefs, display.as_deref());
+        gpui_kit::open_window(window_options, cx, move |window, cx| {
+            main_window.set(Some(window.window_handle().window_id()));
+            cx.new(|cx| app::App::new(launch.clone(), prefs.clone(), window, cx))
+        })
+        .detach_and_log_err(cx);
         });
 }

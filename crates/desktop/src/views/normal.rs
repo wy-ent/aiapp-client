@@ -42,6 +42,9 @@ pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
         NormalNav::Settings => normal_settings(app, window, cx),
         other => normal_page(app, other, window, cx),
     };
+    // 右侧停靠面板与代码页是同一列、同一份状态：运行调起来的终端面板（以及
+    // 预览 / 文件 / Git）在 AI 页也是它，不另起一套。
+    let content = crate::views::dev::dock_right_panel(app, window, content, cx);
 
     div()
         .size_full()
@@ -254,6 +257,10 @@ fn normal_sidebar(app: &mut App, cx: &mut Context<App>) -> AnyElement {
             ),
     );
 
+    // 侧边工具（文件 / 终端 / Git）：与代码页对话侧栏是同一排按钮、同一列右侧面板，
+    // 运行调起来的终端面板在这里也点得开、收得起。
+    sidebar = sidebar.child(crate::views::dev::solo_sidebar_tools(app, cx));
+
     // User row.
     sidebar = sidebar.child(
         ui::h_flex()
@@ -276,7 +283,7 @@ fn normal_sidebar(app: &mut App, cx: &mut Context<App>) -> AnyElement {
 // Top bar
 // -------------------------------------------------------------------------
 
-fn normal_topbar(app: &mut App, _window: &mut Window, cx: &mut Context<App>) -> AnyElement {
+fn normal_topbar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
     let crumb = match app.normal_nav {
         NormalNav::Settings => crate::trf!("设置 / {}", "Settings / {}", settings_tab_label(app.normal_settings_tab)),
         NormalNav::Generate => crate::ui::i18n::tr("开始 / 对话生成", "Start / Generate").to_string(),
@@ -296,6 +303,15 @@ fn normal_topbar(app: &mut App, _window: &mut Window, cx: &mut Context<App>) -> 
     };
     let run_button = if show_run {
         Some(crate::views::run_panel::top_button(app.run_menu_open, cx))
+    } else {
+        None
+    };
+
+    // 设置里开了「调试模式」才有：点一下在界面上选控件（「选择元素」），与代码页顶栏
+    // 是同一枚按钮、同一份拾取状态。AI 页（普通模式的顶栏）在任何子页面都放它。
+    let select_element = if app.prefs.debug_mode {
+        let picking = app.app_element_picking(window, cx);
+        Some(crate::views::dev::select_element_button(picking, cx))
     } else {
         None
     };
@@ -351,6 +367,7 @@ fn normal_topbar(app: &mut App, _window: &mut Window, cx: &mut Context<App>) -> 
         )
         .children(run_chip)
         .children(run_button)
+        .children(select_element)
         .child(
             ui::icon_btn(
                 "normal-bell",
@@ -805,6 +822,15 @@ fn appearance_settings(
                             .gap(px(16.))
                             .child(ui::t(crate::ui::i18n::tr("界面语言", "Language"), 12., theme::INK_3))
                             .child(lang_row),
+                    )
+                    .child(ui::hline(theme::LINE_SOFT))
+                    .child(
+                        ui::h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap(px(16.))
+                            .child(ui::t(crate::ui::i18n::tr("对话字号", "Chat font size"), 12., theme::INK_3))
+                            .child(crate::views::settings::chat_font_stepper(app, cx)),
                     ),
             ),
         )
@@ -880,7 +906,7 @@ fn normal_page(
 
 fn generate_page(app: &mut App, _window: &mut Window, cx: &mut Context<App>) -> AnyElement {
     // 首次进入这个项目的对话界面时后台检测一次可运行目标（同一项目只扫一次）。
-    app.ensure_run_targets(cx);
+    app.ensure_run_targets_auto(cx);
     let mut notice = None;
     if let Some(text) = &app.normal_notice {
         notice = Some(

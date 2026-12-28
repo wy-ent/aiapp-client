@@ -22,12 +22,12 @@ use crate::remote::ssh;
 use crate::workspace::target::WorkspaceTarget;
 use crate::views;
 use crate::workspace;
-use super::git::{patches_from_status, suggest_commit_message};
+use super::git::patches_from_status;
 use super::state::{
-    Activity, AiMessage, App, ChatMode, DevTab, FilePreview, GitState, ItemFilter, LineKind, Modal,
-    ModelField, NormalNav, NormalSettingsTab, OpenTab, PermissionMode, PreviewMode, RemoteMainTab,
-    RemoteScreen, RemoteState, RunTargetsState, Screen, SplitWidth, TermLine, TermSession,
-    TermTab, WorkspaceState,
+    Activity, AiMessage, App, ChatMode, DevTab, FilePreview, GitRepo, GitState, ItemFilter,
+    LineKind, Modal, ModelField, NormalNav, NormalSettingsTab, OpenTab, PermissionMode, PreviewMode,
+    RemoteMainTab, RemoteScreen, RemoteState, RepoUi, RunTargetsState, Screen, SplitWidth,
+    TermLine, TermSession, TermTab, WorkspaceState,
 };
 
 pub(crate) fn window_title(app: &App) -> SharedString {
@@ -40,14 +40,36 @@ impl Render for App {
         // 而渲染是唯一稳定拿得到它的地方（独立窗的事件回调里没有）。
         self.reap_detached_preview(cx);
         self.flush_preview_dock(window, cx);
+        self.flush_picked_element(window, cx);
+        self.flush_picked_app_element(window, cx);
         // 运行目标的后台读线程认出的本地地址：开浏览器面板要 `&mut Window`，所以
         // 在这里消费；刷新 ticker 也在这里确保（只有会话活着时才出帧）。
         self.flush_pending_run_url(window, cx);
         self.ensure_run_ticker(cx);
+        // 外部交进来的打开请求（Dock 图标 / 命令行 / 拖到图标上）：打开文件要
+        // `&mut Window`，所以排到渲染里消费；系统菜单栏（macOS）有变化时也在这里重推。
+        self.flush_pending_open(window, cx);
+        self.sync_menu_bar(cx);
+        // 语言服务：进 IDE 模式自动拉起开着的服务，退出 IDE（切 SOLO / 回 AI 页）全部
+        // 停掉。放在 render 里，是因为「在不在 IDE」由屏幕与视图决定，渲染之外的那几处
+        // 切换未必都会走到；这里每帧对齐一次，目标没变时几乎不花钱。
+        self.lsp_refresh(cx);
         let content = match self.screen {
             Screen::ModeSelect => views::mode_select::render(self, window, cx),
             Screen::Normal => views::normal::render(self, window, cx),
             Screen::Developer => views::dev::render(self, window, cx),
+        };
+        // Windows / Linux 没有系统菜单栏：窗口最上面画一条菜单行（文件 / 视图 / 帮助），
+        // 点开的是系统原生弹出菜单。macOS 走系统顶部菜单栏，这里不加行。
+        #[cfg(not(target_os = "macos"))]
+        let content = {
+            let menu_bar = views::menu_bar::bar(self, cx);
+            gpui_kit::component::v_flex()
+                .size_full()
+                .min_h_0()
+                .child(menu_bar)
+                .child(content)
+                .into_any_element()
         };
         // 切换模式 / 页面时的过渡遮罩：进度从 `started` 算，播完自己清掉。
         self.ensure_transition_ticker(cx);
@@ -109,6 +131,51 @@ impl Render for App {
                 }
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
             }))
+            // 文件菜单与快捷键（`app::menu` 里的 action）：菜单栏（macOS 系统菜单栏 /
+            // Windows・Linux 窗口内菜单行）和快捷键都派发到根视图这里。
+            .on_action(cx.listener(|this, _: &crate::app::OpenFileAction, window, cx| {
+                this.open_file_dialog(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::app::OpenFolderAction, window, cx| {
+                this.open_folder_dialog(window, cx)
+            }))
+            .on_action(cx.listener(|this, action: &crate::app::OpenRecentAction, window, cx| {
+                this.open_recent_file(&action.path, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::app::ClearRecentAction, _window, cx| {
+                this.clear_recent_files(cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::app::SaveTabAction, window, cx| {
+                this.save_active_tab(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::app::CloseTabAction, window, cx| {
+                let index = this.ws.active_tab;
+                this.close_tab(index, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, action: &crate::app::SetAppearanceAction, window, cx| {
+                    this.set_theme(action.mode, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &crate::app::OpenSettingsAction, window, cx| {
+                this.open_settings_page(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::app::AboutAiappAction, window, cx| {
+                this.open_about_page(window, cx)
+            }))
+            .on_action(cx.listener(|_this, _: &crate::app::QuitAiappAction, _window, cx| cx.quit()))
+            .on_action(
+                cx.listener(|_this, _: &crate::app::MinimizeWindowAction, window, _cx| {
+                    window.minimize_window()
+                }),
+            )
+            .on_action(cx.listener(|_this, _: &crate::app::ZoomWindowAction, window, _cx| {
+                window.zoom_window()
+            }))
+            // 把文件 / 文件夹直接拖进窗口就打开（macOS、Windows、Linux 都可用）。
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_paths(paths.paths(), window, cx)
+            }))
             .size_full()
             .relative()
             .font_family(crate::ui::theme::ui_font())
@@ -143,25 +210,114 @@ pub(crate) const MAIN_WINDOW_MIN_H: f32 = 680.;
 /// 主窗口尺寸的兜底上限：显示器拔掉 / 配置被改坏时不至于开出一个离谱的大窗。
 const MAIN_WINDOW_MAX_W: f32 = 4000.;
 const MAIN_WINDOW_MAX_H: f32 = 3000.;
-/// 窗口尺寸写盘的去抖窗口：拖窗口期间 `observe_window_bounds` 每帧都会回调。
-const WINDOW_SIZE_DEBOUNCE_MS: u64 = 500;
+/// 没记过窗口位置时（首次启动 / 老 prefs 文件）的默认左上角。
+const MAIN_WINDOW_DEFAULT_X: f32 = 70.;
+const MAIN_WINDOW_DEFAULT_Y: f32 = 50.;
+/// 窗口位置 / 尺寸「停稳后再记」的去抖窗口：拖窗口期间 `observe_window_bounds` 每帧都会
+/// 回调，最大化 / 全屏的缩放动画也一帧一帧地来，当场记下来的话中途的形状会被当成
+/// 「窗口自己的位置」写进配置。
+const WINDOW_BOUNDS_DEBOUNCE_MS: u64 = 500;
 
-/// 主窗口的窗口选项：宽高取上次退出时记住的尺寸（`prefs.window_w/h`），
-/// 没记过（或数值不合法）就是默认的 1320×860。
-pub(crate) fn main_window_options(prefs: &Prefs) -> WindowOptions {
+/// 把记下的窗口左上角收进 `screen`（窗口那块屏的可见区域）里，让窗口完整落在可见区域内
+/// （`size` 是已经收进屏幕的窗口尺寸）：拔掉外接屏、换了分辨率、或上次退出时窗口占满
+/// 整屏之后，窗口都不会有一截跑到屏幕外点不到。
+/// `screen` 为 `None`（平台没给屏幕信息）或数值不合法时原样返回。
+pub(crate) fn clamp_window_origin(
+    origin: (f32, f32),
+    size: (f32, f32),
+    screen: Option<Bounds<Pixels>>,
+) -> (f32, f32) {
+    if !(origin.0.is_finite() && origin.1.is_finite() && size.0.is_finite() && size.1.is_finite()) {
+        return origin;
+    }
+    let Some(screen) = screen else {
+        return origin;
+    };
+    let left = f32::from(screen.origin.x);
+    let top = f32::from(screen.origin.y);
+    let right = left + f32::from(screen.size.width);
+    let bottom = top + f32::from(screen.size.height);
+    // 屏幕比窗口还窄时上下界会反过来，先用 max 把范围捋顺。
+    let max_x = (right - size.0).max(left);
+    let max_y = (bottom - size.1).max(top);
+    (origin.0.clamp(left, max_x), origin.1.clamp(top, max_y))
+}
+
+/// 把记下的窗口位置与尺寸一起收进 `screen` 的可见区域里：尺寸比屏幕还大时收到屏幕那么
+/// 大（上次退出时窗口占满整屏，记下的尺寸就是整屏），再把左上角挪到能完整放下窗口的
+/// 地方。只收位置不收尺寸的话，占满屏幕的尺寸配着默认的 (70, 50) 开出来就往右下溢出。
+/// `screen` 为 `None` 或数值不合法时原样返回。
+pub(crate) fn clamp_window_bounds(
+    origin: (f32, f32),
+    size: (f32, f32),
+    screen: Option<Bounds<Pixels>>,
+) -> ((f32, f32), (f32, f32)) {
+    if !(origin.0.is_finite() && origin.1.is_finite() && size.0.is_finite() && size.1.is_finite()) {
+        return (origin, size);
+    }
+    let Some(screen) = screen else {
+        return (origin, size);
+    };
+    let w = size.0.min(f32::from(screen.size.width));
+    let h = size.1.min(f32::from(screen.size.height));
+    (clamp_window_origin(origin, (w, h), Some(screen)), (w, h))
+}
+
+/// 窗口是不是已经占满那块屏的可见区域（macOS 的缩放、Windows 的最大化）：平台报的
+/// `is_maximized` 只在尺寸与可见区域完全相等时才为真，动画收尾差一两个像素就漏判，
+/// 所以按尺寸再比一次，留 1px 余量。
+pub(crate) fn fills_visible_screen(
+    bounds: Bounds<Pixels>,
+    visible: Option<Bounds<Pixels>>,
+) -> bool {
+    let Some(visible) = visible else {
+        return false;
+    };
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    w >= f32::from(visible.size.width) - 1.0 && h >= f32::from(visible.size.height) - 1.0
+}
+
+/// 主窗口的窗口选项：位置与宽高取上次退出时记住的（`prefs.window_x/y/window_w/h`），
+/// 没记过（或数值不合法）就是默认的 (70, 50) 与 1320×860。`display` 是窗口要开的那块屏
+/// （记着的那块还在就用它，否则主屏），记下的位置 / 尺寸落到屏幕外时收进可见区域里。
+/// 上次退出时窗口是最大化 / 全屏的（`prefs.window_maximized`）就按最大化打开，记下的
+/// 位置与尺寸是取消最大化后还原回来的那一份。
+pub(crate) fn main_window_options(
+    prefs: &Prefs,
+    display: Option<&dyn PlatformDisplay>,
+) -> WindowOptions {
     let w = prefs.window_w.clamp(MAIN_WINDOW_MIN_W, MAIN_WINDOW_MAX_W);
     let h = prefs.window_h.clamp(MAIN_WINDOW_MIN_H, MAIN_WINDOW_MAX_H);
+    let saved = (
+        prefs
+            .window_x
+            .filter(|x| x.is_finite())
+            .unwrap_or(MAIN_WINDOW_DEFAULT_X),
+        prefs
+            .window_y
+            .filter(|y| y.is_finite())
+            .unwrap_or(MAIN_WINDOW_DEFAULT_Y),
+    );
+    let ((x, y), (w, h)) =
+        clamp_window_bounds(saved, (w, h), display.map(|d| d.visible_bounds()));
+    let bounds = Bounds {
+        origin: point(px(x), px(y)),
+        size: size(px(w), px(h)),
+    };
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(70.), px(50.)),
-            size: size(px(w), px(h)),
-        })),
+        window_bounds: Some(if prefs.window_maximized {
+            WindowBounds::Maximized(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        }),
         titlebar: Some(TitlebarOptions {
             title: Some("aiapp".into()),
             appears_transparent: false,
             traffic_light_position: None,
         }),
         window_min_size: Some(size(px(MAIN_WINDOW_MIN_W), px(MAIN_WINDOW_MIN_H))),
+        display_id: display.map(|d| d.id()),
         ..Default::default()
     }
 }
@@ -205,8 +361,8 @@ impl Drop for App {
             self.chat_save_dirty = false;
             let _ = chat::save_store(&self.chat);
         }
-        // 去抖窗口里还没落盘的主窗口尺寸与输入框草稿：退出时补写一次。
-        self.flush_window_size();
+        // 去抖窗口里还没落盘的主窗口位置 / 尺寸与输入框草稿：退出时补写一次。
+        self.flush_window_bounds();
         self.flush_drafts_save();
         // 退出时把还活着的运行目标整组杀掉，别留孤儿进程。
         self.stop_all_runs();
@@ -224,6 +380,7 @@ impl App {
     ) -> Self {
         crate::ui::i18n::set_language(prefs.language);
         crate::ui::theme::set_theme(prefs.theme);
+        crate::ui::set_chat_font_size(prefs.chat_font_size_clamped());
         crate::ui::theme::apply_component_theme(cx);
         // 把设置界面里的限流参数装进进程级请求闸门（之后设置改动会实时同步）。
         crate::model::rate_limit::configure(prefs.rate_limit_config());
@@ -290,7 +447,13 @@ impl App {
         let editor = cx.new(|cx| EditorState::new(window, cx).default_value(""));
         // 对话页右侧「文件预览」的只读编辑器：和代码工作台用同一个组件，
         // 语法高亮由 `set_highlighter` 在装载文件时设一次。
-        let preview_editor = cx.new(|cx| EditorState::new(window, cx).default_value(""));
+        // 它自己的右键菜单（系统原生的复制 / 全选）关掉：预览面板内容区的右键菜单
+        // 里有「复制」「添加到对话」，两套菜单不能同时弹出来。
+        let preview_editor = cx.new(|cx| {
+            let mut editor = EditorState::new(window, cx).default_value("");
+            editor.set_context_menu_enabled(false);
+            editor
+        });
         let term_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::ui::i18n::tr("输入命令后回车，例如 aiapp dev", "Type a command and press Enter, e.g. aiapp dev"))
         });
@@ -352,6 +515,17 @@ impl App {
         let item_todo_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(crate::ui::i18n::tr("添加待办，回车保存", "Add a to-do and press Enter"))
+        });
+        // 输入框「需求与待办」弹窗的行内编辑：标题（需求 / 待办共用）与描述（需求）。
+        // 描述框开着 `submit_on_enter`：回车保存，Shift+Enter 才换行。
+        let item_tray_title_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::ui::i18n::tr("标题，回车保存", "Title, press Enter to save"))
+        });
+        let item_tray_detail_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .submit_on_enter(true)
+                .placeholder(crate::ui::i18n::tr("描述（可选）", "Description (optional)"))
         });
         let normal_search = cx.new(|cx| InputState::new(window, cx).placeholder(crate::ui::i18n::tr("搜索设置 ⌘K", "Search settings ⌘K")));
         let normal_prompt = cx.new(|cx| {
@@ -431,8 +605,29 @@ impl App {
         let commits = git::log(&root, 8);
         let version = git::version();
         let remote_summary = git::remote_summary(&root);
-        let suggested = suggest_commit_message(&status);
-        let commit_msg = cx.new(|cx| TextareaState::new(window, cx).default_value(suggested.clone()));
+        // 提交信息框启动时是空的：只有用户主动点「AI 生成」才填。
+        let commit_msg = cx.new(|cx| TextareaState::new(window, cx));
+        // Git 面板按仓库分区：启动时先给当前仓库建好一份提交框状态，刷新时
+        // （`apply_workspace_refresh`）再把其余仓库补齐。
+        let active_rel = WorkspaceTarget::local(&root).repo_prefix();
+        let repos = vec![GitRepo {
+            rel: active_rel.clone(),
+            name: folder_name.clone(),
+            status: status.clone(),
+        }];
+        let mut repo_ui = HashMap::new();
+        repo_ui.insert(
+            active_rel,
+            RepoUi {
+                message: commit_msg,
+                message_ai: false,
+                message_pending: false,
+                auto_stage: true,
+                collapsed: None,
+                result: None,
+                secret_blocked: None,
+            },
+        );
 
         let mut ws = WorkspaceState {
             title,
@@ -512,6 +707,7 @@ impl App {
                     rel: rel.clone(),
                     content: file.content.clone(),
                     saved: file.content.clone(),
+                    external: false,
                 });
                 ws.active_tab = 0;
             }
@@ -603,7 +799,8 @@ impl App {
             InputState::new(window, cx).placeholder("codex")
         });
         let settings_agent_args = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("exec --json --full-auto")
+            InputState::new(window, cx)
+                .placeholder("exec --skip-git-repo-check -s workspace-write {prompt}")
         });
         let settings_agent_workdir = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::ui::i18n::tr(
@@ -688,12 +885,15 @@ impl App {
             ide_chat_list_open: true,
             ide_chat_col_open: true,
             branch_menu_open: false,
+            git_menu_open: None,
             git_branches: Vec::new(),
             view_transition: None,
             transition_ticking: false,
             right_dock: None,
             chat_more_menu_open: false,
+            chat_bind_menu_open: false,
             dev_notice: None,
+            menus_dirty: true,
             chat: chat_store,
             // 项目被删掉过（只剩默认工作目录占位）：没有当前项目，对话页显示空态。
             active_project: if project_deleted { String::new() } else { project_key },
@@ -719,6 +919,11 @@ impl App {
             item_title_input,
             item_detail_input,
             item_todo_input,
+            item_tray_action: None,
+            item_tray_priority: crate::chat::ItemPriority::default(),
+            item_tray_title_input,
+            item_tray_detail_input,
+            item_tray_show_done: Vec::new(),
             item_notice_seq: 0,
             team_member_name,
             team_member_role,
@@ -741,18 +946,20 @@ impl App {
             chat_expanded: HashSet::new(),
             project_menu_archived: HashSet::new(),
             chat_tray: None,
+            cli_models: HashMap::new(),
             chat_picker: None,
             chat_info_open: false,
             chat_other_input,
             chat_other_target: None,
+            confirm_menu: None,
             chat_edit: None,
             chat_edit_input,
             chat_drafts,
             chat_draft_owner: initial_chat_conversation,
             drafts_dirty: false,
             drafts_save_active: false,
-            window_size_dirty: false,
-            window_size_save_active: false,
+            window_bounds_dirty: false,
+            window_bounds_save_active: false,
             chat_search_input,
             chat_search_query: String::new(),
             chat_search_project_only: false,
@@ -796,6 +1003,7 @@ impl App {
             open_dir_browse_loading: false,
             open_dir_browse_error: None,
             open_dir_browse_seq: 0,
+            open_dir_for_conversation: false,
             ws_refresh_seq: 0,
             run_menu_open: false,
             theme_menu_open: false,
@@ -815,10 +1023,12 @@ impl App {
             ws,
             lsp: crate::lsp::service::LanguageService::new(),
             lsp_tick_active: false,
-            lsp_card_open: false,
+            lsp_panel_open: false,
             lsp_install_open: false,
             git: GitState {
                 status,
+                repos,
+                repo_ui,
                 commits,
                 selected,
                 dock_diff: false,
@@ -826,12 +1036,6 @@ impl App {
                 diff_rev: 0,
                 diff_view: crate::views::git_panel::DiffView::new(),
                 diff_stats,
-                message: commit_msg,
-                message_text: suggested,
-                message_ai: true,
-                last_result: None,
-                secret_blocked: None,
-                auto_stage: true,
                 version,
                 remote: remote_summary,
             },
@@ -855,6 +1059,8 @@ impl App {
             preview_opening: false,
             main_window: Some(window.window_handle().into()),
             preview_dock_pending: None,
+            picked_element_pending: None,
+            app_element_pending: None,
             preview_window_size: Rc::new(Cell::new((
                 prefs_preview_w,
                 prefs_preview_h,
@@ -871,6 +1077,7 @@ impl App {
             settings_model_api_key,
             settings_model_model,
             settings_model_list: Vec::new(),
+            settings_model_dropdown_open: false,
             settings_model_fetching: false,
             settings_model_fetch_status: None,
             settings_model_testing: false,
@@ -893,6 +1100,7 @@ impl App {
             settings_agent_env,
             settings_agent_timeout,
             settings_agent_status: None,
+            settings_agent_notice: None,
             settings_agent_testing: false,
             _subscriptions: Vec::new(),
         };
@@ -979,18 +1187,8 @@ impl App {
         );
         app._subscriptions.push(sub);
 
-        // Commit message textarea changes.
-        let sub = cx.subscribe_in(
-            &app.git.message,
-            window,
-            |this, state, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.git.message_text = state.read(cx).value().to_string();
-                    cx.notify();
-                }
-            },
-        );
-        app._subscriptions.push(sub);
+        // 提交信息输入框不再订阅：每个仓库一个输入框，文本在用到时直接从
+        // `RepoUi::message` 读（见 `App::repo_message_text`）。
 
         // Terminal inputs (Enter runs the command) subscribe per session — see
         // `App::subscribe_term_input`; each `TermSession` owns its subscription.
@@ -1048,6 +1246,31 @@ impl App {
             );
             app._subscriptions.push(sub);
         }
+
+        // 输入框「需求与待办」弹窗的行内编辑：标题回车保存；描述框开着
+        // `submit_on_enter`，回车保存、Shift+Enter 换行。
+        let sub = cx.subscribe_in(
+            &app.item_tray_title_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.submit_item_edit(window, cx);
+                }
+            },
+        );
+        app._subscriptions.push(sub);
+        let sub = cx.subscribe_in(
+            &app.item_tray_detail_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift, .. } = event {
+                    if !*shift {
+                        this.submit_item_edit(window, cx);
+                    }
+                }
+            },
+        );
+        app._subscriptions.push(sub);
 
         // AI input: the composer is multi-line with `submit_on_enter`, so a plain
         // Enter sends the message. Shift+Enter inserts a newline inside the
@@ -1326,9 +1549,10 @@ impl App {
         });
         app._subscriptions.push(sub);
 
-        // 窗口尺寸：拖窗口时只更新内存里的 prefs，去抖后写回 prefs.json；重启按它开窗。
+        // 窗口位置与尺寸：拖窗口时先起去抖计时器，停稳后在 `commit_window_bounds` 里
+        // 读一次窗口的真实状态记进 prefs，去抖后再写回 prefs.json；重启按它开窗。
         let sub = cx.observe_window_bounds(window, |this, window, cx| {
-            this.remember_window_size(window, cx);
+            this.remember_window_bounds(window, cx);
         });
         app._subscriptions.push(sub);
 
@@ -1343,6 +1567,12 @@ impl App {
         // from this hook keeps the window open.
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
+            // 关窗前把位置 / 尺寸的待落盘改动（还在去抖计时器里没到时间的）当场记下来，
+            // 免得拖完窗口马上退出丢掉最后一次改动。取消关闭时多记一次也无妨。
+            let _ = weak.update(cx, |this, cx| {
+                this.commit_window_bounds(window, cx);
+                this.flush_window_bounds();
+            });
             !weak
                 .update(cx, |this, cx| this.request_close_confirm(window, cx))
                 .unwrap_or(false)
@@ -1351,52 +1581,106 @@ impl App {
         app
     }
 
-    /// 窗口尺寸变了（拖窗口 / 缩放）：把宽高记进内存里的 `prefs`，去抖后才写
-    /// `prefs.json`。拖窗口时这个回调每帧都来，所以这里不做 IO；尺寸小于窗口最小
-    /// 尺寸的（最小化 / 收起过程中的中间态）直接忽略。
-    pub(crate) fn remember_window_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 窗口位置 / 尺寸变了（拖动 / 缩放 / 最大化）：起一个 500ms 的去抖计时器，等窗口
+    /// 停稳后回到 [`App::commit_window_bounds`] 读一次它的真实状态再记进 `prefs`。
+    /// 拖窗口时这个回调每帧都来，所以这里不做 IO，也不当场取值 —— 最大化 / 全屏的缩放
+    /// 动画一帧一帧地来，中途取到的尺寸既不是整屏也不是窗口原来的样子。
+    pub(crate) fn remember_window_bounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_bounds_save_active {
+            return;
+        }
+        self.window_bounds_save_active = true;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(WINDOW_BOUNDS_DEBOUNCE_MS))
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.window_bounds_save_active = false;
+                this.commit_window_bounds(window, cx);
+                this.flush_window_bounds();
+            });
+        })
+        .detach();
+    }
+
+    /// 窗口停稳后把它的真实状态记进 `prefs`：全屏 / 最大化（或尺寸已经占满那块屏的
+    /// 可见区域）时只记下「最大化」标记，`window_x/y/w/h` 保留上一次正常状态的记录 ——
+    /// 占满屏幕那不是窗口自己的位置，记下来的话重启就按整屏尺寸配默认位置开窗，往右下
+    /// 溢出屏幕；正常状态下才更新位置与尺寸。尺寸小于窗口最小尺寸的（最小化 / 收起过程
+    /// 中的中间态）直接忽略。
+    pub(crate) fn commit_window_bounds(&mut self, window: &mut Window, cx: &Context<Self>) {
+        let display = window.display(cx);
+        let visible = display.as_ref().map(|d| d.visible_bounds());
+        let display_uuid = display
+            .and_then(|d| d.uuid().ok())
+            .map(|uuid| uuid.to_string());
+        if window.is_fullscreen()
+            || window.is_maximized()
+            || fills_visible_screen(window.bounds(), visible)
+        {
+            let mut changed = !self.prefs.window_maximized;
+            self.prefs.window_maximized = true;
+            changed |= self.remember_window_display(display_uuid);
+            if changed {
+                self.window_bounds_dirty = true;
+            }
+            return;
+        }
         let bounds = window.bounds();
         let w = f32::from(bounds.size.width);
         let h = f32::from(bounds.size.height);
         if w < MAIN_WINDOW_MIN_W || h < MAIN_WINDOW_MIN_H {
             return;
         }
-        if (w - self.prefs.window_w).abs() < 1.0 && (h - self.prefs.window_h).abs() < 1.0 {
+        let x = f32::from(bounds.origin.x);
+        let y = f32::from(bounds.origin.y);
+        let size_changed = (w - self.prefs.window_w).abs() >= 1.0
+            || (h - self.prefs.window_h).abs() >= 1.0;
+        let origin_changed = !self.prefs.window_x.is_some_and(|old| (x - old).abs() < 1.0)
+            || !self.prefs.window_y.is_some_and(|old| (y - old).abs() < 1.0);
+        // 取消最大化回到原来的位置与尺寸时，位置不用改但「最大化」标记要清掉。
+        let restored = self.prefs.window_maximized;
+        if !size_changed && !origin_changed && !restored {
+            if self.remember_window_display(display_uuid) {
+                self.window_bounds_dirty = true;
+            }
             return;
         }
+        self.prefs.window_maximized = false;
         self.prefs.window_w = w;
         self.prefs.window_h = h;
-        self.window_size_dirty = true;
-        if self.window_size_save_active {
-            return;
-        }
-        self.window_size_save_active = true;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(WINDOW_SIZE_DEBOUNCE_MS))
-                .await;
-            let _ = this.update(cx, |this, _| {
-                this.window_size_save_active = false;
-                this.flush_window_size();
-            });
-        })
-        .detach();
+        self.prefs.window_x = Some(x);
+        self.prefs.window_y = Some(y);
+        self.remember_window_display(display_uuid);
+        self.window_bounds_dirty = true;
     }
 
-    /// 把记住的主窗口尺寸写回 `prefs.json`（有改动才写）。写失败保持 dirty，
+    /// 换到另一块屏上时把屏幕标识记下来，重启好开回那块屏。返回是否有改动。
+    fn remember_window_display(&mut self, uuid: Option<String>) -> bool {
+        let Some(uuid) = uuid else {
+            return false;
+        };
+        if self.prefs.window_display.as_deref() == Some(uuid.as_str()) {
+            return false;
+        }
+        self.prefs.window_display = Some(uuid);
+        true
+    }
+
+    /// 把记住的主窗口位置 / 尺寸写回 `prefs.json`（有改动才写）。写失败保持 dirty，
     /// 下次改动 / 退出时再试。
-    pub(crate) fn flush_window_size(&mut self) {
-        if !self.window_size_dirty {
+    pub(crate) fn flush_window_bounds(&mut self) {
+        if !self.window_bounds_dirty {
             return;
         }
-        self.window_size_dirty = false;
+        self.window_bounds_dirty = false;
         if let Err(err) = prefs::save_prefs(&self.prefs) {
-            self.window_size_dirty = true;
+            self.window_bounds_dirty = true;
             eprintln!(
                 "{}",
                 crate::trf!(
-                    "aiapp: 保存窗口尺寸失败：{err}",
-                    "aiapp: failed to save the window size: {err}",
+                    "aiapp: 保存窗口位置 / 尺寸失败：{err}",
+                    "aiapp: failed to save the window position / size: {err}",
                     err = err
                 )
             );
@@ -1431,6 +1715,16 @@ impl App {
             "Enter other requirements or notes…"
         );
         placeholder!(self.chat_edit_input, "编辑这条消息…", "Edit this message…");
+        placeholder!(
+            self.item_tray_title_input,
+            "标题，回车保存",
+            "Title, press Enter to save"
+        );
+        placeholder!(
+            self.item_tray_detail_input,
+            "描述（可选）",
+            "Description (optional)"
+        );
         placeholder!(self.chat_search_input, "搜索对话内容", "Search chat content");
         placeholder!(
             self.chat_find_input,

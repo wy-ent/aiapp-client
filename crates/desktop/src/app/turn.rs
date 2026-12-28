@@ -207,7 +207,7 @@ pub(crate) struct LiveSnapshot {
     pub(super) output: Arc<LiveOutput>,
     pub(super) plan: Option<Vec<chat::PlanStep>>,
     pub(super) mode: Option<ChatMode>,
-    pub(super) context: Option<chat::ContextEstimate>,
+    pub(super) context: Option<chat::ContextFootprint>,
     /// 当前发言人（员工 id），状态行的头像跟着它。
     pub(super) speaker_id: Option<String>,
     /// 这一轮新出的设计稿预览页（相对产物目录的路径）：有值就自动打开预览。
@@ -235,7 +235,7 @@ pub(crate) struct LiveTurn {
     pub(super) revision: u64,
     pub(super) status: String,
     /// 当前发言人（`姓名 · 角色`），由 `Progress::Speaking` 声明：状态行的每一句
-    /// 进度都带这个名字（`前端工程师 · 前端实现 正在调用模型（第 18 轮）…`），
+    /// 进度都带这个名字（`前端工程师 · 前端实现 正在调用模型（第 18 轮 · deepseek-chat）…`），
     /// 直到下一位员工接手。普通对话、还没声明时是 `None`。
     pub(super) speaker: Option<String>,
     /// 同上，员工 id：状态行的头像据此换成这位员工。
@@ -264,8 +264,17 @@ pub(crate) struct LiveTurn {
     pub(super) last_usage: crate::model::api::Usage,
     /// Model calls made in this turn.
     pub(super) model_calls: u64,
-    /// Latest context estimate reported by the agent loop.
-    pub(super) context: Option<chat::ContextEstimate>,
+    /// Latest context report of the agent loop: the request it sent and the
+    /// complete request that was cut down from it.
+    pub(super) context: Option<chat::ContextFootprint>,
+    /// Provider prompt tokens of the last main request, paired with the sent /
+    /// complete estimates of that same round — the anchor of the occupancy.
+    pub(super) paired_prompt: u64,
+    pub(super) paired_sent: u64,
+    pub(super) paired_full: u64,
+    /// Tokens of earlier history that compaction left out of this turn's
+    /// requests.
+    pub(super) compacted_tokens: u64,
     /// Messages of the earlier history that were summarized away in this turn
     /// because the conversation no longer fitted the model window.
     pub(super) summarized: usize,
@@ -284,7 +293,10 @@ pub(crate) struct TurnStats {
     pub(super) usage: crate::model::api::Usage,
     pub(super) last_usage: crate::model::api::Usage,
     pub(super) model_calls: u64,
-    pub(super) context: Option<chat::ContextEstimate>,
+    pub(super) context: Option<chat::ContextFootprint>,
+    pub(super) paired_prompt: u64,
+    pub(super) paired_sent: u64,
+    pub(super) paired_full: u64,
     pub(super) summarized: usize,
     pub(super) dropped: usize,
 }
@@ -417,20 +429,73 @@ pub(crate) fn apply_live_progress(turn: &mut LiveTurn, event: &crate::agent::Pro
         crate::agent::Progress::ModeChanged { mode } => {
             turn.mode = Some(*mode);
         }
-        crate::agent::Progress::ModelUsage { usage, .. } => {
+        crate::agent::Progress::ModelUsage {
+            round,
+            usage,
+            calls,
+        } => {
             turn.usage.add(usage);
-            turn.last_usage = usage.clone();
-            turn.model_calls = turn.model_calls.saturating_add(1);
+            turn.model_calls = turn.model_calls.saturating_add(*calls);
+            // Only a request of the main loop describes this conversation's
+            // context: round 0 is the compaction summary call or a 团队协作
+            // member's own loop, whose prompt tokens are not this chat's size.
+            if *round >= 1 {
+                turn.last_usage = usage.clone();
+                if usage.prompt_tokens > 0 {
+                    if let Some(footprint) = turn.context {
+                        turn.paired_prompt = usage.prompt_tokens;
+                        turn.paired_sent = footprint.sent.total;
+                        turn.paired_full = footprint.full.total;
+                    }
+                }
+            }
         }
-        crate::agent::Progress::ContextEstimate { total, breakdown } => {
-            turn.context = Some(chat::ContextEstimate {
-                total: *total,
-                breakdown: *breakdown,
+        // 外部 CLI 的一轮（codex 的 turn.completed）：累计值进累计统计，摊出来的
+        // 单次用量当这条对话的上下文占用（和内置模型的 `ModelUsage` 分开走，因为
+        // CLI 报的累计值不能直接当一次请求的大小）。
+        crate::agent::Progress::CliUsage {
+            total,
+            last,
+            calls,
+        } => {
+            turn.usage.add(total);
+            turn.model_calls = turn.model_calls.saturating_add(*calls);
+            if last.prompt_tokens > 0 {
+                turn.last_usage = last.clone();
+            }
+        }
+        crate::agent::Progress::ContextEstimate {
+            total,
+            breakdown,
+            full_total,
+            full_breakdown,
+        } => {
+            // Compaction runs before the loop, so the history it took out of
+            // this turn's requests is already known and is added back to the
+            // complete request: the conversation still carries it.
+            let compacted = turn.compacted_tokens;
+            let mut full = *full_breakdown;
+            full.history = full.history.saturating_add(compacted);
+            turn.context = Some(chat::ContextFootprint {
+                sent: chat::ContextEstimate {
+                    total: *total,
+                    breakdown: *breakdown,
+                },
+                full: chat::ContextEstimate {
+                    total: full_total.saturating_add(compacted),
+                    breakdown: full,
+                },
+                compacted,
             });
         }
-        crate::agent::Progress::ContextCompacted { summarized, dropped } => {
+        crate::agent::Progress::ContextCompacted {
+            summarized,
+            dropped,
+            removed_tokens,
+        } => {
             turn.summarized = turn.summarized.saturating_add(*summarized);
             turn.dropped = turn.dropped.saturating_add(*dropped);
+            turn.compacted_tokens = turn.compacted_tokens.max(*removed_tokens);
         }
         crate::agent::Progress::DraftPublished { name } => {
             // 设计稿固定规则：这一轮刚出完设计稿，UI 下一帧就把预览打开给用户看。
@@ -467,7 +532,7 @@ pub(crate) fn close_live_text_segment(output: &mut LiveOutput) {
     }
 }
 
-/// 状态行的发言人前缀：`前端工程师 · 前端实现 正在调用模型（第 18 轮）…`。
+/// 状态行的发言人前缀：`前端工程师 · 前端实现 正在调用模型（第 18 轮 · deepseek-chat）…`。
 /// 没有发言人（这一轮没有协作、也没声明过发言人）或文案为空时原样返回；文案里
 /// 本来就已经点了这位的名（比如协作成员的卡片状态「正在执行 前端工程师 · 前端
 /// 实现：…」）时也不再重复加前缀。
@@ -484,6 +549,23 @@ pub(crate) fn with_speaker(speaker: Option<&str>, status: String) -> String {
     }
 }
 
+/// 「正在调用模型」的文案：带上这次请求实际用的模型名（`deepseek-chat`），用户
+/// 一眼看得出当前是哪个模型在答。模型名未知（空串）时只报轮次。
+pub(crate) fn calling_model_text(round: usize, model: &str) -> String {
+    let model = model.trim();
+    if model.is_empty() {
+        crate::trf!(
+            "正在调用模型（第 {round} 轮）…",
+            "Calling model (round {round})…"
+        )
+    } else {
+        crate::trf!(
+            "正在调用模型（第 {round} 轮 · {model}）…",
+            "Calling model (round {round} · {model})…"
+        )
+    }
+}
+
 /// 状态行文案。`speaker` 是当前发言人（`姓名 · 角色`，见
 /// [`crate::agent::Progress::Speaking`]）：员工单聊 / 群聊里每一句进度都带上
 /// 是谁在说，群聊里成员轮换、组长接手时名字跟着换。`Speaking` 自己就是发言人
@@ -493,12 +575,9 @@ pub(crate) fn progress_text(
     speaker: Option<&str>,
 ) -> String {
     match event {
-        crate::agent::Progress::CallingModel { round } => with_speaker(
+        crate::agent::Progress::CallingModel { round, model } => with_speaker(
             speaker,
-            crate::trf!(
-                "正在调用模型（第 {round} 轮）…",
-                "Calling model (round {round})…"
-            ),
+            calling_model_text(*round, model),
         ),
         crate::agent::Progress::RunningTool {
             name,
@@ -531,6 +610,7 @@ pub(crate) fn progress_text(
         crate::agent::Progress::ContextCompacted {
             summarized,
             dropped,
+            ..
         } => with_speaker(
             speaker,
             if *summarized > 0 {
@@ -568,6 +648,7 @@ pub(crate) fn progress_text(
         | crate::agent::Progress::ToolHeartbeat { .. }
         | crate::agent::Progress::PlanUpdated { .. }
         | crate::agent::Progress::ModelUsage { .. }
+        | crate::agent::Progress::CliUsage { .. }
         | crate::agent::Progress::ContextEstimate { .. } => String::new(),
     }
 }
@@ -840,39 +921,71 @@ impl App {
         crate::workspace::conv_branch::ensure(root, conversation_id);
     }
 
-    /// 一轮结束的簿记：把这一轮的前镜像落盘，并把本对话的改动记成一次分支提交。
+    /// 一轮结束的簿记：把这一轮的前镜像落盘，把本对话的改动记成一次分支提交，并在
+    /// `auto_stage`（`prefs.auto_stage_ai`）开着时把这些改动 `git add` 进暂存区。
     ///
     /// 只在真的写过文件时才留下东西（没写的轮次不留空检查点）。任何失败都只是
     /// 少了一个「万一要回滚」的保险，绝不影响对话本身。
     ///
+    /// 暂存的名单取本应用这一轮的改动登记（[`crate::workspace::app_edits`]，本地 /
+    /// 远程都记）并在取出时清空：撤销暂存过的旧文件不会被下一轮重新放回暂存区。
+    ///
     /// 整段放后台线程：检查点写完盘还要跑五次 git（`read-tree` / `add` /
     /// `write-tree` / `commit-tree` / `update-ref`），在本仓库实测一次约 65ms，
     /// 放在 UI 线程上就是「每轮任务结束卡一下」的其中一块。分支信息与检查点列表
-    /// 都是渲染时现读磁盘的，所以后台跑完后收尾通知一次重画就够了。
+    /// 都是渲染时现读磁盘的；暂存真的改了东西时再取一次快照（`refresh_git`），没
+    /// 改就只通知重画。远程工作区没有检查点 / 影分支，只做暂存那一段（走 SSH）。
     fn spawn_end_turn_bookkeeping(
         &mut self,
         conversation_id: &str,
         turn: u64,
         target: &WorkspaceTarget,
+        auto_stage: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(root) = target.local_path().map(|path| path.to_path_buf()) else {
+        // 不管开没开自动暂存都要把登记取空：否则之后打开开关时，会把很久以前的改动
+        // 一口气暂存进来。
+        let changed = crate::workspace::app_edits::take(&target.project_key(), conversation_id);
+        let files = if auto_stage { changed } else { Vec::new() };
+        let target = target.clone();
+        if target.local_path().is_none() && files.is_empty() {
+            // 远程工作区没有检查点 / 影分支要落盘，也没有要暂存的文件：什么都不用做。
             return;
-        };
+        }
         let conversation_id = conversation_id.to_string();
         let task = cx.background_spawn(async move {
-            let recorded = crate::workspace::checkpoint::end_turn(&root, &conversation_id, turn);
-            if recorded.is_some() {
-                let _ = crate::workspace::conv_branch::record(&root, &conversation_id);
-            } else if crate::workspace::checkpoint::active_turn(&conversation_id) == Some(turn) {
-                // 这一轮确实开过、但一个文件都没写：把它从进行中的表里清掉，免得下一
-                // 次 `note_write` 把前镜像挂到一轮早就结束的记录上。
-                crate::workspace::checkpoint::abort_turn(&conversation_id);
+            if let Some(root) = target.local_path() {
+                let recorded = crate::workspace::checkpoint::end_turn(root, &conversation_id, turn);
+                if recorded.is_none() {
+                    if crate::workspace::checkpoint::active_turn(&conversation_id) == Some(turn) {
+                        // 这一轮确实开过、但一个文件都没写：把它从进行中的表里清掉，免得下一
+                        // 次 `note_write` 把前镜像挂到一轮早就结束的记录上。
+                        crate::workspace::checkpoint::abort_turn(&conversation_id);
+                    }
+                } else {
+                    let _ = crate::workspace::conv_branch::record(root, &conversation_id);
+                }
             }
+            // AI 改完的文件直接进暂存区（prefs.auto_stage_ai，默认开）：Git 面板里它们
+            // 落在「暂存的更改」里，点提交就行，不用先手动暂存。只暂存这条对话这一轮
+            // 自己改过的文件，别的对话与用户手改的文件保持原样；本地 / 远程同一套。
+            if files.is_empty() {
+                return 0;
+            }
+            target.stage_workspace_files(&files)
         });
-        cx.spawn(async move |this, cx| {
-            task.await;
-            let _ = this.update(cx, |_, cx| cx.notify());
+        cx.spawn_in(window, async move |this, cx| {
+            let staged = task.await;
+            let _ = this.update_in(cx, move |this, window, cx| {
+                // 暂存改了「暂存 / 未暂存」分区：重新取一次快照，否则面板还停在暂存
+                // 之前的列表上（回合收尾那次刷新可能比这里的 git add 先跑完）。
+                if staged > 0 {
+                    this.refresh_git(window, cx);
+                } else {
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -949,7 +1062,7 @@ impl App {
         // 员工单聊 / 员工群聊：这一轮一开始就有发言人（单聊是那位员工，群聊是组长；
         // 群聊里成员随后会各自声明，组长接手落地时再声明一次自己）。把发言人写进
         // 起始状态，状态行从第一句进度起就带着「姓名 · 角色」，不会只剩一句没有
-        // 署名的「正在调用模型（第 18 轮）…」。
+        // 署名的「正在调用模型（第 18 轮 · deepseek-chat）…」。
         let opening_speaker = self.opening_speaker_of(&conversation_id);
         let opening_status = opening_speaker.as_ref().map(|speaker| {
             progress_text(
@@ -1001,6 +1114,9 @@ impl App {
                             last_usage: guard.last_usage.clone(),
                             model_calls: guard.model_calls,
                             context: guard.context,
+                            paired_prompt: guard.paired_prompt,
+                            paired_sent: guard.paired_sent,
+                            paired_full: guard.paired_full,
                             summarized: guard.summarized,
                             dropped: guard.dropped,
                         },
@@ -1463,7 +1579,14 @@ impl App {
         }
         // 一轮结束的簿记（检查点落盘 + 影分支提交）：放在「这一轮是否被顶掉」的
         // 判断之前 —— 被顶掉的那一轮只要写过文件，它的前镜像同样要留住。
-        self.spawn_end_turn_bookkeeping(&conversation_id, turn, &ws_target, cx);
+        self.spawn_end_turn_bookkeeping(
+            &conversation_id,
+            turn,
+            &ws_target,
+            self.prefs.auto_stage_ai,
+            window,
+            cx,
+        );
         if self.chat_turn.get(&conversation_id).copied() != Some(turn) {
             self.mark_chat_dirty(cx);
             return;
@@ -1609,7 +1732,7 @@ impl App {
                         );
                     }
                     if outcome.wrote_files && self.ws.target() == ws_target {
-                        self.refresh_workspace(window, cx);
+                        self.auto_refresh_workspace(window, cx);
                     }
                     self.record_turn_context(&conversation_id, &turn_stats);
                     // 停下来等用户回答需求确认：也叫一声，用户可能正走开等着。
@@ -1682,21 +1805,52 @@ impl App {
                             items_text = items_text
                         )
                     };
-                    let options = if only_commands {
-                        vec![
-                            crate::ui::i18n::tr("允许执行", "Run").to_string(),
-                            crate::ui::i18n::tr("拒绝执行", "Deny").to_string(),
-                        ]
-                    } else {
-                        vec![
-                            crate::ui::i18n::tr("允许修改", "Allow changes").to_string(),
-                            crate::ui::i18n::tr("拒绝修改", "Deny changes").to_string(),
-                        ]
-                    };
                     let highlights = confirmation_highlights(&question, &commands);
-                    let confirmation =
+                    // 自动编辑模式下弹出来的只有高危命令：卡片改用带范围的操作栏
+                    // （允许一次 / 始终允许（本对话 · 始终）/ 拒绝（本次 · 本对话 ·
+                    // 始终））。「每次询问」的卡片照旧是「允许 / 拒绝」两个选项。
+                    let current_permission = self
+                        .chat_permission
+                        .get(&conversation_id)
+                        .map(|live| live.get())
+                        .unwrap_or(permission);
+                    let scoped = current_permission == PermissionMode::AutoEdit;
+                    // 之前选过「拒绝 · 本对话 / 始终」：这次不再问，卡片直接记成拒绝。
+                    let deny_forever = self.prefs.deny_high_risk_commands;
+                    let deny_chat = self
+                        .chat
+                        .conversation(&conversation_id)
+                        .is_some_and(|conv| conv.deny_high_risk);
+                    let auto_deny = scoped && (deny_forever || deny_chat);
+                    let confirmation = if scoped {
+                        RequirementConfirmation::permission(question, Vec::new())
+                            .with_highlights(highlights)
+                            .with_scoped_choices()
+                    } else {
+                        let options = if only_commands {
+                            vec![
+                                crate::ui::i18n::tr("允许执行", "Run").to_string(),
+                                crate::ui::i18n::tr("拒绝执行", "Deny").to_string(),
+                            ]
+                        } else {
+                            vec![
+                                crate::ui::i18n::tr("允许修改", "Allow changes").to_string(),
+                                crate::ui::i18n::tr("拒绝修改", "Deny changes").to_string(),
+                            ]
+                        };
                         RequirementConfirmation::permission(question, options)
-                            .with_highlights(highlights);
+                            .with_highlights(highlights)
+                    };
+                    let confirmation = if auto_deny {
+                        let answer = if deny_forever {
+                            crate::app::DENY_FOREVER.label()
+                        } else {
+                            crate::app::DENY_CHAT.label()
+                        };
+                        confirmation.resolved_with(answer)
+                    } else {
+                        confirmation
+                    };
                     let mut message_index = target;
                     if let Some(conv) = self.chat.conversation_mut(&conversation_id) {
                         match message_index {
@@ -1732,21 +1886,36 @@ impl App {
                             Some(message_index),
                             &item_notices,
                         );
-                        self.pending_writes.insert(
-                            conversation_id.clone(),
-                            PendingWrites {
-                                conversation_id: conversation_id.clone(),
-                                message_index,
-                                config,
-                                target: ws_target.clone(),
-                                permission,
-                                mode,
-                                pending,
-                            },
-                        );
+                        let pending_writes = PendingWrites {
+                            conversation_id: conversation_id.clone(),
+                            message_index,
+                            config,
+                            target: ws_target.clone(),
+                            permission,
+                            mode,
+                            pending,
+                        };
+                        if auto_deny {
+                            // 已选择「拒绝 · 本对话 / 始终」：不等用户点，卡片已经记成
+                            // 已确认，这一轮以拒绝继续（模型可以换个做法）。
+                            if outcome.wrote_files && self.ws.target() == ws_target {
+                                self.auto_refresh_workspace(window, cx);
+                            }
+                            self.record_turn_context(&conversation_id, &turn_stats);
+                            self.mark_chat_dirty(cx);
+                            self.continue_agent_turn(
+                                pending_writes,
+                                crate::agent::PendingDecision::Deny(None),
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        self.pending_writes.insert(conversation_id.clone(), pending_writes);
                     }
                     if outcome.wrote_files && self.ws.target() == ws_target {
-                        self.refresh_workspace(window, cx);
+                        self.auto_refresh_workspace(window, cx);
                     }
                     self.record_turn_context(&conversation_id, &turn_stats);
                     // 停下来等权限确认（写文件 / 执行命令）：同样提醒一声。
@@ -1934,15 +2103,29 @@ impl App {
     /// messages the turn had to summarize away or drop to fit the model window
     /// (so the composer can warn that the context was insufficient).
     pub(crate) fn record_turn_context(&mut self, conversation_id: &str, stats: &TurnStats) {
+        // Size of the conversation text as it stands now: the growth that is
+        // added on top of the provider anchor later is measured from here.
+        let local_estimate = self
+            .estimate_conversation_context(conversation_id)
+            .map(|estimate| estimate.total)
+            .unwrap_or(0);
         let Some(conv) = self.chat.conversation_mut(conversation_id) else {
             return;
         };
-        if let Some(estimate) = stats.context {
-            conv.stats.last_breakdown = estimate.breakdown;
+        if let Some(footprint) = stats.context {
+            conv.stats.last_breakdown = footprint.sent.breakdown;
+            conv.stats.last_full_breakdown = footprint.full.breakdown;
             conv.stats.last_message_count = conv.messages.len();
         }
         conv.stats.last_summarized = stats.summarized;
         conv.stats.last_dropped = stats.dropped;
+        conv.stats.record_context_anchor(
+            stats.paired_prompt,
+            stats.paired_sent,
+            stats.paired_full,
+            local_estimate,
+            conv.messages.len(),
+        );
     }
 
     /// Retry the failed model call of the active conversation right away.
@@ -2065,12 +2248,10 @@ impl App {
             cx.notify();
             return;
         };
-        let target = self
-            .chat
-            .find_conversation_project(conversation_id)
-            .and_then(|key| self.target_for_project_key(&key))
-            .unwrap_or_else(|| self.ws.target());
+        let target = self.conversation_workspace_target(conversation_id);
         let project_context = self.memory_prompt_context(conversation_id);
+        let (root_label, prompt_root) = self.conversation_prompt_root(conversation_id);
+        let artifacts_label = self.conversation_artifacts_label(conversation_id);
         let roster_for_prompt = self.roster_of_conversation(conversation_id).to_vec();
         let agent_for_prompt = self.conversation_agent(conversation_id);
         let (permission, mode, messages) = {
@@ -2094,11 +2275,11 @@ impl App {
             let messages = build_agent_messages_excluding_with_agent(
                 conv,
                 &roster_for_prompt,
-                &target.display_root(),
+                &root_label,
                 Some(message_index),
                 &project_context,
-                crate::preview::drafts::draft_dir_label(&target).as_deref(),
-                target.local_path(),
+                artifacts_label.as_deref(),
+                prompt_root.as_deref(),
                 agent_for_prompt.as_ref(),
             );
             (permission, mode, messages)
@@ -2196,9 +2377,11 @@ impl App {
             cx.notify();
             return;
         }
-        let target = self.ws.target();
+        let target = self.conversation_workspace_target(&conversation_id);
         self.chat_retry.remove(&conversation_id);
         let project_context = self.memory_prompt_context(&conversation_id);
+        let (root_label, prompt_root) = self.conversation_prompt_root(&conversation_id);
+        let artifacts_label = self.conversation_artifacts_label(&conversation_id);
         let roster_for_prompt = self.roster_of_conversation(&conversation_id).to_vec();
         let agent_for_prompt = self.conversation_agent(&conversation_id);
         let (permission, mode, messages) = {
@@ -2211,10 +2394,10 @@ impl App {
             let messages = build_agent_messages_with_agent(
                 conv,
                 &roster_for_prompt,
-                &target.display_root(),
+                &root_label,
                 &project_context,
-                crate::preview::drafts::draft_dir_label(&target).as_deref(),
-                target.local_path(),
+                artifacts_label.as_deref(),
+                prompt_root.as_deref(),
                 agent_for_prompt.as_ref(),
             );
             (permission, mode, messages)

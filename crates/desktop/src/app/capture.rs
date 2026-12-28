@@ -4,12 +4,10 @@
 //! agent 线程（后台）只做校验与写 `SKILL.md`；规则 / 记忆条目落在 `chat_store.json`
 //! 里，必须由主线程这边写（[`App::mark_chat_dirty`] 去抖落盘）。
 
-use std::path::Path;
-
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::agent::capture::{self, CaptureContext};
+use crate::agent::capture::{self, CaptureContext, SkillStore};
 use crate::chat::{
     self, CapabilityEntry, CapabilityKind, CaptureNotice, CaptureStatus,
 };
@@ -17,14 +15,43 @@ use crate::skill;
 use super::state::App;
 
 impl App {
+    /// 项目技能包写到哪里：本地项目是它的根目录，远程项目是远端主机上的同一个路径
+    /// （SSH）。主机配置没了（用户删了主机）就是 `None` —— 技能只能走建议条。
+    pub(crate) fn skill_store_for_project(&self, project_key: &str) -> Option<SkillStore> {
+        // 还没绑定项目的对话挂在保留的伪 key 上：那不是目录，不能往里写技能包。
+        if chat::is_unbound_key(project_key) {
+            return None;
+        }
+        let remote = self
+            .chat
+            .project(project_key)
+            .and_then(|project| project.remote.clone());
+        if let Some(remote) = remote {
+            return self.remote_skill_store(&remote.host_name, &remote.dir);
+        }
+        // 聊天记录里没有这条项目（只有项目 key）：`ssh://host/dir` 从 key 拆主机与目录。
+        if skill::is_remote_project_key(project_key) {
+            let (host_name, dir) = super::remote::split_remote_project_key(project_key)?;
+            return self.remote_skill_store(&host_name, &dir);
+        }
+        Some(SkillStore::Local(std::path::PathBuf::from(project_key)))
+    }
+
+    /// 远程主机的技能落盘去处：主机配置找不到就是 `None`。
+    fn remote_skill_store(&self, host_name: &str, dir: &str) -> Option<SkillStore> {
+        self.remote_target_for(host_name, dir)
+            .and_then(|target| target.remote().cloned())
+            .map(SkillStore::Remote)
+    }
+
     /// 这一轮可用的项目快照：项目根、自动沉淀开关、已有的规则 / 记忆 / 技能包
-    /// （去重靠它们）。没有项目、或项目是远程时对应的字段按实际情况留空。
+    /// （去重靠它们）。远程项目的技能包读 SSH 扫描缓存（还没扫过就是空的，写之前
+    /// 会再扫一次）。
     pub(crate) fn capture_context_for(&self, conversation_id: &str) -> CaptureContext {
         let Some(project) = self.conversation_project(conversation_id) else {
             return CaptureContext::off();
         };
-        let remote = project.path.starts_with("ssh://");
-        let root = (!remote).then(|| std::path::PathBuf::from(&project.path));
+        let remote = project.remote.is_some() || project.path.starts_with("ssh://");
         let mut existing: Vec<(CapabilityKind, String)> = Vec::new();
         for entry in &project.capabilities.rules {
             existing.push((
@@ -45,19 +72,14 @@ impl App {
                 existing.push((CapabilityKind::Memory, chat::normalize_capture_text(line)));
             }
         }
-        let existing_skills = root
-            .as_deref()
-            .map(|root| {
-                skill::project_skills(root)
-                    .skills
-                    .into_iter()
-                    .map(|skill| (skill.id, chat::normalize_capture_text(&skill.instruction)))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let existing_skills = skill::project_skills_for(&project.path)
+            .skills
+            .into_iter()
+            .map(|skill| (skill.id, chat::normalize_capture_text(&skill.instruction)))
+            .collect();
         CaptureContext {
             project_key: Some(project.path.clone()),
-            root,
+            skill_store: self.skill_store_for_project(&project.path),
             remote,
             auto: project.capabilities.auto,
             conversation_id: conversation_id.to_string(),
@@ -201,19 +223,16 @@ impl App {
             cx.notify();
             return;
         };
-        // 落盘：技能写文件，规则 / 记忆写条目。
+        // 落盘：技能写文件（本地目录或远端主机），规则 / 记忆写条目。
         let outcome: Result<String, String> = match kind {
-            CapabilityKind::Skill => {
-                let root = self.conversation_local_root(conversation_id);
-                match root {
-                    Some(root) => capture::apply_skill(&root, &title, &text),
-                    None => Err(crate::ui::i18n::tr(
-                        "远程项目不能写技能文件，改存为规则或记忆吧",
-                        "A remote project cannot hold skill files; save it as a rule or memory",
-                    )
-                    .to_string()),
-                }
-            }
+            CapabilityKind::Skill => match self.skill_store_for_project(&project_key) {
+                Some(store) => capture::apply_skill(&store, &title, &text),
+                None => Err(crate::ui::i18n::tr(
+                    "这个项目的技能文件没处可写（远程主机配置不见了）",
+                    "There is nowhere to write this project's skill file (its remote host is gone)",
+                )
+                .to_string()),
+            },
             CapabilityKind::Rule | CapabilityKind::Memory => {
                 let conv_title = self
                     .chat
@@ -292,8 +311,9 @@ impl App {
         let target = notice.target_id.clone();
         match kind {
             CapabilityKind::Skill => {
-                if let Some(root) = self.conversation_local_root(conversation_id) {
-                    if let Err(err) = skill::remove_project_skill(&root, &target) {
+                let project_key = self.chat.find_conversation_project(conversation_id);
+                if let Some(project_key) = project_key {
+                    if let Err(err) = self.remove_project_skill_package(&project_key, &target) {
                         self.set_capture_status(
                             conversation_id,
                             message_index,
@@ -398,23 +418,20 @@ impl App {
     ) {
         let mut notice: Option<String> = None;
         match kind {
-            CapabilityKind::Skill => {
-                let root = Path::new(path);
-                match skill::remove_project_skill(root, id) {
-                    Ok(()) => {
-                        notice = Some(
-                            crate::ui::i18n::tr("已删除这个项目技能", "Deleted the project skill")
-                                .to_string(),
-                        );
-                    }
-                    Err(err) => {
-                        notice = Some(crate::trf!(
-                            "删除技能包失败：{err}",
-                            "Could not delete the skill: {err}"
-                        ));
-                    }
+            CapabilityKind::Skill => match self.remove_project_skill_package(path, id) {
+                Ok(()) => {
+                    notice = Some(
+                        crate::ui::i18n::tr("已删除这个项目技能", "Deleted the project skill")
+                            .to_string(),
+                    );
                 }
-            }
+                Err(err) => {
+                    notice = Some(crate::trf!(
+                        "删除技能包失败：{err}",
+                        "Could not delete the skill: {err}"
+                    ));
+                }
+            },
             CapabilityKind::Rule | CapabilityKind::Memory => {
                 if let Some(project) = self.chat.project_mut(path) {
                     project.capabilities.remove(kind, id);
@@ -430,6 +447,19 @@ impl App {
         }
         self.mark_chat_dirty(cx);
         cx.notify();
+    }
+
+    /// 删掉项目自己的一个技能包（本地目录或远端主机）。
+    fn remove_project_skill_package(&self, project_key: &str, id: &str) -> Result<(), String> {
+        match self.skill_store_for_project(project_key) {
+            Some(SkillStore::Local(root)) => skill::remove_project_skill(&root, id),
+            Some(SkillStore::Remote(target)) => skill::remove_remote_project_skill(&target, id),
+            None => Err(crate::ui::i18n::tr(
+                "找不到这个项目的技能目录（远程主机配置不见了）",
+                "This project's skill folder is unreachable (its remote host is gone)",
+            )
+            .to_string()),
+        }
     }
 
     /// 提示条当前的内容（找不到就是 `None`）。
@@ -543,9 +573,7 @@ fn short_title(title: &str, limit: usize) -> String {
 }
 
 /// 这个项目的技能包（`.aiapp/skills/`）：项目详情页「能力」tab 与去重都用它。
+/// 远程项目读 SSH 扫描缓存（远端工作区刷新 / 打开项目详情时扫）。
 pub(crate) fn project_skill_packages(path: &str) -> Vec<skill::Skill> {
-    if path.starts_with("ssh://") {
-        return Vec::new();
-    }
-    skill::project_skills(Path::new(path)).skills
+    skill::project_skills_for(path).skills
 }

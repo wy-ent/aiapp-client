@@ -13,7 +13,7 @@ use crate::core::prefs::{self, AuthMethod, HostConfig};
 use crate::remote::ssh;
 use crate::workspace::target::{RemoteTarget, WorkspaceTarget};
 use crate::workspace::{self, TreeNode};
-use super::git::{patches_from_status_for, suggest_commit_message};
+use super::git::patches_from_status_for;
 use super::shell::{set_input, window_title};
 use super::state::{
     Activity, App, DevTab, LineKind, OpenTab, PatchItem, RemoteMainTab, RemoteScreen, TermLine,
@@ -133,7 +133,10 @@ pub(crate) fn collect_remote_refresh(
     // gathered here, so a refresh costs one chain instead of three.
     let meta_target = target.clone();
     let tabs_target = target.clone();
-    let (title, commits, remote, fresh_tabs, status, statuses, tree, selected, diff_stats, diff_text, patches) =
+    // 远端项目自己的技能包（`<dir>/.aiapp/skills/`）：顺带扫一次填进技能缓存
+    // （`/` 候选、项目详情「能力」tab 都读它）。扫不到不影响工作区刷新。
+    let skills_target = target.remote().cloned();
+    let (title, commits, remote, fresh_tabs, status, repos, statuses, tree, selected, diff_stats, diff_text, patches) =
         std::thread::scope(|scope| {
             let meta = scope.spawn(move || {
                 (
@@ -151,7 +154,13 @@ pub(crate) fn collect_remote_refresh(
                 }
                 fresh
             });
+            let skills_task = scope.spawn(move || {
+                if let Some(remote) = skills_target {
+                    let _ = crate::skill::scan_remote_project_skills(&remote);
+                }
+            });
             let status = target.git_status();
+            let repos = target.repo_statuses(&status);
             let statuses = target.tree_status_map(&status);
             let tree = target.scan_tree(&expanded, &statuses);
             // Same selection fallback as the local path: keep the selection
@@ -193,15 +202,17 @@ pub(crate) fn collect_remote_refresh(
             };
             let (title, commits, remote) = meta.join().unwrap_or_default();
             let fresh_tabs = tab_task.join().unwrap_or_default();
+            let _ = skills_task.join();
             (
-                title, commits, remote, fresh_tabs, status, statuses, tree, selected, diff_stats,
-                diff_text, patches,
+                title, commits, remote, fresh_tabs, status, repos, statuses, tree, selected,
+                diff_stats, diff_text, patches,
             )
         });
     WorkspaceRefresh {
         target,
         title,
         status,
+        repos,
         commits,
         remote,
         version,
@@ -331,6 +342,7 @@ impl App {
                     rel,
                     content: content.clone(),
                     saved: content.clone(),
+                    external: false,
                 });
                 self.ws.active_tab = 0;
                 self.ws.editor.update(cx, |editor, cx| {
@@ -339,20 +351,23 @@ impl App {
             }
         }
         self.git.status = snapshot.status;
+        self.git.repos = snapshot
+            .repos
+            .into_iter()
+            .map(|(entry, status)| super::state::GitRepo {
+                rel: entry.rel,
+                name: entry.name,
+                status,
+            })
+            .collect();
+        self.git.repo_ui.clear();
         self.git.commits = snapshot.commits;
         self.git.version = snapshot.version;
         self.git.remote = snapshot.remote;
         self.git.selected = snapshot.selected;
         self.git.diff_stats = snapshot.diff_stats;
         self.git.set_diff_text(snapshot.diff_text);
-        let suggested = suggest_commit_message(&self.git.status);
-        if self.git.message_text.trim().is_empty() && !suggested.trim().is_empty() {
-            self.git.message_text = suggested.clone();
-            self.git.message_ai = true;
-            self.git
-                .message
-                .update(cx, |state, cx| state.set_value(suggested, window, cx));
-        }
+        self.sync_repo_ui(window, cx);
         if !snapshot.patches.is_empty() {
             self.refresh_ai_patches(snapshot.patches);
         }
@@ -465,7 +480,31 @@ impl App {
         };
         let mut host = self.remote_form_host(cx);
         host.last_system = Some(report.system.clone());
-        self.prefs.upsert_host(host.clone());
+        // 正在编辑哪一台：左侧列表选中的那台主机（`None` = 新建连接）。按它就地
+        // 替换，改了连接名称也只是改名——按名字 upsert 会让改名变成多出一条。
+        let editing = self.remote.selected_host.clone();
+        let saved = match editing.as_deref() {
+            Some(original) => self.prefs.replace_host(original, host.clone()),
+            None => {
+                self.prefs.upsert_host(host.clone());
+                true
+            }
+        };
+        if !saved {
+            self.remote.test_report = None;
+            self.remote.test_error = Some(crate::trf!(
+                "已有一台叫「{}」的主机，换个连接名称再保存",
+                "A host named \"{}\" already exists; pick another name to save",
+                host.name
+            ));
+            cx.notify();
+            return;
+        }
+        if let Some(original) = editing.as_deref() {
+            if original != host.name {
+                self.migrate_renamed_host(original, &host, cx);
+            }
+        }
         let _ = prefs::save_prefs(&self.prefs);
         self.remote.selected_host = Some(host.name.clone());
         self.remote.entries = Vec::new();
@@ -508,6 +547,60 @@ impl App {
         }
         let _ = window;
         cx.notify();
+    }
+
+    /// 主机改名后的收尾：远程项目 key（`ssh://<旧名>/<目录>`）、按 key 命名的
+    /// 产物目录、SSH 密码、打开着的远程工作区与记住的项目 key 一起搬到新名字。
+    /// 项目 key 里的主机名是它们的标识，不跟着改就全成了「找不到主机」的孤儿。
+    fn migrate_renamed_host(&mut self, old_name: &str, host: &HostConfig, cx: &mut Context<Self>) {
+        let new_name = host.name.as_str();
+        let rekeyed = self.chat.rename_remote_host(old_name, new_name);
+        let prefix = format!("ssh://{old_name}/");
+        let rekey = |key: &str| -> String {
+            match key.strip_prefix(&prefix) {
+                Some(rest) => format!("ssh://{new_name}/{rest}"),
+                None => key.to_string(),
+            }
+        };
+        for (old_key, new_key) in rekeyed {
+            let old_dir = prefs::project_artifacts_dir(&old_key);
+            let new_dir = prefs::project_artifacts_dir(&new_key);
+            if old_dir.is_dir() && !new_dir.exists() {
+                let _ = std::fs::rename(&old_dir, &new_dir);
+            }
+        }
+        self.active_project = rekey(&self.active_project);
+        if let Some(last) = self.prefs.last_workspace.clone() {
+            let moved = rekey(&last);
+            if moved != last {
+                self.prefs.last_workspace = Some(moved);
+            }
+        }
+        if let Some(remote) = self.ws.remote.as_mut() {
+            if remote.host_name == old_name {
+                remote.host_name = host.name.clone();
+                remote.host = host.clone();
+            }
+        }
+        // 密码存在旧名字下面：搬到新名字，旧的那条清掉。
+        if let Some(password) = crate::core::credentials::read_ssh_password(old_name) {
+            let _ = crate::core::credentials::write_ssh_password(new_name, &password);
+        }
+        let _ = crate::core::credentials::delete_ssh_password(old_name);
+        self.mark_chat_dirty(cx);
+    }
+
+    /// 删掉左侧选中的那台主机（编辑态里的「删除主机」）：保存的主机与它名下的
+    /// SSH 密码一起清掉，表单回到「新建连接」。
+    pub(crate) fn remote_delete_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.remote.selected_host.clone() else {
+            return;
+        };
+        if self.prefs.remove_host(&name) {
+            let _ = prefs::save_prefs(&self.prefs);
+        }
+        let _ = crate::core::credentials::delete_ssh_password(&name);
+        self.remote_select_host(None, window, cx);
     }
 
     /// Open the currently connected remote directory as a first-class project

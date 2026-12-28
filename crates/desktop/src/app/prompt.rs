@@ -59,9 +59,9 @@ pub(crate) fn build_agent_messages(
     root_label: &str,
     project_context: &str,
     artifacts_dir: Option<&str>,
-    root: Option<&std::path::Path>,
+    project_key: Option<&str>,
 ) -> Vec<serde_json::Value> {
-    build_agent_messages_impl(conv, roster, root_label, None, project_context, artifacts_dir, root, None)
+    build_agent_messages_impl(conv, roster, root_label, None, project_context, artifacts_dir, project_key, None)
 }
 
 /// 带「这条对话选的智能体档案」的 [`build_agent_messages`]：档案的说明（系统提示）
@@ -72,10 +72,10 @@ pub(crate) fn build_agent_messages_with_agent(
     root_label: &str,
     project_context: &str,
     artifacts_dir: Option<&str>,
-    root: Option<&std::path::Path>,
+    project_key: Option<&str>,
     agent: Option<&crate::core::prefs::AgentProfile>,
 ) -> Vec<serde_json::Value> {
-    build_agent_messages_impl(conv, roster, root_label, None, project_context, artifacts_dir, root, agent)
+    build_agent_messages_impl(conv, roster, root_label, None, project_context, artifacts_dir, project_key, agent)
 }
 
 thread_local! {
@@ -94,7 +94,7 @@ pub(crate) fn context_estimate_key(
     conv: &Conversation,
     root_label: &str,
     project_context: &str,
-    root: Option<&std::path::Path>,
+    project_key: Option<&str>,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -105,8 +105,8 @@ pub(crate) fn context_estimate_key(
     conv.capability.label().hash(&mut hasher);
     // 换智能体档案会换掉系统提示与工具白名单，估算也要重算。
     conv.agent_id.hash(&mut hasher);
-    root.hash(&mut hasher);
-    for skill in conv.effective_skills_in(root) {
+    project_key.hash(&mut hasher);
+    for skill in conv.effective_skills_in(project_key) {
         skill.id.hash(&mut hasher);
         // 项目自建的技能包正文改了（重新沉淀）也要重算；内置 / 全局技能是常量，
         // 不必每帧哈希它们的长正文。
@@ -163,9 +163,9 @@ pub(crate) fn build_agent_messages_excluding(
     skip_index: Option<usize>,
     project_context: &str,
     artifacts_dir: Option<&str>,
-    root: Option<&std::path::Path>,
+    project_key: Option<&str>,
 ) -> Vec<serde_json::Value> {
-    build_agent_messages_impl(conv, roster, root_label, skip_index, project_context, artifacts_dir, root, None)
+    build_agent_messages_impl(conv, roster, root_label, skip_index, project_context, artifacts_dir, project_key, None)
 }
 
 /// 带智能体档案的 [`build_agent_messages_excluding`]（重试 / 继续一轮时用）。
@@ -176,10 +176,10 @@ pub(crate) fn build_agent_messages_excluding_with_agent(
     skip_index: Option<usize>,
     project_context: &str,
     artifacts_dir: Option<&str>,
-    root: Option<&std::path::Path>,
+    project_key: Option<&str>,
     agent: Option<&crate::core::prefs::AgentProfile>,
 ) -> Vec<serde_json::Value> {
-    build_agent_messages_impl(conv, roster, root_label, skip_index, project_context, artifacts_dir, root, agent)
+    build_agent_messages_impl(conv, roster, root_label, skip_index, project_context, artifacts_dir, project_key, agent)
 }
 
 /// Whether `text` contains any CJK ideograph — enough to tell a Chinese
@@ -333,7 +333,7 @@ pub(crate) fn project_capture_rule() -> String {
 ///
 /// 三项都随会话保存（不随每一轮变），所以和人设一起放在提示前部，权限 / 模式 /
 /// 计划进度这些易变的仍留在尾部，不破坏提供方的前缀缓存。
-pub(crate) fn capability_prompt_context(conv: &Conversation, root: Option<&std::path::Path>) -> String {
+pub(crate) fn capability_prompt_context(conv: &Conversation, project_key: Option<&str>) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "\nCapability: {} - {}\n",
@@ -345,7 +345,7 @@ pub(crate) fn capability_prompt_context(conv: &Conversation, root: Option<&std::
         out.push_str(prompt);
         out.push('\n');
     }
-    let skills = conv.effective_skills_in(root);
+    let skills = conv.effective_skills_in(project_key);
     if !skills.is_empty() {
         out.push_str("\nSkills enabled on this chat (listed in the Skills dropdown above the composer):\n");
         for skill in skills {
@@ -412,11 +412,12 @@ pub(crate) fn mentions_note(mentions: &[String]) -> String {
 
 /// 用户用 `/技能名` 引用的技能：和 `@` 提及一样附在那条用户消息的末尾（不进系统
 /// 提示，不同轮互不影响，也不破坏前缀缓存）。已删除 / 解析不到的技能直接跳过。
-/// `root` 是这个项目自己的根目录：项目自建的技能包（`.aiapp/skills/`）靠它解析。
-pub(crate) fn skill_refs_note(skills: &[String], root: Option<&std::path::Path>) -> String {
+/// `project_key` 是这个项目的 key（本地根目录或远程 `ssh://host/dir`）：项目自建的
+/// 技能包（`.aiapp/skills/`）靠它解析。
+pub(crate) fn skill_refs_note(skills: &[String], project_key: Option<&str>) -> String {
     let mut lines: Vec<String> = Vec::new();
     for id in skills {
-        if let Some(skill) = crate::skill::lookup_in(root, id) {
+        if let Some(skill) = crate::skill::lookup_in(project_key, id) {
             lines.push(format!("- {}: {}", skill.name(), skill.instruction()));
         }
     }
@@ -456,7 +457,7 @@ pub(crate) fn build_agent_messages_impl(
     skip_index: Option<usize>,
     project_context: &str,
     artifacts_dir: Option<&str>,
-    root: Option<&std::path::Path>,
+    project_key: Option<&str>,
     agent: Option<&crate::core::prefs::AgentProfile>,
 ) -> Vec<serde_json::Value> {
     let mode = conv.mode;
@@ -484,7 +485,7 @@ pub(crate) fn build_agent_messages_impl(
     system.push_str(&project_capture_rule());
     system.push_str(project_context);
     // 会话能力：能力说明、捆绑的技能与连接器。
-    system.push_str(&capability_prompt_context(conv, root));
+    system.push_str(&capability_prompt_context(conv, project_key));
     // 这条对话选的智能体档案（设置 → 智能体）：角色说明 + 自定义系统提示，以及
     // 工具白名单提示（工具定义本身也在 agent 循环里按白名单筛过）。
     system.push_str(&agent_prompt_context(agent));
@@ -602,7 +603,7 @@ pub(crate) fn build_agent_messages_impl(
         };
         // 用户用 `/` 引用的技能：同款附在这条消息末尾（提及段在前，技能段在后）。
         let content = if msg.role == Role::User && !msg.skills.is_empty() {
-            format!("{content}{}", skill_refs_note(&msg.skills, root))
+            format!("{content}{}", skill_refs_note(&msg.skills, project_key))
         } else {
             content
         };

@@ -408,36 +408,12 @@ fn panel_body(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
 }
 
 fn panel_foot(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
-    let on = app.prefs.run_auto_open_preview;
-    let auto_open = h_flex()
-        .id("run-auto-open")
-        .w_full()
-        .px(px(8.))
-        .py(px(7.))
-        .gap(px(8.))
-        .items_center()
-        .rounded(px(8.))
-        .cursor_pointer()
-        .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
-        .child(crate::views::settings::switch_knob(on))
-        .child(
-            div().flex_1().min_w_0().child(ui::t(
-                tr(
-                    "检测到本地地址后自动打开预览",
-                    "Open preview automatically when a local URL appears",
-                ),
-                11.,
-                theme::INK_3,
-            )),
-        )
-        .child(ui::t(tr("右侧浏览器", "Browser panel"), 10.5, theme::INK_4))
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_run_auto_open_preview(cx)));
-
-    // Node 包管理器（`npm` / `pnpm`）改在设置「终端与代码编辑」里选：面板底部只留预览开关。
-    let mut foot = v_flex().w_full().gap(px(2.)).child(auto_open);
+    // 运行输出里认出地址后不再自动打开预览（会打断人），预览一律由用户自己点：
+    // 运行面板上那个地址就是入口。底部只留远程工作区的端口转发。
+    let mut foot = v_flex().w_full().gap(px(2.));
     // 远程工作区：端口转发（自动识别到的 + 手动添加的）。
     if app.ws.remote.is_some() {
-        foot = foot.child(ui::hline(theme::LINE_SOFT)).child(port_forward_section(app, window, cx));
+        foot = foot.child(port_forward_section(app, window, cx));
     }
     foot.into_any_element()
 }
@@ -741,6 +717,22 @@ fn target_row(
         }
         InstallState::Idle | InstallState::Failed(_) => {}
     }
+    // 「终端」入口：运行一开始就已经把输出调到终端面板了，面板被关掉之后从这里
+    // 再打开（把这一目标的输出标签切到前面）。
+    if info.is_some() {
+        let open_id = target.id.clone();
+        meta = meta.child(
+            div()
+                .id(SharedString::from(format!("run-log-terminal-{}", target.id)))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .hover(|s| s.text_color(c(theme::INK_2)))
+                .child(ui::t(tr("终端", "Terminal"), 11., theme::INK_3))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_run_terminal(&open_id, window, cx);
+                })),
+        );
+    }
     // 行内日志开关：运行会话与安装会话共用一个开关（谁有输出就显示谁的）。
     if let Some(log_info) = info.as_ref().or(install.as_ref()) {
         let label = if expanded {
@@ -1016,41 +1008,53 @@ fn kind_badge(kind: RunTargetKind) -> Div {
     badge
 }
 
-/// 状态文字：`(要不要转圈, 文案, 颜色)`。
-fn status_badge(status: &RunStatus, elapsed_secs: u64) -> (bool, String, u32) {
+/// 状态文字：`(要不要转圈, 文案)`。深色终端底部的状态条用它（颜色由那边按
+/// 终端调色板给）。
+pub(crate) fn status_text(status: &RunStatus, elapsed_secs: u64) -> (bool, String) {
     match status {
-        RunStatus::Starting => (true, tr("启动中", "Starting").to_string(), theme::INK_3),
+        RunStatus::Starting => (true, tr("启动中", "Starting").to_string()),
         RunStatus::Running => (
             false,
             crate::trf!("运行中 · {}", "Running · {}", format_elapsed(elapsed_secs)),
-            theme::GREEN_INK,
         ),
-        RunStatus::Stopping => (true, tr("停止中", "Stopping").to_string(), theme::INK_3),
+        RunStatus::Stopping => (true, tr("停止中", "Stopping").to_string()),
         RunStatus::Exited { code, stopped } => {
             if *stopped {
-                (false, tr("已停止", "Stopped").to_string(), theme::INK_3)
+                (false, tr("已停止", "Stopped").to_string())
             } else {
                 match code {
-                    Some(0) => (
-                        false,
-                        tr("已退出 · 0", "Exited · 0").to_string(),
-                        theme::INK_3,
-                    ),
+                    Some(0) => (false, tr("已退出 · 0", "Exited · 0").to_string()),
                     Some(code) => (
                         false,
                         crate::trf!("失败 · 退出码 {}", "Failed · exit code {}", code),
-                        theme::RED_INK,
                     ),
-                    None => (false, tr("已退出", "Exited").to_string(), theme::INK_3),
+                    None => (false, tr("已退出", "Exited").to_string()),
                 }
             }
         }
-        RunStatus::Failed(_) => (
-            false,
-            tr("启动失败", "Failed to start").to_string(),
-            theme::RED_INK,
-        ),
+        RunStatus::Failed(_) => (false, tr("启动失败", "Failed to start").to_string()),
     }
+}
+
+/// 状态文字在浅色底上的颜色（运行面板的行内状态用它）。
+fn status_color(status: &RunStatus) -> u32 {
+    match status {
+        RunStatus::Running => theme::GREEN_INK,
+        RunStatus::Failed(_) => theme::RED_INK,
+        // 用户自己停的、或者退出码是 0 的，都按「已停止 / 已退出」用中性色。
+        RunStatus::Exited { code, stopped }
+            if !stopped && matches!(code, Some(code) if *code != 0) =>
+        {
+            theme::RED_INK
+        }
+        _ => theme::INK_3,
+    }
+}
+
+/// 状态文字 + 颜色：`(要不要转圈, 文案, 颜色)`。
+fn status_badge(status: &RunStatus, elapsed_secs: u64) -> (bool, String, u32) {
+    let (spinning, text) = status_text(status, elapsed_secs);
+    (spinning, text, status_color(status))
 }
 
 /// 行内日志：深色终端块，显示最后 8 行（更高时块内滚动）。

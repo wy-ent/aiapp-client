@@ -17,13 +17,12 @@ use crate::preview;
 use crate::remote::ssh;
 use crate::workspace::target::{RemoteTarget, WorkspaceTarget};
 use crate::workspace::{self, TreeNode};
-use super::git::suggest_commit_message;
 use super::remote::{
     browse_items_from_entries, join_remote_path, parse_remote_project_key, remote_parent_path,
 };
 use super::shell::{set_input, window_title};
 use super::state::{
-    Activity, App, DevTab, LineKind, OpenTab, PatchItem, TermLine, TermSession, TermTab,
+    Activity, App, DevTab, GitRepo, LineKind, OpenTab, PatchItem, TermLine, TermSession, TermTab,
     MAX_TERM_SESSIONS,
 };
 
@@ -36,6 +35,9 @@ pub(crate) struct WorkspaceRefresh {
     pub(crate) target: WorkspaceTarget,
     pub(crate) title: String,
     pub(crate) status: GitStatus,
+    /// 工作区下的每个仓库各自的状态（Git 面板的仓库列表用），与
+    /// `discover_repos` 同序。
+    pub(crate) repos: Vec<(git::RepoEntry, GitStatus)>,
     pub(crate) commits: Vec<GitCommit>,
     pub(crate) remote: Option<String>,
     pub(crate) version: String,
@@ -72,7 +74,7 @@ pub(crate) fn collect_local_refresh(
     let version = git::version();
     let meta_target = target.clone();
     let tabs_target = target.clone();
-    let (title, status, statuses, tree, selected, diff_stats, diff_text, patches, commits, remote, fresh_tabs) =
+    let (title, status, repos, statuses, tree, selected, diff_stats, diff_text, patches, commits, remote, fresh_tabs) =
         std::thread::scope(|scope| {
             // `git log` and `git remote -v` are independent of the status: run
             // them on a sibling thread instead of queueing behind it.
@@ -90,6 +92,7 @@ pub(crate) fn collect_local_refresh(
             });
             let title = target.title();
             let status = target.git_status();
+            let repos = target.repo_statuses(&status);
             let statuses = target.tree_status_map(&status);
             let tree = target.scan_tree(&expanded, &statuses);
             // Keep the selection while the file is still changed, otherwise
@@ -137,6 +140,7 @@ pub(crate) fn collect_local_refresh(
             (
                 title,
                 status,
+                repos,
                 statuses,
                 tree,
                 selected,
@@ -152,6 +156,7 @@ pub(crate) fn collect_local_refresh(
         target,
         title,
         status,
+        repos,
         commits,
         remote,
         version,
@@ -204,7 +209,7 @@ impl App {
             .tabs
             .iter()
             .enumerate()
-            .filter(|(_, tab)| !tab.dirty())
+            .filter(|(_, tab)| !tab.dirty() && !tab.external)
             .map(|(index, tab)| (index, tab.rel.clone()))
             .collect();
         let task = cx.background_spawn(async move {
@@ -271,6 +276,15 @@ impl App {
             }
         }
         self.git.status = snapshot.status;
+        self.git.repos = snapshot
+            .repos
+            .into_iter()
+            .map(|(entry, status)| GitRepo {
+                rel: entry.rel,
+                name: entry.name,
+                status,
+            })
+            .collect();
         self.git.commits = snapshot.commits;
         self.git.version = snapshot.version;
         self.git.remote = snapshot.remote;
@@ -308,9 +322,7 @@ impl App {
             // ran before the background refresh came back.
             self.mark_chat_dirty(cx);
         }
-        if self.git.message_text.trim().is_empty() {
-            self.regenerate_commit_message(window, cx);
-        }
+        self.sync_repo_ui(window, cx);
         cx.notify();
     }
 
@@ -318,18 +330,79 @@ impl App {
     /// field of the snapshot costs git processes (or SSH round-trips), so all
     /// of it happens on a background thread.
     pub(crate) fn refresh_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 提交框的「▼」菜单在刷新时收起：动作做完了、或者切了仓库 / 工作区，
+        // 菜单不该还挂在面板上。
+        self.git_menu_open = None;
         self.spawn_workspace_refresh(None, window, cx);
+    }
+
+    /// 自动触发的后台刷新（一个回合写完文件、保存文件、终端命令之后）：一次要起好几个
+    /// git 进程再走一遍目录树。轻量模式下跳过，等用户手动刷新（Git 面板顶上的「刷新」，
+    /// 或者打开 Git 面板时那一次刷新）。
+    pub(crate) fn auto_refresh_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prefs.light_mode {
+            return;
+        }
+        self.refresh_workspace(window, cx);
+    }
+
+    /// [`App::auto_refresh_workspace`] 的 Git 版本（保存文件、终端命令之后）。
+    pub(crate) fn auto_refresh_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prefs.light_mode {
+            return;
+        }
+        self.refresh_git(window, cx);
+    }
+
+    /// 把本应用刚改过的文件 `git add` 进暂存区（后台执行；本地 / 远程同一套，远程走
+    /// SSH）。`files` 是**工作区相对**路径，多仓库工作区里按路径前缀归到各自的仓库。
+    ///
+    /// 暂存完重新取一次 git 快照 —— 暂存改变了「暂存 / 未暂存」的分区，不刷新面板就
+    /// 还停在暂存之前的样子。轻量模式下只通知重画（与 [`App::auto_refresh_git`] 一致）。
+    pub(crate) fn spawn_auto_stage_files(
+        &mut self,
+        files: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if files.is_empty() {
+            return;
+        }
+        let target = self.ws.target().clone();
+        let light = self.prefs.light_mode;
+        let task = cx.background_spawn(async move { target.stage_workspace_files(&files) });
+        cx.spawn_in(window, async move |this, cx| {
+            task.await;
+            let _ = this.update_in(cx, move |this, window, cx| {
+                if light {
+                    cx.notify();
+                } else {
+                    this.refresh_git(window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// The synchronous local refresh the offscreen snapshot harness drives: it
     /// renders right after, so it cannot wait for a background task.
     pub(crate) fn refresh_git_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.git_menu_open = None;
         if self.ws.target().is_remote() {
             self.spawn_workspace_refresh(None, window, cx);
             return;
         }
         let target = self.ws.target();
         self.git.status = target.git_status();
+        self.git.repos = target
+            .repo_statuses(&self.git.status)
+            .into_iter()
+            .map(|(entry, status)| GitRepo {
+                rel: entry.rel,
+                name: entry.name,
+                status,
+            })
+            .collect();
         self.git.commits = target.git_log(8);
         self.git.version = git::version();
         self.git.remote = target.git_remote_summary();
@@ -353,9 +426,7 @@ impl App {
         }
         self.refresh_diff();
         self.update_ai_patches();
-        if self.git.message_text.trim().is_empty() {
-            self.regenerate_commit_message(window, cx);
-        }
+        self.sync_repo_ui(window, cx);
         cx.notify();
     }
 
@@ -399,6 +470,7 @@ impl App {
                     rel: rel.to_string(),
                     content: file.content.clone(),
                     saved: file.content,
+                    external: false,
                 });
                 let index = self.ws.tabs.len() - 1;
                 self.activate_tab(index, window, cx);
@@ -444,14 +516,31 @@ impl App {
         let Some(tab) = self.ws.tabs.get(self.ws.active_tab).cloned() else {
             return;
         };
-        match self.ws.target().write_text_file(&tab.rel, &tab.content) {
+        // 工作区外的文件按绝对路径写回原处；工作区里的走工作区目标（本地 / 远程）。
+        let written = if tab.external {
+            crate::workspace::write_external_file(&tab.rel, &tab.content)
+        } else {
+            self.ws.target().write_text_file(&tab.rel, &tab.content)
+        };
+        match written {
             Ok(()) => {
                 let saved = tab.content.clone();
                 if let Some(tab) = self.ws.tabs.get_mut(self.ws.active_tab) {
                     tab.saved = saved;
                 }
-                self.dev_notice = Some(crate::trf!("已保存 {}", "Saved {}", tab.rel));
-                self.refresh_git(window, cx);
+                self.dev_notice = Some(crate::trf!("已保存 {}", "Saved {}", tab.label()));
+                if tab.external {
+                    cx.notify();
+                } else {
+                    // 保存进 git 暂存区（prefs.auto_stage_ai，默认开）：编辑器里改的文件
+                    // 也不用再点一次「暂存」，直接可以提交。远程工作区走同一条路径；暂存
+                    // 完那次刷新就把快照取回来了，所以这里不再重复刷新。
+                    if self.prefs.auto_stage_ai {
+                        self.spawn_auto_stage_files(vec![tab.rel.clone()], window, cx);
+                    } else {
+                        self.auto_refresh_git(window, cx);
+                    }
+                }
             }
             Err(err) => {
                 self.dev_notice = Some(err);
@@ -484,7 +573,12 @@ impl App {
     }
 
     /// 把焦点交给当前终端的输入框（切终端 / 新建 / 关掉之后都要跟着走）。
+    ///
+    /// 运行输出标签没有输入框（命令由「运行」按钮管），不抢焦点。
     fn focus_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ws.term_kind().is_run() {
+            return;
+        }
         let input = self.ws.term_input();
         input.update(cx, |state, cx| state.focus(window, cx));
     }
@@ -527,11 +621,15 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if index >= self.ws.term_sessions.len() || index == self.ws.term_active {
+        if index >= self.ws.term_sessions.len() {
             return;
         }
-        self.ws.term_active = index;
-        self.focus_terminal(window, cx);
+        // 点会话标签就是要看这个标签的正文：之前停在「输出 / 问题」页也切回来。
+        self.ws.term_tab = TermTab::Terminal;
+        if index != self.ws.term_active {
+            self.ws.term_active = index;
+            self.focus_terminal(window, cx);
+        }
         cx.notify();
     }
 
@@ -562,6 +660,8 @@ impl App {
             return;
         }
         self.ws.term_tab = TermTab::Terminal;
+        // 命令写进普通终端的回滚内容里：当前要是运行输出标签，先挪回普通终端。
+        self.ws.focus_shell_term();
         self.ws
             .push_term_line(TermLine::new(format!("$ {command}"), LineKind::Prompt));
         self.ws.output_lines.clear();
@@ -605,7 +705,7 @@ impl App {
                 }
             }
         }
-        self.refresh_git(window, cx);
+        self.auto_refresh_git(window, cx);
         self.focus_terminal(window, cx);
         cx.notify();
     }
@@ -650,6 +750,8 @@ impl App {
 
     pub(crate) fn open_dir_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_dir_open = true;
+        // 「打开工作目录」不是给某条对话挑工作区：清掉上次的对话模式标记。
+        self.open_dir_for_conversation = false;
         self.open_dir_error = None;
         self.more_menu_open = false;
         self.reset_open_dir_browse();
@@ -885,17 +987,71 @@ impl App {
 
     pub(crate) fn cancel_open_dir(&mut self, cx: &mut Context<Self>) {
         self.open_dir_open = false;
+        self.open_dir_for_conversation = false;
         self.open_dir_error = None;
         cx.notify();
     }
 
     pub(crate) fn submit_open_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.open_dir_input.read(cx).value().to_string();
-        if self.open_dir_remote {
+        if self.open_dir_for_conversation {
+            self.submit_conversation_remote_dir(&raw, window, cx);
+        } else if self.open_dir_remote {
             self.open_remote_dir_and_close(&raw, window, cx);
         } else {
             self.open_dir_and_close(&raw, window, cx);
         }
+    }
+
+    /// 对话模式（「选择工作区 → 远程开发（SSH）…」）下的提交：校验主机与路径后
+    /// 把当前对话绑到那个远端目录；校验不过就留在弹窗里，把原因写进
+    /// `open_dir_error`。
+    pub(crate) fn submit_conversation_remote_dir(
+        &mut self,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dir = raw.trim().to_string();
+        if dir.is_empty() {
+            self.open_dir_error = Some(crate::ui::i18n::tr(
+                "请输入远程工作目录路径",
+                "Please enter the remote working directory path",
+            ).to_string());
+            cx.notify();
+            return;
+        }
+        let Some(host_name) = self.open_dir_host.clone() else {
+            self.open_dir_error = Some(crate::ui::i18n::tr(
+                "请选择一个远程主机",
+                "Please select a remote host",
+            ).to_string());
+            cx.notify();
+            return;
+        };
+        if !self.prefs.hosts.iter().any(|h| h.name == host_name) {
+            self.open_dir_error = Some(crate::trf!(
+                "找不到远程主机配置：{host_name}",
+                "Remote host config not found: {host_name}"
+            ));
+            cx.notify();
+            return;
+        }
+        if !self.bind_conversation_to_remote_dir(&host_name, &dir, window, cx) {
+            self.open_dir_error = Some(crate::ui::i18n::tr(
+                "这条对话已经绑定项目，不能再换工作区",
+                "This chat is already bound to a project and cannot switch workspace",
+            ).to_string());
+            cx.notify();
+            return;
+        }
+        self.open_dir_open = false;
+        self.open_dir_for_conversation = false;
+        self.open_dir_error = None;
+        self.chat_bind_menu_open = false;
+        self.mark_chat_dirty(cx);
+        self.focus_chat_input(window, cx);
+        cx.notify();
     }
 
     /// Open a remote directory (from the open-dir modal) as a project.
@@ -1176,19 +1332,15 @@ impl App {
             self.ws.tree.clear();
             self.ws.tree_error = None;
             self.git.status = GitStatus::default();
+            // 换了工作区：上一个工作区的仓库列表与每个仓库的提交框状态都作废。
+            self.git.repos.clear();
+            self.git.repo_ui.clear();
             self.git.commits.clear();
             self.git.selected = None;
             self.git.clear_diff_text();
             self.git.diff_stats = DiffStats::default();
             self.git.version = git::version();
             self.git.remote = None;
-            self.git.last_result = None;
-            self.git.auto_stage = true;
-            self.git.message_text.clear();
-            self.git.message_ai = true;
-            self.git
-                .message
-                .update(cx, |state, cx| state.set_value(String::new(), window, cx));
             self.spawn_remote_load(target, window, cx);
             cx.notify();
             return;
@@ -1214,6 +1366,7 @@ impl App {
                     rel,
                     content: file.content.clone(),
                     saved: file.content,
+                    external: false,
                 });
                 self.ws.active_tab = 0;
             }
@@ -1228,7 +1381,15 @@ impl App {
         let commits = target.git_log(8);
         let version = git::version();
         let remote = target.git_remote_summary();
-        let suggested = suggest_commit_message(&status);
+        let repos: Vec<GitRepo> = target
+            .repo_statuses(&status)
+            .into_iter()
+            .map(|(entry, status)| GitRepo {
+                rel: entry.rel,
+                name: entry.name,
+                status,
+            })
+            .collect();
         let selected = status
             .unstaged
             .first()
@@ -1241,18 +1402,16 @@ impl App {
         let diff_stats = git::diff_stats(&diff_text);
 
         self.git.status = status;
+        self.git.repos = repos;
+        // 换工作区：每个仓库重新开始一份提交框状态（旧的草稿不带过来）。
+        self.git.repo_ui.clear();
         self.git.commits = commits;
         self.git.selected = selected;
         self.git.set_diff_text(diff_text);
         self.git.diff_stats = diff_stats;
-        self.git.message_text = suggested.clone();
-        self.git.message_ai = true;
-        self.git.last_result = None;
         self.git.version = version;
         self.git.remote = remote;
-        self.git
-            .message
-            .update(cx, |state, cx| state.set_value(suggested, window, cx));
+        self.sync_repo_ui(window, cx);
         cx.notify();
     }
 }

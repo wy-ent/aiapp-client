@@ -80,6 +80,7 @@ pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
         8 => single_column(global_memory_card(app, window, cx)),
         crate::app::SETTINGS_CONNECTORS => single_column(connectors_card(app, cx)),
         crate::app::SETTINGS_AGENTS => crate::views::agents::agents_page(app, cx),
+        crate::app::SETTINGS_DEBUG => single_column(debug_card(app, cx)),
         _ => div().into_any_element(),
     };
 
@@ -296,6 +297,14 @@ fn settings_nav(app: &App, cx: &mut Context<App>) -> AnyElement {
             None,
             cx,
         ))
+        .child(nav_item(
+            "settings-nav-debug",
+            IconName::Bug,
+            crate::ui::i18n::tr("调试", "Debug"),
+            crate::app::SETTINGS_DEBUG,
+            None,
+            cx,
+        ))
         .child(group(crate::ui::i18n::tr("关于", "About")))
         .child(nav_item(
             "settings-nav-about",
@@ -425,6 +434,44 @@ fn toggle_pill(
         }))
 }
 
+/// 「已开启 / 已关闭」胶囊开关：外观和 [`toggle_pill`] 一样，切哪个设置由调用方给
+/// （带上 `window`，需要刷新的开关用得到）。
+fn on_off_pill(
+    id: &'static str,
+    on: bool,
+    toggle: impl Fn(&mut App, &mut Window, &mut Context<App>) + 'static,
+    cx: &mut Context<App>,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .h(px(22.))
+        .px(px(8.))
+        .rounded(px(999.))
+        .gap(px(4.))
+        .items_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .bg(c(if on { theme::GREEN_50 } else { theme::SURFACE_SOFT }))
+        .when(on, |s| s.child(ui::dot(theme::GREEN)))
+        .child(
+            div()
+                .text_size(px(11.))
+                .line_height(relative(1.))
+                .font_weight(ui::ui_medium())
+                .text_color(c(if on {
+                    theme::GREEN_INK
+                } else {
+                    theme::INK_3
+                }))
+                .child(if on {
+                    crate::ui::i18n::tr("已开启", "On")
+                } else {
+                    crate::ui::i18n::tr("已关闭", "Off")
+                }),
+        )
+        .on_click(cx.listener(move |this, _, window, cx| toggle(this, window, cx)))
+}
+
 // -------------------------------------------------------------------------
 // Git & version control
 // -------------------------------------------------------------------------
@@ -437,6 +484,7 @@ fn git_card_view(app: &App, cx: &mut Context<App>) -> AnyElement {
         .unwrap_or_else(|| crate::ui::i18n::tr("未配置远程仓库", "Remote not configured").to_string());
     let check_secrets = app.prefs.check_secrets;
     let pull_rebase = app.prefs.pull_rebase;
+    let auto_stage_ai = app.prefs.auto_stage_ai;
 
     let field_row = |label: &'static str,
                      state: &Entity<InputState>,
@@ -539,18 +587,25 @@ fn git_card_view(app: &App, cx: &mut Context<App>) -> AnyElement {
                         )
                         .child(
                             h_flex()
+                                .id("settings-auto-stage-ai")
                                 .w_full()
                                 .items_start()
                                 .gap(px(8.))
-                                .child(check_box(true))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
+                                .child(check_box(auto_stage_ai))
                                 .child(
                                     div()
                                         .flex_1()
                                         .text_size(px(11.))
                                         .line_height(relative(1.5))
                                         .text_color(c(theme::INK_2))
-                                        .child(crate::ui::i18n::tr("用 AI 根据变更生成提交信息建议", "Use AI to suggest a commit message from changes")),
-                                ),
+                                        .child(crate::ui::i18n::tr("AI 或编辑器改完文件后自动暂存（本地与远程），可直接提交", "Stage files changed by AI or the editor automatically (local and remote) so they can be committed right away")),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_auto_stage_ai(cx);
+                                })),
                         ),
                 ),
         )
@@ -699,11 +754,13 @@ fn remote_card_view(app: &App, cx: &mut Context<App>) -> AnyElement {
 // Terminal & editor preferences
 // -------------------------------------------------------------------------
 
+/// 设置页里三个步进器共用的回调分发：`kind` 0 = 代码字体、1 = 终端行高、
+/// 2 = 对话字号（见 [`stepper`]）。
 fn step_pref(app: &mut App, kind: u8, delta: f32, cx: &mut Context<App>) {
-    if kind == 0 {
-        app.step_font_size(delta, cx);
-    } else {
-        app.step_line_height(delta, cx);
+    match kind {
+        0 => app.step_font_size(delta, cx),
+        1 => app.step_line_height(delta, cx),
+        _ => app.step_chat_font_size(delta, cx),
     }
 }
 
@@ -766,8 +823,8 @@ fn stepper(
     kind: u8,
     cx: &mut Context<App>,
 ) -> AnyElement {
-    let dec_delta = if kind == 0 { -1.0 } else { -0.1 };
-    let inc_delta = if kind == 0 { 1.0 } else { 0.1 };
+    // 终端行高按 0.1 步进，两个字号按 1px 步进。
+    let (dec_delta, inc_delta) = if kind == 1 { (-0.1, 0.1) } else { (-1.0, 1.0) };
     let minus = stepper_button(
         dec_id,
         "−",
@@ -781,6 +838,19 @@ fn stepper(
         cx,
     );
     stepper_shell(minus, value, plus)
+}
+
+/// 「对话字号」步进器：开发者设置页与普通模式设置页的外观卡片共用（两处显示和
+/// 行为必须一致）。显示的是生效值（已按区间钳过），一次 1px。
+pub(crate) fn chat_font_stepper(app: &App, cx: &mut Context<App>) -> AnyElement {
+    let label = format!("{:.0} px", app.prefs.chat_font_size_clamped());
+    stepper(
+        "settings-chat-font-dec",
+        "settings-chat-font-inc",
+        label,
+        2,
+        cx,
+    )
 }
 
 /// 限流参数的步进器：点击后按 `delta` 调整并立刻同步到请求闸门。
@@ -848,7 +918,22 @@ fn editor_card_view(app: &App, cx: &mut Context<App>) -> AnyElement {
     let lh_label = format!("{:.1}", app.prefs.terminal_line_height);
     let auto_save = app.prefs.auto_save;
     let show_indent = app.prefs.show_indent;
+    let lsp_auto_start = app.prefs.lsp_auto_start;
+    let light_mode = app.prefs.light_mode;
     let shell = app.prefs.shell.clone();
+
+    let lsp_auto_start_pill = on_off_pill(
+        "settings-lsp-auto-start",
+        lsp_auto_start,
+        |this, _window, cx| this.toggle_lsp_auto_start(cx),
+        cx,
+    );
+    let light_mode_pill = on_off_pill(
+        "settings-light-mode",
+        light_mode,
+        |this, window, cx| this.toggle_light_mode(window, cx),
+        cx,
+    );
 
     let auto_save_pill = toggle_pill(
         "settings-auto-save",
@@ -966,7 +1051,81 @@ fn editor_card_view(app: &App, cx: &mut Context<App>) -> AnyElement {
                 .child(key_row(
                     crate::ui::i18n::tr("文件图标与缩进提示", "File icons and indent guides"),
                     indent_pill.into_any_element(),
+                ))
+                .child(key_row(
+                    crate::ui::i18n::tr(
+                        "进入 IDE 时自动启动语言服务",
+                        "Start language services when entering IDE",
+                    ),
+                    lsp_auto_start_pill.into_any_element(),
+                ))
+                .child(key_row(
+                    crate::ui::i18n::tr("轻量模式", "Light mode"),
+                    light_mode_pill.into_any_element(),
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .pt(px(6.))
+                        .text_size(px(10.5))
+                        .line_height(relative(1.4))
+                        .text_color(c(theme::INK_4))
+                        .child(crate::ui::i18n::tr(
+                            "轻量模式：不启动语言服务，并暂停 Git / 文件树的后台自动刷新与可运行目标检测（在 Git 面板里手动刷新）。",
+                            "Light mode: language services stay off, and Git / file-tree auto refresh and run-target detection are paused (refresh manually from the Git panel).",
+                        )),
+                ),
+        )
+        .into_any_element()
+}
+
+// -------------------------------------------------------------------------
+// Debug
+// -------------------------------------------------------------------------
+
+/// 设置 → 调试：目前只有「调试模式」一个开关。开启后预览面板工具栏与界面顶栏都
+/// 显示「选择元素」按钮，点一下即可把选中的元素发给对话。
+fn debug_card(app: &App, cx: &mut Context<App>) -> AnyElement {
+    use crate::ui::i18n::tr;
+
+    let on = app.prefs.debug_mode;
+    let row = h_flex()
+        .id("settings-debug-mode")
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(14.))
+        .py(px(6.))
+        .cursor_pointer()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(3.))
+                .child(ui::t(tr("调试模式", "Debug mode"), 12., theme::INK))
+                .child(ui::t(
+                    tr(
+                        "开启后，预览面板和界面顶栏都显示「选择元素」按钮，点一下即可把元素发到对话",
+                        "When on, the preview panel and the top bar both show \"Select element\": click it, then click any element to send it to the chat",
+                    ),
+                    10.5,
+                    theme::INK_4,
                 )),
+        )
+        .child(ui::switch(on))
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_debug_mode(window, cx)));
+
+    ui::card()
+        .p(px(15.))
+        .child(
+            v_flex()
+                .w_full()
+                .gap(px(2.))
+                .child(card_header(
+                    tr("调试", "Debug"),
+                    Some(tr("排错用的开关，平常保持关闭。", "Troubleshooting switches; keep them off normally.").to_string()),
+                ))
+                .child(row),
         )
         .into_any_element()
 }
@@ -1570,6 +1729,186 @@ fn model_status_view(result: &Result<String, String>, cx: &mut Context<App>) -> 
     }
 }
 
+/// 「可用模型」下拉：获取到模型列表后，那些模型收进这里多选（不再平铺成一大片标签）。
+///
+/// 收起时只占一行：已选几个 + 头一个名字（两个以内就都写出来）；点开是一列带复选框
+/// 的选项（可滚动）+ 底部「全选 / 清空 / 已选 N / 总数」。
+fn model_dropdown_field(app: &App, model: &ModelConfig, cx: &mut Context<App>) -> AnyElement {
+    let total = app.settings_model_list.len();
+    let picked: Vec<&String> = app
+        .settings_model_list
+        .iter()
+        .filter(|id| model.model_enabled(id))
+        .collect();
+    let open = app.settings_model_dropdown_open;
+
+    let count = picked.len();
+    let summary: SharedString = if count == 0 {
+        crate::trf!("选择模型（共 {total} 个）", "Choose models ({total} total)").into()
+    } else {
+        crate::trf!("已选 {count} 个模型", "{count} models selected").into()
+    };
+    // 收起时顺带露一手选了哪些：两个以内全写出来，再多就只写第一个 + 「等」。
+    let names: Option<String> = if count == 0 {
+        None
+    } else if count <= 2 {
+        Some(
+            picked
+                .iter()
+                .map(|id| id.as_str())
+                .collect::<Vec<_>>()
+                .join("、"),
+        )
+    } else {
+        Some(crate::trf!("{} 等", "{} etc.", picked[0]))
+    };
+
+    let trigger = h_flex()
+        .id("model-dropdown-trigger")
+        .w_full()
+        .h(px(32.))
+        .px(px(9.))
+        .gap(px(8.))
+        .items_center()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c(if open { theme::BRAND_600 } else { theme::LINE }))
+        .bg(c(theme::SURFACE_SOFT))
+        .cursor_pointer()
+        .child(ui::t(summary, 12., theme::INK))
+        .children(names.map(|names| ui::t(names, 10.5, theme::INK_4)))
+        .child(div().flex_1())
+        .child(ui::icon(
+            if open {
+                IconName::ChevronUp
+            } else {
+                IconName::ChevronDown
+            },
+            12.,
+            theme::INK_3,
+        ))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.settings_model_dropdown_open = !this.settings_model_dropdown_open;
+            cx.notify();
+        }));
+
+    div()
+        .relative()
+        .w_full()
+        .child(trigger)
+        .when(open, |s| {
+            s.child(deferred(model_dropdown_panel(app, model, cx)))
+        })
+        .into_any_element()
+}
+
+/// 「可用模型」下拉展开的面板：一列带复选框的模型（可滚动）+ 底部动作条。
+fn model_dropdown_panel(app: &App, model: &ModelConfig, cx: &mut Context<App>) -> AnyElement {
+    let total = app.settings_model_list.len();
+    let count = app
+        .settings_model_list
+        .iter()
+        .filter(|id| model.model_enabled(id))
+        .count();
+
+    let mut list = v_flex().w_full().gap(px(1.));
+    for (index, id) in app.settings_model_list.iter().enumerate() {
+        let id_click = id.clone();
+        let active = model.model_enabled(id);
+        // 主模型（「模型」输入框里那个）就是这个配置的默认模型：改不了勾，只标一下。
+        let primary = model.model.trim() == id.trim();
+        let mut row = h_flex()
+            .id(("model-pick", index))
+            .w_full()
+            .h(px(28.))
+            .px(px(8.))
+            .gap(px(8.))
+            .items_center()
+            .rounded(px(6.))
+            .when(active, |s| s.bg(c(theme::BRAND_50)))
+            .when(!primary, |s| {
+                s.cursor_pointer().hover(|h| h.bg(c(theme::SURFACE_SOFT)))
+            })
+            .child(check_box(active))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(ui::mono(
+                        id.clone(),
+                        11.5,
+                        if active { theme::INK } else { theme::INK_2 },
+                    )),
+            );
+        if primary {
+            row = row.child(ui::t(crate::ui::i18n::tr("默认", "Default"), 9.5, theme::INK_4));
+        } else {
+            row = row.on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_model_enabled(&id_click, cx);
+            }));
+        }
+        list = list.child(row);
+    }
+
+    let footer_link = |id: &'static str, label: &'static str| {
+        div()
+            .id(id)
+            .cursor_pointer()
+            .text_size(px(10.5))
+            .font_weight(ui::ui_medium())
+            .text_color(c(theme::BRAND_600))
+            .child(label)
+    };
+
+    v_flex()
+        .id("model-dropdown-panel")
+        .absolute()
+        .top(px(36.))
+        .left(px(0.))
+        .right(px(0.))
+        .rounded(px(10.))
+        .bg(c(theme::SURFACE))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .shadow_md()
+        .occlude()
+        .child(
+            div()
+                .id("model-fetch-scroll")
+                .w_full()
+                .max_h(px(216.))
+                .overflow_y_scroll()
+                .p(px(5.))
+                .child(list),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .gap(px(12.))
+                .items_center()
+                .px(px(10.))
+                .py(px(7.))
+                .border_t_1()
+                .border_color(c(theme::LINE_SOFT))
+                .child(
+                    footer_link("model-dropdown-all", crate::ui::i18n::tr("全选", "Select all"))
+                        .on_click(cx.listener(|this, _, _, cx| this.enable_all_models(cx))),
+                )
+                .child(
+                    footer_link("model-dropdown-none", crate::ui::i18n::tr("清空", "Clear"))
+                        .on_click(cx.listener(|this, _, _, cx| this.disable_all_models(cx))),
+                )
+                .child(div().flex_1())
+                .child(ui::t(
+                    crate::trf!("已选 {count} / {total}", "{count} of {total} selected"),
+                    10.,
+                    theme::INK_4,
+                )),
+        )
+        .into_any_element()
+}
+
 fn model_editor_card(
     app: &App,
     model: &ModelConfig,
@@ -1706,95 +2045,11 @@ fn model_editor_card(
         form = form.child(model_status_view(status, cx));
     }
 
-    // 同一个配置（同一个地址 + API Key）下可以开多个模型：获取到的列表是一排可多选的
-    // 标签，点一下勾上 / 取消勾；勾上的都进「已开启的模型」，对话的模型下拉会把它们
-    // 逐个列出来。
+    // 同一个配置（同一个地址 + API Key）下可以开多个模型：获取到的列表收进一个下拉里
+    // 多选（复选框 + 可滚动），勾上的都进「已开启的模型」，对话的模型下拉会把它们逐个
+    // 列出来。
     if !app.settings_model_list.is_empty() {
-        let mut grid = h_flex().w_full().flex_wrap().gap(px(5.));
-        for (index, id) in app.settings_model_list.iter().enumerate() {
-            let id_click = id.clone();
-            let active = model.model_enabled(id);
-            let primary = model.model.trim() == id.trim();
-            let mut chip = div()
-                .id(("model-pick", index))
-                .h(px(24.))
-                .px(px(8.))
-                .rounded(px(999.))
-                .border_1()
-                .border_color(c(if active {
-                    theme::BRAND
-                } else {
-                    theme::LINE
-                }))
-                .bg(c(if active {
-                    theme::BRAND_50
-                } else {
-                    theme::SURFACE
-                }))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .flex_shrink_0()
-                .hover(|s| s.border_color(c(theme::BRAND_600)))
-                .text_size(px(10.5))
-                .line_height(relative(1.))
-                .text_color(c(if active {
-                    theme::BRAND_600
-                } else {
-                    theme::INK_2
-                }));
-            if active {
-                chip = chip.child(ui::icon(
-                    IconName::Check,
-                    10.,
-                    if primary { theme::BRAND_600 } else { theme::BRAND },
-                ));
-            }
-            chip = chip.child(id.clone());
-            if primary {
-                chip = chip.child(ui::t(
-                    crate::ui::i18n::tr("默认", "Default"),
-                    9.5,
-                    theme::INK_4,
-                ));
-            } else {
-                chip = chip.cursor_pointer().on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.toggle_model_enabled(&id_click, cx);
-                    },
-                ));
-            }
-            grid = grid.child(chip);
-        }
-        form = form.child(
-            v_flex()
-                .w_full()
-                .gap(px(4.))
-                .child(ui::eyebrow(
-                    crate::trf!(
-                        "可用模型（{}）· 可多选",
-                        "Available models ({}) · pick several",
-                        app.settings_model_list.len()
-                    ),
-                    theme::INK_3,
-                ))
-                .child(
-                    div()
-                        .id("model-fetch-scroll")
-                        .w_full()
-                        .max_h(px(132.))
-                        .overflow_y_scroll()
-                        .child(grid),
-                )
-                .child(ui::t(
-                    crate::ui::i18n::tr(
-                        "点一下开启 / 取消；开启的模型都会出现在对话的模型下拉里。",
-                        "Click to turn a model on or off; every enabled model shows up in the chat model dropdown.",
-                    ),
-                    10.,
-                    theme::INK_4,
-                )),
-        );
+        form = form.child(model_dropdown_field(app, model, cx));
     }
 
     // 已开启的模型（主模型 + 勾上的）：没重新获取模型列表时（比如重启后）也看得到、
@@ -2195,6 +2450,15 @@ fn appearance_card(app: &App, _window: &mut Window, cx: &mut Context<App>) -> An
                 .child(key_row(
                     tr("界面语言", "Language"),
                     lang_row.into_any_element(),
+                ))
+                .child(key_row(
+                    tr("对话字号", "Chat font size"),
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(ui::t(tr("对话正文", "Chat body text"), 11., theme::INK_4))
+                        .child(chat_font_stepper(app, cx))
+                        .into_any_element(),
                 ))
                 .child(ui::t(
                     tr(

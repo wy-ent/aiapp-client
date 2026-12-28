@@ -144,10 +144,13 @@ pub fn run_members(
                             &sink,
                         ) {
                             Ok(result) => {
-                                // Count the tokens the member really spent.
+                                // Count the tokens the member really spent and
+                                // the calls it took (its own loop may have run
+                                // several rounds).
                                 progress(Progress::ModelUsage {
                                     round: 0,
                                     usage: result.usage.clone(),
+                                    calls: result.model_calls.max(1),
                                 });
                                 MemberReport {
                                     member,
@@ -517,6 +520,7 @@ pub fn run_group(
                 progress(Progress::ModelUsage {
                     round: 0,
                     usage: result.usage.clone(),
+                    calls: result.model_calls.max(1),
                 });
                 let text = result.text.trim().to_string();
                 if text.is_empty() {
