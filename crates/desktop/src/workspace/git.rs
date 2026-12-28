@@ -975,16 +975,72 @@ pub fn commit_checked(
 }
 
 pub fn push(root: &Path) -> Result<String, String> {
-    run_git(root, &["push"])
+    let mut exec = |args: &[&str]| run_git(root, args);
+    run_with_upstream_fallback(&mut exec, &["push"], true)
 }
 
 pub fn pull_rebase(root: &Path) -> Result<String, String> {
-    run_git(root, &["pull", "--rebase"])
+    let mut exec = |args: &[&str]| run_git(root, args);
+    run_with_upstream_fallback(&mut exec, &["pull", "--rebase"], false)
 }
 
 /// `git pull --no-rebase`：与 [`pull_rebase`] 相对，关掉「推送前变基」时「同步」用它。
 pub fn pull_merge(root: &Path) -> Result<String, String> {
-    run_git(root, &["pull", "--no-rebase"])
+    let mut exec = |args: &[&str]| run_git(root, args);
+    run_with_upstream_fallback(&mut exec, &["pull", "--no-rebase"], false)
+}
+
+/// 跑 `git pull` / `git push`；当前分支没配置上游时补上 `<remote> <当前分支>`。
+///
+/// `git checkout -b dev` 建出来的分支没有上游，这时 `git pull` / `git push` 会
+/// 直接失败（`There is no tracking information for the current branch`），用户点
+/// 「同步」只看到一句 git 报错。这里退回 `origin <分支>`（远端不叫 origin 时用
+/// 唯一的那个远端），推送再带上 `--set-upstream` 记住，下次就不必兜底了。
+///
+/// `exec` 是真正执行 git 的地方：本地仓库用 [`run_git`]，SSH 上的仓库用远端执行。
+pub(crate) fn run_with_upstream_fallback(
+    exec: &mut dyn FnMut(&[&str]) -> Result<String, String>,
+    args: &[&str],
+    set_upstream: bool,
+) -> Result<String, String> {
+    if exec(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_ok() {
+        return exec(args);
+    }
+    // 分离 HEAD（没在任何分支上）没有分支名可补，让 git 自己报错。
+    let Ok(branch_out) = exec(&["symbolic-ref", "--quiet", "--short", "HEAD"]) else {
+        return exec(args);
+    };
+    let branch = branch_out.trim();
+    if branch.is_empty() {
+        return exec(args);
+    }
+    let remote = fallback_remote(exec);
+    let mut full: Vec<&str> = args.to_vec();
+    if set_upstream {
+        full.push("--set-upstream");
+    }
+    full.push(&remote);
+    full.push(branch);
+    exec(&full)
+}
+
+/// 没配上游时兜底用的远端：优先 `origin`，否则用唯一的那个远端，都不是就仍用 `origin`。
+fn fallback_remote(exec: &mut dyn FnMut(&[&str]) -> Result<String, String>) -> String {
+    let Ok(out) = exec(&["remote"]) else {
+        return "origin".to_string();
+    };
+    let names: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.contains(&"origin") {
+        return "origin".to_string();
+    }
+    match names.as_slice() {
+        [only] => (*only).to_string(),
+        _ => "origin".to_string(),
+    }
 }
 
 /// 当前 HEAD 的完整哈希；还没有提交时返回 `None`。
@@ -2266,5 +2322,65 @@ mod tests {
             pretty_url("https://github.com/acme/crm-app.git"),
             "github.com/acme/crm-app"
         );
+    }
+
+    /// 没有上游的分支（`git checkout -b dev` 之后 `git push origin dev`，没带 `-u`）
+    /// 也要能「同步」：pull / push 自动补成 `origin <当前分支>`，推送顺手把上游记住。
+    #[test]
+    fn syncs_branch_without_upstream() {
+        let root = temp_dir("no-upstream");
+        let remote = root.join("remote.git");
+        let remote_arg = remote.to_string_lossy().to_string();
+        let git_in = |dir: &Path, args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+        };
+        let ok = |dir: &Path, args: &[&str]| git_in(dir, args).map(|o| o.status.success()).unwrap_or(false);
+        // 没装 git 的环境直接跳过，不让测试假失败。
+        if !ok(&root, &["init", "-q", "--bare", &remote_arg]) {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        assert!(ok(&root, &["clone", "-q", &remote_arg, "work"]));
+        let work = root.join("work");
+        std::fs::write(work.join("a.txt"), "v1\n").unwrap();
+        assert!(ok(&work, &["add", "-A"]));
+        assert!(ok(&work, &["commit", "-q", "-m", "init"]));
+        assert!(ok(&work, &["push", "-q", "-u", "origin", "HEAD"]));
+        // dev 分支：推到远端存在，但本地没配上游。
+        assert!(ok(&work, &["checkout", "-q", "-b", "dev"]));
+        std::fs::write(work.join("b.txt"), "v1\n").unwrap();
+        assert!(ok(&work, &["add", "-A"]));
+        assert!(ok(&work, &["commit", "-q", "-m", "dev1"]));
+        assert!(ok(&work, &["push", "-q", "origin", "dev"]));
+        assert!(run_git(&work, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_err());
+
+        // 另一个人往 dev 上推了一条，work 要先拉下来再推。
+        assert!(ok(&root, &["clone", "-q", &remote_arg, "peer"]));
+        let peer = root.join("peer");
+        assert!(ok(&peer, &["checkout", "-q", "-b", "dev", "origin/dev"]));
+        std::fs::write(peer.join("c.txt"), "v1\n").unwrap();
+        assert!(ok(&peer, &["add", "-A"]));
+        assert!(ok(&peer, &["commit", "-q", "-m", "dev2"]));
+        assert!(ok(&peer, &["push", "-q", "origin", "dev"]));
+
+        set_active_repo(None);
+        pull_rebase(&work).unwrap();
+        let log = run_git(&work, &["log", "--format=%s"]).unwrap();
+        assert!(log.contains("dev2"), "{log}");
+        push(&work).unwrap();
+        // 推完之后上游记住了，下次不用再兜底。
+        let upstream = run_git(&work, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+            .unwrap_or_default();
+        assert_eq!(upstream.trim(), "origin/dev");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

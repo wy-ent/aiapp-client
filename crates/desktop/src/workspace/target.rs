@@ -336,14 +336,14 @@ impl WorkspaceTarget {
     pub fn git_push(&self) -> Result<String, String> {
         match self {
             WorkspaceTarget::Local(root) => git::push(root),
-            WorkspaceTarget::Remote(r) => remote_git_run(r, &["push"]),
+            WorkspaceTarget::Remote(r) => remote_git_run_fallback(r, &["push"], true),
         }
     }
 
     pub fn git_pull_rebase(&self) -> Result<String, String> {
         match self {
             WorkspaceTarget::Local(root) => git::pull_rebase(root),
-            WorkspaceTarget::Remote(r) => remote_git_run(r, &["pull", "--rebase"]),
+            WorkspaceTarget::Remote(r) => remote_git_run_fallback(r, &["pull", "--rebase"], false),
         }
     }
 
@@ -351,7 +351,9 @@ impl WorkspaceTarget {
     pub fn git_pull_merge(&self) -> Result<String, String> {
         match self {
             WorkspaceTarget::Local(root) => git::pull_merge(root),
-            WorkspaceTarget::Remote(r) => remote_git_run(r, &["pull", "--no-rebase"]),
+            WorkspaceTarget::Remote(r) => {
+                remote_git_run_fallback(r, &["pull", "--no-rebase"], false)
+            }
         }
     }
 
@@ -915,6 +917,16 @@ fn remote_git_run(r: &RemoteTarget, args: &[&str]) -> Result<String, String> {
     remote_git_run_at(r, &resolve_remote_repo_rel(r), args)
 }
 
+/// [`remote_git_run`] 加上「没有上游」的兜底，规则与本地 [`git::run_with_upstream_fallback`] 一致。
+fn remote_git_run_fallback(
+    r: &RemoteTarget,
+    args: &[&str],
+    set_upstream: bool,
+) -> Result<String, String> {
+    let mut exec = |args: &[&str]| remote_git_run(r, args);
+    git::run_with_upstream_fallback(&mut exec, args, set_upstream)
+}
+
 /// [`remote_git_run`] inside one explicit repository (`rel` relative to the
 /// workspace dir; "" = the dir itself), used by the repository list.
 fn remote_git_run_at(r: &RemoteTarget, rel: &str, args: &[&str]) -> Result<String, String> {
@@ -1173,14 +1185,14 @@ fn remote_git_commit_and_push(
         return Ok(crate::trf!("已提交 {hash}", "Committed {hash}"));
     }
     if prefs.pull_rebase {
-        remote_git_run(r, &["pull", "--rebase"]).map_err(|e| {
+        remote_git_run_fallback(r, &["pull", "--rebase"], false).map_err(|e| {
             crate::trf!(
                 "已提交 {hash}，但拉取变基失败：{e}",
                 "Committed {hash}, but pull --rebase failed: {e}"
             )
         })?;
     }
-    remote_git_run(r, &["push"]).map_err(|e| {
+    remote_git_run_fallback(r, &["push"], true).map_err(|e| {
         crate::trf!(
             "已提交 {hash}，但推送失败：{e}",
             "Committed {hash}, but push failed: {e}"
