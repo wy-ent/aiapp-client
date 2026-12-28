@@ -45,7 +45,8 @@ DerivedData/
 
 # System
 .DS_Store
-/crates/desktop/Cargo.lock
+# crates/desktop/Cargo.lock 是提交进仓库的：桌面端 CI 用 `cargo build --locked`
+# 编译，锁文件在库里才能保证 CI 与本机解析出同一批依赖版本。
 
 # 桌面客户端 CI 打包产物
 /dist/
