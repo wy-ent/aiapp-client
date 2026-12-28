@@ -156,11 +156,16 @@ docker compose up -d
 Release (GitHub Actions, triggered by tag):
 
 ```bash
-git tag -a v0.1.0-alpha.2 -m "aiapp desktop 0.1.0-alpha.2"
-git push origin v0.1.0-alpha.2   # builds macOS(arm64/x64) + Windows and creates a GitHub Release
+# dev build: compiled and packed only — the zip stays in the Actions artifacts, no Release
+git tag -a v0.1.0-dev -m "aiapp desktop 0.1.0-dev"
+git push origin v0.1.0-dev
+
+# pre-release / stable: builds macOS(arm64/x64) + Windows and creates a GitHub Release
+git tag -a v0.1.0 -m "aiapp desktop 0.1.0"
+git push origin v0.1.0
 ```
 
-The tag must point at a commit that contains `.github/workflows/desktop.yml`, otherwise GitHub finds no workflow to run.
+A tag containing `-dev` produces Actions artifacts only; `-alpha` / `-beta` / `-rc` publishes a Pre-release; a plain version tag publishes a full Release. The tag must point at a commit that contains `.github/workflows/desktop.yml`, otherwise GitHub finds no workflow to run.
 
 ## Prerequisites
 

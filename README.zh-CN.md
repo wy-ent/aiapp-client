@@ -156,11 +156,16 @@ docker compose up -d
 发版（GitHub Actions 按标签触发）：
 
 ```bash
-git tag -a v0.1.0-alpha.2 -m "aiapp desktop 0.1.0-alpha.2"
-git push origin v0.1.0-alpha.2   # 编译 macOS(arm64/x64) + Windows，并自动建 GitHub Release
+# 开发中的调试版本：只编译打包，zip 留在 Actions 的 artifact 里，不进 Releases
+git tag -a v0.1.0-dev -m "aiapp desktop 0.1.0-dev"
+git push origin v0.1.0-dev
+
+# 预发布 / 正式版：编译 macOS(arm64/x64) + Windows，并自动建 GitHub Release
+git tag -a v0.1.0 -m "aiapp desktop 0.1.0"
+git push origin v0.1.0
 ```
 
-标签必须打在包含 `.github/workflows/desktop.yml` 的提交上，否则 GitHub 找不到工作流不会跑。
+标签含 `-dev` 只出 Actions 产物；含 `-alpha` / `-beta` / `-rc` 发布为 Pre-release；不带后缀的版本号标签发布为正式 Release。标签必须打在包含 `.github/workflows/desktop.yml` 的提交上，否则 GitHub 找不到工作流不会跑。
 
 ## 环境要求
 
