@@ -11,6 +11,27 @@
 
 ---
 
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/ai-home.png" alt="The AI page: just say what you want"><br><b>AI page</b> · just say what you want; projects and chats on the left</td>
+    <td width="50%"><img src="assets/screenshots/code-mode.png" alt="CODE mode: workbench and chat side by side"><br><b>CODE mode</b> · file tree, editor, terminals, chat docked on the right</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/ai-team.png" alt="AI team group chat"><br><b>AI team</b> · several members in one group, each with their own plan</td>
+    <td width="50%"><img src="assets/screenshots/team-market.png" alt="Team market"><br><b>Team market</b> · one-click install of apps inside the organisation</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/my-apps.png" alt="My apps"><br><b>My apps</b> · open, keep editing, export a backup</td>
+    <td width="50%"><img src="assets/screenshots/project-detail.png" alt="Project detail"><br><b>Project detail</b> · team, memory, requirements and artifacts on one page</td>
+  </tr>
+</table>
+
+<sub>Screenshots are rendered offscreen by the desktop client itself (`AIAPP_SNAPSHOT_SCENARIO=<scenario> cargo run --features snapshot -- --snapshot`) — the real UI, not mockups.</sub>
+
+---
+
 ## What it is
 
 aiapp is an AI hub on your computer. It does two things:

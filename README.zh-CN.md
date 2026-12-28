@@ -11,6 +11,27 @@
 
 ---
 
+## 界面预览
+
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/ai-home.png" alt="AI 页：说一句话开始"><br><b>AI 页</b> · 说一句话开始，左边是项目与对话</td>
+    <td width="50%"><img src="assets/screenshots/code-mode.png" alt="CODE 模式：工作台与对话同屏"><br><b>CODE 模式</b> · 文件树、编辑器、终端，对话挂在右边</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/ai-team.png" alt="AI 团队群聊"><br><b>AI 团队</b> · 几位员工拉群协作，各自列计划</td>
+    <td width="50%"><img src="assets/screenshots/team-market.png" alt="团队市场"><br><b>团队市场</b> · 组织内的应用一键安装</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/my-apps.png" alt="我的应用"><br><b>我的应用</b> · 打开、继续改、导出备份</td>
+    <td width="50%"><img src="assets/screenshots/project-detail.png" alt="项目详情"><br><b>项目详情</b> · 团队、记忆、需求、产物一页看完</td>
+  </tr>
+</table>
+
+<sub>截图由桌面端离屏渲染直接生成（`AIAPP_SNAPSHOT_SCENARIO=<场景> cargo run --features snapshot -- --snapshot`），是界面的真实样子，不是画的效果图。</sub>
+
+---
+
 ## 它是什么
 
 aiapp 是一个 AI 智能中心，做两件事：
