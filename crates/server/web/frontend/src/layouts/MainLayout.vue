@@ -43,7 +43,6 @@ import {
 } from '../stores/app';
 import { AiappApi, type GenJob, type MarketApp } from '../shared/api';
 import type { Lang } from '../i18n';
-import { openLocalPath, resetAppDockIcon } from '../shared/desktop';
 import ModelSettings from '../components/ModelSettings.vue';
 import CopyChip from '../components/CopyChip.vue';
 import { errorToast } from '../shared/copy';
@@ -1261,15 +1260,6 @@ async function loadConfigFile() {
   }
 }
 
-async function openConfigFile() {
-  if (!configPath.value) return;
-  try {
-    await openLocalPath(configPath.value);
-  } catch {
-    ElMessage.info(configPath.value);
-  }
-}
-
 async function saveConfigFile() {
   configSaving.value = true;
   try {
@@ -1305,14 +1295,8 @@ function initial(name?: string) {
   return (name || '?').charAt(0).toUpperCase();
 }
 
-// The shell window restores the default Dock icon; a focused mini app sets its own.
-function restoreDockIcon() {
-  void resetAppDockIcon();
-}
-
 /** Refocusing the window can collapse and reset the chat log's scroll offset. */
 function onWindowFocus() {
-  restoreDockIcon();
   restoreChatScroll();
 }
 
@@ -1323,7 +1307,6 @@ function onVisibilityChange() {
 onMounted(() => {
   window.addEventListener('focus', onWindowFocus);
   document.addEventListener('visibilitychange', onVisibilityChange);
-  restoreDockIcon();
   restoreChatScroll();
   void checkOnboarding();
   void checkLicense();
@@ -1973,7 +1956,6 @@ onBeforeUnmount(() => {
                         {{ t('publish') }}
                       </el-button>
                       <el-button
-                        v-if="!store.isDesktopShell"
                         size="small"
                         text
                         type="primary"
@@ -2038,7 +2020,6 @@ onBeforeUnmount(() => {
                         {{ store.canRunHere(app) ? t('run') : t('open_on_desktop') }}
                       </el-button>
                       <el-button
-                        v-if="!store.isDesktopShell"
                         size="small"
                         text
                         type="primary"
@@ -2192,7 +2173,6 @@ onBeforeUnmount(() => {
                   {{ store.canRunHere(app) ? t('open') : t('open_on_desktop') }}
                 </el-button>
                 <el-button
-                  v-if="!store.isDesktopShell"
                   size="small"
                   text
                   type="primary"
@@ -2323,7 +2303,6 @@ onBeforeUnmount(() => {
               <div class="config-head">
                 <p class="config-path">{{ configPath }}</p>
                 <div class="config-head-actions">
-                  <el-button size="small" @click="openConfigFile">{{ t('open_config_file') }}</el-button>
                   <el-button size="small" @click="showOnboarding = true">{{ t('restart_guide') }}</el-button>
                 </div>
               </div>
@@ -2509,10 +2488,9 @@ onBeforeUnmount(() => {
       </el-alert>
       <div v-if="store.sso.enabled" class="sso-block">
         <el-divider>{{ t('or') }}</el-divider>
-        <el-button v-if="!store.isDesktopShell" class="sso-btn" @click="store.loginWithSso()">
+        <el-button class="sso-btn" @click="store.loginWithSso()">
           {{ store.sso.name || t('enterprise_login') }}
         </el-button>
-        <p v-else class="sso-hint">{{ t('sso_desktop_hint') }}</p>
       </div>
       <template #footer>
         <el-button text @click="authMode = authMode === 'login' ? 'register' : 'login'">
@@ -3484,13 +3462,6 @@ onBeforeUnmount(() => {
 
 .sso-btn {
   width: 100%;
-}
-
-.sso-hint {
-  margin: 4px 0 0;
-  color: #6b7280;
-  font-size: 12px;
-  line-height: 1.5;
 }
 
 .sso-alert {

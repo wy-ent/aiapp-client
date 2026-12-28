@@ -59,13 +59,8 @@ pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
 // Explorer
 // -------------------------------------------------------------------------
 
-fn file_icon(name: &str) -> IconName {
-    if name.ends_with(".js") || name.ends_with(".html") || name.ends_with(".css") {
-        IconName::FileCode
-    } else {
-        IconName::File
-    }
-}
+// 文件的图标与颜色统一走 `ui::file_icon`：目录是固定的琥珀色，文件按类型上色
+// （见那个模块的表），两者在树里一眼分得开。
 
 /// Folder name + local/remote pill, shared by the workbench explorer and the
 /// sidebar file tab.
@@ -79,7 +74,11 @@ pub fn explorer_folder_row(app: &App) -> AnyElement {
         .gap(px(6.))
         .items_center()
         .flex_shrink_0()
-        .child(ui::icon(IconName::FolderOpen, 14., theme::BRAND_600))
+        .child(ui::icon(
+            IconName::FolderOpen,
+            14.,
+            crate::ui::file_icon::FOLDER,
+        ))
         .child(
             div()
                 .flex_1()
@@ -99,23 +98,35 @@ pub fn explorer_folder_row(app: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// Scrollable file tree. `open_in_code` makes a clicked file switch to the code
-/// activity first — the sidebar tab is also visible from the chat page.
+/// 预览面板此刻显示的工作区文件（它的 `doc://<rel>` 地址）：右侧「文件」页签的
+/// 树据此高亮那一行。
+fn previewed_workspace_file(app: &App, cx: &Context<App>) -> Option<String> {
+    let panel = app.browser.as_ref()?;
+    let address = panel.read(cx).active_address();
+    address.strip_prefix("doc://").map(str::to_string)
+}
+
+/// Scrollable file tree. `open_in_editor` picks what a clicked file does:
+/// `true` opens it as a code-editor tab (the code page's sidebar), `false`
+/// shows it in the preview panel (the right dock's 「文件」 tab, which both the
+/// AI page and the code page share — the click must not leave the page).
 pub fn tree_body(
     app: &mut App,
     window: &mut Window,
     cx: &mut Context<App>,
-    open_in_code: bool,
+    open_in_editor: bool,
 ) -> AnyElement {
     let is_remote = app.ws.remote.is_some();
     let tree_error = app.ws.tree_error.clone();
     // 树被条目 / 深度上限砍过：树底补一句说明，不然「有的文件不显示」全无交代。
     let tree_truncated = app.ws.tree_truncated;
-    let active_rel = app
-        .ws
-        .tabs
-        .get(app.ws.active_tab)
-        .map(|t| t.rel.clone());
+    // 高亮哪一行：侧栏树跟着编辑器当前标签走，右侧「文件」页签的树跟着预览面板
+    // 现在显示的那个文件走（在那里点文件名是开进「预览」，与编辑器标签无关）。
+    let active_rel = if open_in_editor {
+        app.ws.tabs.get(app.ws.active_tab).map(|t| t.rel.clone())
+    } else {
+        previewed_workspace_file(app, cx)
+    };
 
     // Snapshot what each row needs before attaching listeners.
     let rows: Vec<(String, String, bool, usize, Option<char>, bool)> = app
@@ -177,21 +188,28 @@ pub fn tree_body(
 
     for (index, (rel, name, is_dir, depth, status, expanded)) in rows.into_iter().enumerate() {
         let active = !is_dir && active_rel.as_deref() == Some(rel.as_str());
-        let icon = if is_dir {
-            if expanded {
+        // 目录：固定的琥珀色（展开 / 收起只换图标，不换颜色）；文件：按类型上色的
+        // 图标与颜色，都来自 `ui::file_icon`（与 Git 更改列表、远程目录同一张表）。
+        let file_style = crate::ui::file_icon::style(&name);
+        let (icon, icon_color) = if is_dir {
+            let icon = if expanded {
                 IconName::FolderOpen
             } else {
                 IconName::Folder
-            }
-        } else {
-            file_icon(&name)
-        };
-        let icon_color = if is_dir {
-            theme::INK_3
+            };
+            (icon, crate::ui::file_icon::FOLDER)
         } else if active {
-            theme::BRAND_600
+            (file_style.icon, theme::BRAND_600)
         } else {
-            theme::INK_4
+            (file_style.icon, file_style.color)
+        };
+        // 目录名比文件名深一档、加粗一档：文件夹与文件一眼分得开。
+        let name_color = if active {
+            theme::BRAND_600
+        } else if is_dir {
+            theme::INK
+        } else {
+            theme::INK_2
         };
 
         let mut row = ui::h_flex()
@@ -215,11 +233,11 @@ pub fn tree_body(
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(ui::t(
-                        name,
-                        12.,
-                        if active { theme::BRAND_600 } else { theme::INK_2 },
-                    )),
+                    .child(if is_dir {
+                        ui::tb(name, 12., name_color, ui::ui_medium())
+                    } else {
+                        ui::t(name, 12., name_color)
+                    }),
             );
 
         if let Some(letter) = status {
@@ -257,14 +275,15 @@ pub fn tree_body(
             // 复制、添加到对话一律走右键菜单，不单独放图标。
             let menu_path = rel.clone();
             row.on_click(cx.listener(move |this, _, window, cx| {
-                if doc {
+                if !open_in_editor {
+                    // 右侧「文件」页签：点文件名在「预览」页签里打开它，当前页面不动。
+                    this.open_file_preview(&rel, window, cx);
+                } else if doc {
                     // PDF / Excel / Word: the editor cannot open these binaries,
                     // the preview window renders them as a document tab.
                     this.open_browser_doc(&rel, window, cx);
-                } else if open_in_code {
-                    this.open_file_in_editor(&rel, window, cx);
                 } else {
-                    this.open_file(&rel, window, cx);
+                    this.open_file_in_editor(&rel, window, cx);
                 }
             }))
             .context_menu(crate::views::git_panel::tree_file_context_menu(
@@ -353,7 +372,7 @@ pub fn explorer_note(app: &App) -> AnyElement {
 // Center: tabs + editor + terminal
 // -------------------------------------------------------------------------
 
-/// IDE 视图的代码编辑区：页签 + 编辑器 + 终端，底部贴一条状态栏（dev 分支 /
+/// 代码页的代码编辑区：页签 + 编辑器 + 终端，底部贴一条状态栏（dev 分支 /
 /// 语言服务只在代码编辑区底部，见 `views/dev.rs::status_bar`）。
 pub(crate) fn ide_center(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
     let center = center_area(app, window, cx);
@@ -632,7 +651,7 @@ fn server_languages_label(spec: &crate::lsp::ServerSpec) -> String {
 /// 状态栏上的语言服务入口：「语言服务」四个字 + 一个运行状态图标。
 ///
 /// 两个都在这一个可点的块里——点一下在它正上方展开详情面板。图标只有三种颜色：
-/// 绿=就绪，黄=启动中 / 未安装，红=不可用；灰是没有在跑的服务（不在 IDE、没开
+/// 绿=就绪，黄=启动中 / 未安装，红=不可用；灰是没有在跑的服务（不在代码页、没开
 /// 工作区，或者被「全部停止」按下了）。
 pub(crate) fn language_service_segment(app: &mut App, cx: &mut Context<App>) -> AnyElement {
     use crate::app::LspStatus;
@@ -745,7 +764,7 @@ fn language_service_panel(app: &mut App, cx: &mut Context<App>) -> AnyElement {
                 .border_color(c(theme::LINE_SOFT))
                 .child(ui::t(
                     crate::ui::i18n::tr(
-                        "进入 IDE 时不会自动启动：点开关或「全部重启」手动启动",
+                        "进入代码页时不会自动启动：点开关或「全部重启」手动启动",
                         "Auto start is off: use a switch or \"Restart all\" to start manually",
                     ),
                     10.5,

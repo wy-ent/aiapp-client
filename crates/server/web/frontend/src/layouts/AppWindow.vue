@@ -1,15 +1,13 @@
 <script setup lang="ts">
 /**
- * Standalone app window.
+ * Standalone app tab.
  *
- * One mini app per native window: the shell opens `app-<id>` windows with the app id in the
- * boot payload, and this component renders just that app (no shell chrome). The same view is
- * used for a browser tab opened with `?window=app&app=<id>`.
+ * Renders just one mini app (no shell chrome) for a tab opened with
+ * `?window=app&app=<id>`; `backend` / `lang` come from the same query string.
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useAppStore } from '../stores/app';
-import { setAppDockIcon } from '../shared/desktop';
 import { useRunnerHost } from './runnerHost';
 import CopyChip from '../components/CopyChip.vue';
 
@@ -26,7 +24,6 @@ watch(
   title,
   (value) => {
     document.title = value;
-    if (store.runningApp?.name) void setAppDockIcon(store.runningApp.name);
   },
   { immediate: true },
 );
@@ -37,18 +34,8 @@ const errorText = computed(() =>
     : t('runner_failed', { msg: store.runnerError }),
 );
 
-function syncDockIcon() {
-  if (store.runningApp?.name) void setAppDockIcon(store.runningApp.name);
-}
-
 onMounted(() => {
-  window.addEventListener('focus', syncDockIcon);
-  syncDockIcon();
   void store.initStandalone(props.appId, { backend: props.backend, lang: props.lang });
-});
-
-onBeforeUnmount(() => {
-  window.removeEventListener('focus', syncDockIcon);
 });
 </script>
 

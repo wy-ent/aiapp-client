@@ -12,7 +12,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::chat::{self, Conversation};
-use crate::core::prefs::{self, CodeView, ModelConfig};
+use crate::core::prefs::{self, ModelConfig};
 use crate::preview;
 use crate::workspace;
 use crate::workspace::target::WorkspaceTarget;
@@ -22,7 +22,7 @@ use super::prompt::{
 };
 use super::shell::set_input;
 use super::state::{
-    Activity, AiMessage, App, ChatEditTarget, ChatMode, ChatTray, DevTab, NormalNav, PermissionMode,
+    AiMessage, App, ChatEditTarget, ChatMode, ChatTray, DevTab, NormalNav, PermissionMode,
     Role, Screen,
 };
 use super::turn::{RetryState, retry_counting_down};
@@ -976,9 +976,8 @@ impl App {
     /// Whether the chat page of `conversation_id` is on screen right now, i.e.
     /// the developer shell shows the workbench chat with that conversation.
     ///
-    /// SOLO 的对话页占整个主区，一直在屏幕上；IDE 的对话在右侧对话列里，整列收起
-    /// （或没停在对话页）才算没在看 —— 否则盯着右侧输出看的时候，回复结束会被误标
-    /// 绿点、还弹一次提示音。
+    /// 代码页的对话在右侧对话列里：整列收起（或没停在对话页）就算没在看 —— 否则
+    /// 盯着输出看的时候，回复结束会被误标绿点、还弹一次提示音。
     pub(crate) fn conversation_on_screen(&self, conversation_id: &str) -> bool {
         if self.screen != Screen::Developer
             || self.dev_tab != DevTab::Workbench
@@ -986,10 +985,7 @@ impl App {
         {
             return false;
         }
-        match self.prefs.code_view {
-            CodeView::Solo => self.activity == Activity::Chat,
-            CodeView::Ide => self.ide_chat_col_open,
-        }
+        self.ide_chat_col_open
     }
 
     /// Flag a conversation whose reply just finished, so the chat list shows a
@@ -1207,7 +1203,6 @@ impl App {
     ) {
         match capability {
             chat::Capability::Design => {
-                self.activity = Activity::Chat;
                 if self.screen == Screen::Developer {
                     self.dev_tab = DevTab::Workbench;
                 }
@@ -1219,13 +1214,11 @@ impl App {
                 }
             }
             chat::Capability::Code => {
-                self.activity = Activity::Code;
                 if self.screen == Screen::Developer {
                     self.dev_tab = DevTab::Workbench;
                 }
             }
             chat::Capability::Plain => {
-                self.activity = Activity::Chat;
                 if self.screen == Screen::Developer {
                     self.dev_tab = DevTab::Workbench;
                 }
@@ -1908,7 +1901,6 @@ impl App {
         self.chat_tray = None;
         self.mark_chat_dirty(cx);
         self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Chat;
         self.focus_chat_input(window, cx);
     }
 
@@ -1943,7 +1935,6 @@ impl App {
         self.chat_bind_menu_open = false;
         self.mark_chat_dirty(cx);
         self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Chat;
         self.focus_chat_input(window, cx);
         cx.notify();
     }
@@ -1992,7 +1983,6 @@ impl App {
         self.sync_chat_draft(window, cx);
         self.mark_chat_dirty(cx);
         self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Chat;
         self.focus_chat_input(window, cx);
         cx.notify();
     }
@@ -2030,7 +2020,6 @@ impl App {
         self.chat_bind_menu_open = false;
         self.mark_chat_dirty(cx);
         self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Chat;
         self.focus_chat_input(window, cx);
         cx.notify();
     }
@@ -2068,7 +2057,6 @@ impl App {
         self.sync_chat_draft(window, cx);
         self.mark_chat_dirty(cx);
         self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Chat;
         self.focus_chat_input(window, cx);
         cx.notify();
         true
@@ -2288,7 +2276,6 @@ impl App {
         self.chat_tray = None;
         self.mark_chat_dirty(cx);
         self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Chat;
         self.focus_chat_input(window, cx);
         cx.notify();
     }
@@ -2349,7 +2336,6 @@ impl App {
             }
             self.mark_chat_dirty(cx);
             self.dev_tab = DevTab::Workbench;
-            self.activity = Activity::Chat;
         }
         // The composer follows the conversation: its own draft (or an empty box)
         // replaces whatever was typed for the chat we just left.

@@ -32,14 +32,6 @@ fn term_color(kind: LineKind) -> u32 {
     }
 }
 
-fn file_icon(name: &str) -> IconName {
-    if name.ends_with(".js") || name.ends_with(".html") || name.ends_with(".css") {
-        IconName::FileCode
-    } else {
-        IconName::File
-    }
-}
-
 fn active_pill(label: &str) -> AnyElement {
     h_flex()
         .h(px(20.))
@@ -1169,10 +1161,12 @@ fn remote_explorer(app: &mut App, window: &mut Window, cx: &mut Context<App>) ->
     for (index, entry) in entries.into_iter().enumerate() {
         let is_selected = !entry.is_dir
             && selected_file.as_deref() == Some(entry.path.as_str());
-        let icon = if entry.is_dir {
-            IconName::Folder
+        // 目录用固定的琥珀色，文件按类型上色 —— 与工作区文件树同一张表。
+        let file_style = crate::ui::file_icon::style(&entry.name);
+        let (icon, icon_color) = if entry.is_dir {
+            (IconName::Folder, crate::ui::file_icon::FOLDER)
         } else {
-            file_icon(&entry.name)
+            (file_style.icon, file_style.color)
         };
         let path = entry.path.clone();
         let row = h_flex()
@@ -1192,7 +1186,7 @@ fn remote_explorer(app: &mut App, window: &mut Window, cx: &mut Context<App>) ->
                 if is_selected {
                     theme::BRAND_600
                 } else {
-                    theme::INK_4
+                    icon_color
                 },
             ))
             .child(
@@ -1906,7 +1900,6 @@ fn remote_session_aside(
                 .child(crate::ui::i18n::tr("打开 Git 面板", "Open Git panel"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.dev_tab = crate::app::DevTab::Git;
-                    this.activity = crate::app::Activity::Git;
                     this.refresh_git(window, cx);
                 })),
         );

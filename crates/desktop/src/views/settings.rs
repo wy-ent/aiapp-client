@@ -8,7 +8,7 @@ use gpui_kit::component::{h_flex, v_flex, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::app::{Activity, App, DevTab};
+use crate::app::{App, DevTab};
 use crate::views::connectors::connectors_card;
 use crate::chat;
 use crate::core::prefs::{self, Language, ModelConfig, NodePackageManager, ReasoningEffort, ThemeMode};
@@ -81,6 +81,7 @@ pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
         crate::app::SETTINGS_CONNECTORS => single_column(connectors_card(app, cx)),
         crate::app::SETTINGS_AGENTS => crate::views::agents::agents_page(app, cx),
         crate::app::SETTINGS_DEBUG => single_column(debug_card(app, cx)),
+        crate::app::SETTINGS_TEAM => single_column(crate::views::team::team_card(app, cx)),
         _ => div().into_any_element(),
     };
 
@@ -217,6 +218,14 @@ fn settings_nav(app: &App, cx: &mut Context<App>) -> AnyElement {
             IconName::LayoutGrid,
             crate::ui::i18n::tr("概览", "Overview"),
             0,
+            None,
+            cx,
+        ))
+        .child(nav_item(
+            "settings-nav-team",
+            IconName::ShieldCheck,
+            crate::ui::i18n::tr("团队版", "Team edition"),
+            crate::app::SETTINGS_TEAM,
             None,
             cx,
         ))
@@ -691,7 +700,6 @@ fn remote_card_view(app: &App, cx: &mut Context<App>) -> AnyElement {
                 .child(status)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.dev_tab = DevTab::Remote;
-                    this.activity = Activity::Remote;
                     this.remote_select_host(Some(name_for_click.clone()), window, cx);
                 })),
         );
@@ -732,7 +740,6 @@ fn remote_card_view(app: &App, cx: &mut Context<App>) -> AnyElement {
                                 .child(ui::icon(IconName::Server, 13., theme::INK_2))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.dev_tab = DevTab::Remote;
-                                    this.activity = Activity::Remote;
                                     this.remote_select_host(first_host.clone(), window, cx);
                                 })),
                         )
@@ -741,7 +748,6 @@ fn remote_card_view(app: &App, cx: &mut Context<App>) -> AnyElement {
                                 .child(ui::icon(IconName::Plus, 13., theme::INK_3))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.dev_tab = DevTab::Remote;
-                                    this.activity = Activity::Remote;
                                     this.remote_select_host(None, window, cx);
                                 })),
                         ),
@@ -1054,8 +1060,8 @@ fn editor_card_view(app: &App, cx: &mut Context<App>) -> AnyElement {
                 ))
                 .child(key_row(
                     crate::ui::i18n::tr(
-                        "进入 IDE 时自动启动语言服务",
-                        "Start language services when entering IDE",
+                        "进入代码页时自动启动语言服务",
+                        "Start language services when entering the code page",
                     ),
                     lsp_auto_start_pill.into_any_element(),
                 ))
@@ -1317,8 +1323,8 @@ pub fn task_alert_card(app: &App, cx: &mut Context<App>) -> AnyElement {
                         .child(
                             div().flex_1().min_w_0().child(ui::t(
                                 tr(
-                                    "正在看这条对话且窗口在前台时不打扰；等待确认、执行失败也会提醒。",
-                                    "Silent while you are watching that chat in the foreground; waiting for confirmation and failures alert as well.",
+                                    "正在看这条对话且窗口在前台时不打扰；等待确认、执行失败也会提醒，等待确认用的是另一种提示音。",
+                                    "Silent while you are watching that chat in the foreground; waiting for confirmation and failures alert as well, with a different chime for confirmation.",
                                 ),
                                 10.5,
                                 theme::INK_4,

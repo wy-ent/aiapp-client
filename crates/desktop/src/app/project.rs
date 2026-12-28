@@ -13,7 +13,7 @@ use crate::core::prefs;
 use crate::remote::ssh;
 use crate::workspace;
 use super::state::{
-    Activity, App, ChatMode, DevTab, LineKind, PermissionMode, ProjectDetail, ProjectTab,
+    App, ChatMode, DevTab, LineKind, PermissionMode, ProjectDetail, ProjectTab,
     RightDockTab, SubprojectCandidate, TeamMemberDraft, TermLine, TermTab,
 };
 
@@ -215,7 +215,6 @@ impl App {
             return;
         }
         self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Code;
         cx.notify();
     }
 
@@ -233,7 +232,6 @@ impl App {
             return;
         }
         self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Code;
         self.ws.term_tab = TermTab::Terminal;
         // 落到普通终端上（当前可能是某个运行目标的输出标签，它没有回滚内容）。
         self.ws.focus_shell_term();
@@ -247,6 +245,57 @@ impl App {
         cx.notify();
     }
 
+    /// 把右侧停靠面板切到某个页签（`None` = 收起）。
+    ///
+    /// 换页签顺手记下 [`App::right_dock_last`]，所以收起之后还能回到刚才那一页；
+    /// 收起本身不清它。
+    pub(crate) fn set_right_dock(&mut self, tab: Option<RightDockTab>) {
+        self.right_dock = tab;
+        if let Some(tab) = tab {
+            self.right_dock_last = tab;
+        }
+    }
+
+    /// 「功能面板」按钮：一个按钮统一显示 / 收起右侧停靠面板（预览 / 终端 / 文件 /
+    /// Git 共用那一列）。
+    ///
+    /// 面板开着就收起（与面板页签条上的 ✕ 同一件事：停靠着的预览随面板一起收掉，
+    /// WebView 释放）；收着就回到 [`App::right_dock_last`] 那个页签。上次是「预览」
+    /// 而预览面板已经不在了（收面板时释放了，或搬去了独立窗），按预览的打开方式重开
+    /// 一次 —— 开不到停靠面板（独立窗、预览服务起不来）就保持收起，不留空页签。
+    pub(crate) fn toggle_right_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.right_dock.is_some() {
+            self.close_right_dock(cx);
+            return;
+        }
+        match self.right_dock_last {
+            RightDockTab::Preview => self.open_right_dock_preview(window, cx),
+            RightDockTab::Terminal => self.open_right_dock_terminal(window, cx),
+            RightDockTab::Files => self.open_right_dock_files(cx),
+            RightDockTab::Git => self.open_right_dock_git(window, cx),
+        }
+    }
+
+    /// 对话页头「更多」里的「预览」：不离开对话页，把预览停靠到右侧面板。
+    ///
+    /// 预览偏好是独立窗口时开在独立窗里（`open_preview` 自己处理）；那样右侧面板
+    /// 保持原样，不留一个空页签。
+    pub(crate) fn open_right_dock_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_menu = None;
+        let previous = self.right_dock;
+        self.set_right_dock(Some(RightDockTab::Preview));
+        self.open_preview(window, cx);
+        // 没开成停靠面板（开到了独立窗，或本地预览服务起不来）：退回原来的页签。
+        if self.browser.is_none() {
+            self.set_right_dock(previous);
+        }
+        cx.notify();
+    }
+
     /// 对话页头「更多」里的「终端」：不离开对话页，把终端停靠到右侧面板。
     ///
     /// 终端本身与代码工作台底部那只是同一个（同一份 `ws.term_sessions`），这里
@@ -257,7 +306,7 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         self.project_menu = None;
-        self.right_dock = Some(RightDockTab::Terminal);
+        self.set_right_dock(Some(RightDockTab::Terminal));
         self.ws.term_tab = TermTab::Terminal;
         let input = self.ws.term_input();
         input.update(cx, |state, cx| state.focus(window, cx));
@@ -267,7 +316,7 @@ impl App {
     /// 对话页头「更多」里的「文件浏览」：把工作区文件树停靠到右侧面板。
     pub(crate) fn open_right_dock_files(&mut self, cx: &mut Context<Self>) {
         self.project_menu = None;
-        self.right_dock = Some(RightDockTab::Files);
+        self.set_right_dock(Some(RightDockTab::Files));
         cx.notify();
     }
 
@@ -281,7 +330,7 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         self.project_menu = None;
-        self.right_dock = Some(RightDockTab::Git);
+        self.set_right_dock(Some(RightDockTab::Git));
         self.git.dock_diff = false;
         self.refresh_git(window, cx);
         cx.notify();
@@ -301,7 +350,6 @@ impl App {
             return;
         }
         self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Code;
         self.open_file(rel, window, cx);
         cx.notify();
     }
@@ -1032,7 +1080,6 @@ impl App {
         self.subproject_error = None;
         self.subproject_scan_seq = self.subproject_scan_seq.wrapping_add(1);
         self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Chat;
         self.mark_chat_dirty(cx);
         if self.switch_to_project_key(path, window, cx) {
             // `switch_target` 会清掉上一条提示，所以消息放在切完之后。

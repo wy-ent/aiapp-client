@@ -14,5 +14,6 @@ pub mod project;
 pub mod remote;
 pub mod run_panel;
 pub mod settings;
+pub mod team;
 pub mod theme_menu;
 pub mod workbench;

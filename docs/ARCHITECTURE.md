@@ -34,13 +34,13 @@ Natural language description → aiapp-gen generates a MoonBit project → aiapp
 | Packaging | crates/aiapp-pack | Standalone App packager: `.aiapp` → Capacitor (mobile) shell projects + branding |
 | Service | crates/server | Web backend (axum): marketplace / generation / admin / in-browser execution / auth / sharing / review / telemetry |
 
-## Client layering (crates/vue + mobile + crates/server)
+## Client layering (crates/server/web + mobile + crates/server)
 
 PC/web is one Vue codebase, mobile is native; both share the same backend interface and the same HostApi
 contract:
 
 ```
-crates/vue/frontend/           Web: Vue 3 + Vite + Element Plus
+crates/server/web/frontend/           Web: Vue 3 + Vite + Element Plus
   ├── src/shared/bridge.ts     HostApi bridge (1:1 with aiapp-render::host_api)
   │     web adapter:    localStorage / Notification / geolocation / fetch
   ├── src/shared/api.ts        unified backend client (the only place with route paths)

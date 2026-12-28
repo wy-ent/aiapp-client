@@ -18,7 +18,7 @@ use super::state::{
     App, DevTab, LineKind, RightDockTab, RunTargetsState, Screen, TermLine, TermSession, TermTab,
     MAX_TERM_SESSIONS,
 };
-use crate::core::prefs::{self, CodeView, NodePackageManager};
+use crate::core::prefs::{self, NodePackageManager};
 use crate::preview;
 use crate::remote::ssh;
 use crate::run::{self, RunSession, RunStatus, RunTarget, RunTargetKind};
@@ -331,8 +331,8 @@ impl App {
     ///
     /// 已经有它的标签就切过去（同一个目标重复运行不会多开一个），没有就新开一个；
     /// 终端标签到上限（`MAX_TERM_SESSIONS`）时先顶掉最早的一个运行标签，用户自己
-    /// 开的终端不动。终端面板不在页面上时把右侧面板切到「终端」（AI 页与代码页的
-    /// SOLO 视图都靠它）；IDE 工作台底部那只终端是常驻的，不再压一列重复的。
+    /// 开的终端不动。终端面板不在页面上时把右侧面板切到「终端」（AI 页靠它）；
+    /// 代码页工作台底部那只终端是常驻的，不再压一列重复的。
     pub(crate) fn open_run_terminal(
         &mut self,
         target_id: &str,
@@ -380,14 +380,13 @@ impl App {
         // 正文贴着底部：运行输出一直在追加，调起来就该是最新那几行（之后用户往上
         // 翻，`sync_auto_scroll` 就不会再抢滚动位置）。
         crate::chat::live::pin_scroll(&run_term_scroll_key(target_id));
-        // 终端面板当前不在页面上才把右侧面板切到「终端」：IDE 工作台底部的终端
+        // 终端面板当前不在页面上才把右侧面板切到「终端」：代码页工作台底部的终端
         // 一直看得见，别再压一列重复的。AI 页与代码页共用同一列右侧面板（同一个
         // 终端面板），所以两边都走这里。
-        let bottom_terminal_visible = self.screen == Screen::Developer
-            && self.prefs.code_view == CodeView::Ide
-            && self.dev_tab == DevTab::Workbench;
+        let bottom_terminal_visible =
+            self.screen == Screen::Developer && self.dev_tab == DevTab::Workbench;
         if !bottom_terminal_visible {
-            self.right_dock = Some(RightDockTab::Terminal);
+            self.set_right_dock(Some(RightDockTab::Terminal));
         }
         cx.notify();
     }

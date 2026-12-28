@@ -1,15 +1,9 @@
 /**
  * HostApi bridge — the JS side of `aiapp-render::host_api::HostApi`.
  *
- * One contract, two adapters, three shipping targets:
- *   • desktop (Tauri 2, macOS/Windows/Linux) → Tauri IPC commands (native storage/notification)
- *   • mobile  (Tauri 2, iOS/Android)         → the same Tauri IPC path (same shell, same code)
- *   • web     (plain browser / static host)  → browser Web APIs (localStorage / Notification / fetch)
- *
- * UI code only talks to `bridge`; it never branches on the platform.
+ * The web client runs in a plain browser, so every capability is a browser Web API
+ * (localStorage / Notification / fetch). UI code only talks to `bridge`.
  */
-
-import { invoke as tauriInvoke, isDesktop } from './desktop';
 
 declare global {
   interface Window {
@@ -18,7 +12,6 @@ declare global {
 }
 
 export interface HostBridge {
-  readonly isDesktop: boolean;
   storage_set(key: string, value: unknown): Promise<void>;
   storage_get(key: string): Promise<Uint8Array | null>;
   storage_delete(key: string): Promise<void>;
@@ -36,7 +29,6 @@ export interface HostBridge {
 }
 
 const LS_PREFIX = 'aiapp:';
-const hasTauri = isDesktop();
 
 // ---- byte helpers (native storage speaks Vec<u8>) ----
 
@@ -62,42 +54,10 @@ function fromBase64(b64: string): Uint8Array {
   return bytes;
 }
 
-// ---- adapter: desktop + mobile (Tauri 2 IPC) ----
-
-function tauriAdapter(): HostBridge {
-  const invoke = tauriInvoke;
-  return {
-    isDesktop: true,
-    async storage_set(key, value) {
-      await invoke('storage_set', { key, value: Array.from(toBytes(value)) });
-    },
-    async storage_get(key) {
-      const raw = await invoke('storage_get', { key });
-      return raw == null ? null : Uint8Array.from(raw as number[]);
-    },
-    async storage_delete(key) {
-      await invoke('storage_delete', { key });
-    },
-    async show_notification(title, body) {
-      await invoke('show_notification', { title, body });
-    },
-    log(level, message) {
-      void invoke('log', { level, message });
-    },
-    async platform() {
-      return (await invoke('platform')) as string;
-    },
-    async renderer_mode() {
-      return (await invoke('renderer_mode')) as string;
-    },
-  };
-}
-
-// ---- adapter: web (plain browser) ----
+// ---- adapter: browser HostApi ----
 
 function webAdapter(): HostBridge {
   return {
-    isDesktop: false,
     async storage_set(key, value) {
       localStorage.setItem(LS_PREFIX + key, toBase64(toBytes(value)));
     },
@@ -128,7 +88,7 @@ function webAdapter(): HostBridge {
   };
 }
 
-// ---- shared: network + location (the WebView provides both on every target) ----
+// ---- network + location (browser APIs, same in every app page) ----
 
 const shared = {
   async http_request(
@@ -155,7 +115,7 @@ const shared = {
   },
 };
 
-export const bridge: HostBridge = Object.assign({}, hasTauri ? tauriAdapter() : webAdapter(), shared);
+export const bridge: HostBridge = Object.assign({}, webAdapter(), shared);
 
 // Legacy alias used by injected app pages (`window.__aiapp_bridge.storage_get(...)`).
 if (typeof window !== 'undefined') window.__aiapp_bridge = bridge;

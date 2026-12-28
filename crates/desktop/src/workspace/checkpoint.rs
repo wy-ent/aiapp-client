@@ -303,6 +303,24 @@ fn conversation_pre_image_in(store: &Path, conv: &str, rel: &str) -> Option<PreI
     if conv.trim().is_empty() || rel.is_empty() {
         return None;
     }
+    let (turn, file) = conversation_first_touch(store, conv, &rel)?;
+    if !file.existed {
+        return Some(PreImage::Absent);
+    }
+    let blob = store.join("blobs").join(safe_name(&turn.id)).join(&file.blob);
+    let bytes = fs::read(&blob).ok()?;
+    Some(PreImage::Text(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// 这条对话第一次写 `rel` 的那一轮：带着那一轮记下的文件记录（前镜像的出处）。
+///
+/// 「对话动手之前的原样」只有这一个来源：读前镜像内容与把它写回工作区都按它来，
+/// 两边不会各挑一轮。
+fn conversation_first_touch(
+    store: &Path,
+    conv: &str,
+    rel: &str,
+) -> Option<(TurnCheckpoint, CapturedFile)> {
     let mut turns: Vec<TurnCheckpoint> = read_index(store)
         .turns
         .into_iter()
@@ -310,22 +328,32 @@ fn conversation_pre_image_in(store: &Path, conv: &str, rel: &str) -> Option<PreI
         .collect();
     // 轮次号从小到大：最早那一轮的前镜像才是「对话动手之前」的原样。
     turns.sort_by_key(|turn| turn.turn);
-    let file = turns
-        .iter()
-        .filter_map(|turn| {
-            turn.files
-                .iter()
-                .find(|file| file.rel == rel)
-                .map(|file| (turn, file))
-        })
-        .next()?;
-    let (turn, file) = file;
-    if !file.existed {
-        return Some(PreImage::Absent);
+    turns.into_iter().find_map(|turn| {
+        let file = turn.files.iter().find(|file| file.rel == rel)?.clone();
+        Some((turn, file))
+    })
+}
+
+/// 把单个文件恢复到这条对话**第一次动手之前**的样子：原本有就写回原样，这一轮
+/// 新建的删掉。
+///
+/// 与 [`rollback`] 的整轮回滚的区别：只动 `rel` 这一个文件，同一个检查点里的别的
+/// 文件、别的对话的改动一律不碰 —— 文件变更列表里逐行的「撤销」走这里。
+///
+/// 返回 `Ok(true)` 表示还原完成；`Ok(false)` 表示这条对话没有这个文件的检查点记录
+/// （没写过、检查点被清理掉了、或者远程工作区没有本地检查点），调用方该退到别的
+/// 还原途径。
+pub fn restore_conversation_file(root: &Path, conv: &str, rel: &str) -> Result<bool, String> {
+    let rel = normalize_rel(rel);
+    if conv.trim().is_empty() || rel.is_empty() {
+        return Ok(false);
     }
-    let blob = store.join("blobs").join(safe_name(&turn.id)).join(&file.blob);
-    let bytes = fs::read(&blob).ok()?;
-    Some(PreImage::Text(String::from_utf8_lossy(&bytes).into_owned()))
+    let store = store_of(root);
+    let Some((turn, file)) = conversation_first_touch(&store, conv, &rel) else {
+        return Ok(false);
+    };
+    restore_one(&store, root, &turn, &file)?;
+    Ok(true)
 }
 
 /// 回滚已经落盘的检查点：把每个文件恢复到它前镜像的样子（本轮新建的直接删掉）。
@@ -347,31 +375,40 @@ fn rollback_in(store: &Path, root: &Path, id: &str) -> Result<usize, String> {
 
 /// 直接把进行中的一轮回滚（还没落盘的检查点）。
 fn restore(store: &Path, root: &Path, checkpoint: &TurnCheckpoint) -> Result<usize, String> {
-    let mut restored = 0usize;
     for file in &checkpoint.files {
-        let path = super::safe_join(root, &file.rel)?;
-        if !file.existed {
-            if path.is_file() {
-                let _lock = fs_guard::lock_path(&path);
-                fs::remove_file(&path)
-                    .map_err(|e| crate::trf!("无法删除 {}：{e}", "Unable to delete {}: {e}", file.rel))?;
-            }
-            restored += 1;
-            continue;
-        }
-        let blob = store.join("blobs").join(safe_name(&checkpoint.id)).join(&file.blob);
-        let bytes = fs::read(&blob)
-            .map_err(|e| crate::trf!("检查点内容丢失：{e}", "Checkpoint content missing: {e}"))?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| crate::trf!("无法创建目录：{e}", "Unable to create directory: {e}"))?;
-        }
-        let _lock = fs_guard::lock_path(&path);
-        fs_guard::atomic_write(&path, &bytes)
-            .map_err(|e| crate::trf!("无法恢复 {}：{e}", "Unable to restore {}: {e}", file.rel))?;
-        restored += 1;
+        restore_one(store, root, checkpoint, file)?;
     }
-    Ok(restored)
+    Ok(checkpoint.files.len())
+}
+
+/// 还原一个文件：`file.existed` 为假就把这个文件删掉（这一轮新建的），否则把它
+/// 前镜像的内容写回去。整轮回滚与单文件撤销共用这一条路径。
+fn restore_one(
+    store: &Path,
+    root: &Path,
+    checkpoint: &TurnCheckpoint,
+    file: &CapturedFile,
+) -> Result<(), String> {
+    let path = super::safe_join(root, &file.rel)?;
+    if !file.existed {
+        if path.is_file() {
+            let _lock = fs_guard::lock_path(&path);
+            fs::remove_file(&path)
+                .map_err(|e| crate::trf!("无法删除 {}：{e}", "Unable to delete {}: {e}", file.rel))?;
+        }
+        return Ok(());
+    }
+    let blob = store.join("blobs").join(safe_name(&checkpoint.id)).join(&file.blob);
+    let bytes = fs::read(&blob)
+        .map_err(|e| crate::trf!("检查点内容丢失：{e}", "Checkpoint content missing: {e}"))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| crate::trf!("无法创建目录：{e}", "Unable to create directory: {e}"))?;
+    }
+    let _lock = fs_guard::lock_path(&path);
+    fs_guard::atomic_write(&path, &bytes)
+        .map_err(|e| crate::trf!("无法恢复 {}：{e}", "Unable to restore {}: {e}", file.rel))?;
+    Ok(())
 }
 
 /// 检查点是否还完整（前镜像都在）。界面在给按钮之前可以先问一句。

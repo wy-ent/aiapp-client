@@ -355,6 +355,92 @@ impl WorkspaceTarget {
         }
     }
 
+    /// 当前 HEAD 的完整哈希；还没有提交时返回 `None`。
+    ///
+    /// 拉取前记下、拉取后比对，就知道这次拉取有没有新产生一条合并提交
+    /// （[`WorkspaceTarget::git_is_merge_commit`]）。
+    pub fn git_head_commit(&self) -> Option<String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::head_commit(root),
+            WorkspaceTarget::Remote(r) => remote_git_run(r, &["rev-parse", "--verify", "HEAD"])
+                .ok()
+                .map(|out| out.trim().to_string())
+                .filter(|hash| !hash.is_empty()),
+        }
+    }
+
+    /// `rev` 这条提交是不是合并提交（父提交不止一个）。
+    pub fn git_is_merge_commit(&self, rev: &str) -> bool {
+        match self {
+            WorkspaceTarget::Local(root) => git::is_merge_commit(root, rev),
+            WorkspaceTarget::Remote(r) => {
+                remote_git_run(r, &["rev-list", "--parents", "-n", "1", rev])
+                    .map(|out| out.split_whitespace().count() > 2)
+                    .unwrap_or(false)
+            }
+        }
+    }
+
+    /// `from..to` 之间带进来的提交标题（合并提交信息送给模型的素材）。
+    pub fn git_subjects_between(&self, from: &str, to: &str) -> Vec<String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::subjects_between(root, from, to),
+            WorkspaceTarget::Remote(r) => {
+                let range = format!("{from}..{to}");
+                remote_git_run(r, &["log", "--no-merges", "--format=%s", &range])
+                    .map(|out| {
+                        out.lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+        }
+    }
+
+    /// `from` 到 `to` 的逐文件增删行数（合并带进来的改动文件）。
+    pub fn git_numstat_between(&self, from: &str, to: &str) -> HashMap<String, DiffStats> {
+        match self {
+            WorkspaceTarget::Local(root) => git::numstat_between(root, from, to),
+            WorkspaceTarget::Remote(r) => remote_git_run(r, &["diff", "--numstat", from, to])
+                .map(|text| git::parse_numstat(&text))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// `from` 到 `to` 的差异文本（合并时 `from` = 合并前的 HEAD）。
+    pub fn git_diff_between(&self, from: &str, to: &str) -> Result<String, String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::diff_between(root, from, to),
+            WorkspaceTarget::Remote(r) => remote_git_run(r, &["diff", from, to]),
+        }
+    }
+
+    /// 改写 `rev` 这条提交的提交信息（合并提交用 AI 写好的「标题 + 正文」）。
+    /// `rev` 已不是当前 HEAD 时返回 `Ok(false)`：只改刚生成的那条合并提交。
+    pub fn git_amend_message(&self, rev: &str, message: &str) -> Result<bool, String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::amend_message(root, rev, message),
+            WorkspaceTarget::Remote(r) => {
+                let message = message.trim();
+                if message.is_empty() {
+                    return Err(crate::ui::i18n::tr(
+                        "请填写提交信息",
+                        "Please enter a commit message",
+                    )
+                    .into());
+                }
+                if self.git_head_commit().as_deref() != Some(rev) {
+                    return Ok(false);
+                }
+                remote_git_run(r, &["commit", "--amend", "-m", message])?;
+                Ok(true)
+            }
+        }
+    }
+
     /// 本地分支名（当前分支排最前），给状态栏的分支下拉菜单列出来。读不到就是空
     /// 列表 —— 菜单里只有「新建分支」提示条。
     pub fn git_branches(&self) -> Vec<String> {
@@ -383,6 +469,21 @@ impl WorkspaceTarget {
         match self {
             WorkspaceTarget::Local(root) => git::checkout_all(root),
             WorkspaceTarget::Remote(r) => remote_git_run(r, &["checkout", "--", "."]),
+        }
+    }
+
+    /// 撤销单个文件的改动（`rel` 是**仓库相对**路径，就是改动列表里那一行）：
+    /// 工作区与索引里的这个文件一起回到 `HEAD`。空仓库退回 `git checkout -- <path>`。
+    pub fn git_checkout_file(&self, rel: &str) -> Result<String, String> {
+        match self {
+            WorkspaceTarget::Local(root) => git::checkout_file(root, rel),
+            WorkspaceTarget::Remote(r) => {
+                if remote_git_has_head(r) {
+                    remote_git_run(r, &["checkout", "HEAD", "--", rel])
+                } else {
+                    remote_git_run(r, &["checkout", "--", rel])
+                }
+            }
         }
     }
 

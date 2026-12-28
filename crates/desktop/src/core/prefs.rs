@@ -50,7 +50,7 @@ impl UiMode {
     pub fn tagline(self) -> &'static str {
         match self {
             UiMode::Normal => tr("我的应用 · AI 团队 · 应用市场", "My apps · AI team · Marketplace"),
-            UiMode::Developer => tr("SOLO / IDE 代码页", "SOLO / IDE code page"),
+            UiMode::Developer => tr("文件树 · 代码编辑 · 对话", "File tree · editor · chat"),
             UiMode::Team => tr("团队成员并行分析 · 主 agent 汇总", "Team analyses in parallel, lead executes"),
         }
     }
@@ -63,32 +63,10 @@ impl UiMode {
     }
 }
 
-/// 代码页（原开发者模式）的两种视图：SOLO = 聊天列表 + 对话界面，IDE = 文件树 /
-/// 代码编辑 / 对话三栏。左上角的 SOLO / IDE 开关写这里，重启后还是同一视图。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum CodeView {
-    #[default]
-    Solo,
-    Ide,
-}
-
-impl CodeView {
-    pub fn label(self) -> &'static str {
-        match self {
-            CodeView::Solo => "SOLO",
-            CodeView::Ide => "IDE",
-        }
-    }
-
-    /// One-line description under the mode name in the switch transition badge.
-    pub fn tagline(self) -> &'static str {
-        match self {
-            CodeView::Solo => tr("聊天列表 · 对话界面", "Chat list · chat"),
-            CodeView::Ide => tr("文件树 · 代码编辑 · 对话", "File tree · editor · chat"),
-        }
-    }
-}
+// 代码页（原开发者模式）不再分 SOLO / IDE 两种视图：文件树 · 代码编辑 · 右侧对话列
+// 那一套就是代码页本身，左上角的两段开关与 `prefs.code_view` 一并去掉了。老的
+// prefs.json 里还留着 `code_view` 键，`Prefs` 没有 `deny_unknown_fields`，读的时候
+// 直接忽略，下次落盘就不会再写回去。
 
 /// UI display language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -168,6 +146,40 @@ impl ThemeMode {
     /// 用户选的是不是「跟随系统」。
     pub fn follows_system(self) -> bool {
         matches!(self, ThemeMode::System)
+    }
+}
+
+/// 团队版下「对话列表 / 应用列表」的显示范围。
+///
+/// 只在团队版（已登录且当前空间是组织）时有意义：个人版下列表里本来就只有自己的东西。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamScope {
+    /// 仅当前账号：只列自己发起的对话 / 自己发布的应用。
+    #[default]
+    Mine,
+    /// 指定账号：自己 + `accounts` 里列出的成员账号。
+    Picked,
+    /// 所有：团队里所有人的内容。
+    All,
+}
+
+impl TeamScope {
+    /// 设置页里两段选项的顺序（三段）。
+    pub const ALL: [TeamScope; 3] = [TeamScope::Mine, TeamScope::Picked, TeamScope::All];
+
+    /// 选项上的名字。
+    pub fn label(self) -> &'static str {
+        match self {
+            TeamScope::Mine => crate::ui::i18n::tr("仅当前账号", "This account"),
+            TeamScope::Picked => crate::ui::i18n::tr("指定账号", "Selected accounts"),
+            TeamScope::All => crate::ui::i18n::tr("所有", "All"),
+        }
+    }
+
+    /// 这一档要不要展示「指定账号」那一行账号列表。
+    pub fn picks_accounts(self) -> bool {
+        matches!(self, TeamScope::Picked)
     }
 }
 
@@ -867,8 +879,6 @@ impl AgentProfile {
 #[serde(default)]
 pub struct Prefs {
     pub mode: UiMode,
-    /// 代码页当前是 SOLO 还是 IDE（左上角的两段开关）。
-    pub code_view: CodeView,
     pub language: Language,
     pub theme: ThemeMode,
     pub git_author_name: String,
@@ -920,11 +930,11 @@ pub struct Prefs {
     pub window_maximized: bool,
     pub shell: String,
     pub show_indent: bool,
-    /// 语言服务（LSP）：在详情面板里被关掉的 server（按 id）。默认全开——进 IDE
-    /// 模式时只拉起没被关掉的那几门，退出 IDE 全部停掉。
+    /// 语言服务（LSP）：在详情面板里被关掉的 server（按 id）。默认全开——进代码页
+    /// 时只拉起没被关掉的那几门，回 AI 页全部停掉。
     pub lsp_disabled: Vec<String>,
-    /// 语言服务（LSP）：进入 IDE 模式时自动启动开着的那几门，退出 IDE 全部停止。
-    /// 默认开；关掉后进 IDE 不自动起，得在详情面板里点开关 / 「全部重启」手动起。
+    /// 语言服务（LSP）：进入代码页时自动启动开着的那几门，回 AI 页全部停止。
+    /// 默认开；关掉后进代码页不自动起，得在详情面板里点开关 / 「全部重启」手动起。
     pub lsp_auto_start: bool,
     /// 轻量模式：不启动任何语言服务，并暂停 Git / 文件树的后台自动刷新与可运行目标
     /// 的自动扫描（都改成手动刷新）。默认关。
@@ -973,10 +983,53 @@ pub struct Prefs {
     /// 「完全访问」或重新选「始终允许 · 始终」时清掉。老数据缺字段按 `false` 处理。
     #[serde(default)]
     pub deny_high_risk_commands: bool,
+    /// 团队登录模式的组织服务地址（团队版服务端，如 `https://team.example.com`）。
+    ///
+    /// 配了它、并且启动时检测到服务连通，客户端才显示登录入口；没配 / 留空 / 连不上
+    /// 都按个人版启动（见 [`Prefs::team_org_url_effective`] 与 `crate::app::team_login`）。
+    /// 老数据缺字段 = 没配 = 个人版。
+    #[serde(default)]
+    pub team_org_url: Option<String>,
+    /// 团队版 › 显示范围：对话列表看谁的对话。老数据缺字段 = 仅当前账号。
+    #[serde(default)]
+    pub team_chat_scope: TeamScope,
+    /// `TeamScope::Picked` 时列出的账号（`/api/market` 的应用 owner id）。
+    #[serde(default)]
+    pub team_chat_accounts: Vec<String>,
+    /// 团队版 › 显示范围：应用列表看谁的应用。老数据缺字段 = 仅当前账号。
+    #[serde(default)]
+    pub team_app_scope: TeamScope,
+    /// `TeamScope::Picked` 时列出的账号（`/api/market` 的应用 owner id）。
+    #[serde(default)]
+    pub team_app_accounts: Vec<String>,
 }
 
 /// 「最近打开」最多记几条：菜单里再多就翻不动了。
 pub const MAX_RECENT_FILES: usize = 8;
+
+/// 团队版「显示范围」的统一判定：`viewer` 自己永远算在里面。
+///
+/// `owner` 为空（数据没带账号）时只按 `TeamScope::All` 放行——「仅当前账号」「指定账号」
+/// 都不知道是谁的东西，不显示。
+pub(crate) fn team_scope_allows(
+    scope: TeamScope,
+    accounts: &[String],
+    viewer: &str,
+    owner: &str,
+) -> bool {
+    let viewer = viewer.trim();
+    let owner = owner.trim();
+    if !viewer.is_empty() && owner == viewer {
+        return true;
+    }
+    match scope {
+        TeamScope::Mine => false,
+        TeamScope::Picked => {
+            !owner.is_empty() && accounts.iter().any(|account| account.trim() == owner)
+        }
+        TeamScope::All => true,
+    }
+}
 
 /// 记一条最近打开的文件：新的排最前、同一路径去重、超过上限从末尾裁掉。
 /// 返回 `true` 表示列表真的变了（调用方据此决定要不要落盘）。
@@ -999,7 +1052,6 @@ impl Default for Prefs {
             .unwrap_or_else(|_| "developer".to_string());
         Self {
             mode: UiMode::Normal,
-            code_view: CodeView::Solo,
             language: Language::default(),
             theme: ThemeMode::default(),
             git_author_name: user.clone(),
@@ -1049,11 +1101,36 @@ impl Default for Prefs {
             agents: Vec::new(),
             recent_files: Vec::new(),
             deny_high_risk_commands: false,
+            team_org_url: None,
+            team_chat_scope: TeamScope::default(),
+            team_chat_accounts: Vec::new(),
+            team_app_scope: TeamScope::default(),
+            team_app_accounts: Vec::new(),
         }
     }
 }
 
 impl Prefs {
+    /// 生效的组织服务地址：去掉首尾空白与末尾的斜杠，空串按「没配」处理（`None`）。
+    ///
+    /// 这个函数只做清洗，不校验合法性：地址写错（少了 `https://`、指到了别的服务……）
+    /// 由启动时的连通检测报出来，界面显示「组织服务未连通」而不是悄悄当个人版。
+    pub fn team_org_url_effective(&self) -> Option<String> {
+        let raw = self.team_org_url.as_deref()?.trim();
+        let cleaned = raw.trim_end_matches('/');
+        (!cleaned.is_empty()).then(|| cleaned.to_string())
+    }
+
+    /// 应用列表的显示范围里，`owner` 发布的应用要不要显示（`viewer` = 当前登录账号）。
+    pub fn team_app_scope_allows(&self, viewer: &str, owner: &str) -> bool {
+        team_scope_allows(self.team_app_scope, &self.team_app_accounts, viewer, owner)
+    }
+
+    /// 对话列表的显示范围里，`owner` 发起的对话要不要显示。
+    pub fn team_chat_scope_allows(&self, viewer: &str, owner: &str) -> bool {
+        team_scope_allows(self.team_chat_scope, &self.team_chat_accounts, viewer, owner)
+    }
+
     /// 这个连接器连到了哪（没连上是 `None`）。
     pub fn connector_link(&self, id: &str) -> Option<&ConnectorLink> {
         self.connector_links.iter().find(|link| link.id == id)
@@ -1656,6 +1733,58 @@ mod tests {
         // 老 prefs.json 没有 recent_files 字段：缺字段 = 一条都没有，不是解析失败。
         let prefs: Prefs = serde_json::from_str("{}").unwrap();
         assert!(prefs.recent_files.is_empty());
+    }
+
+    #[test]
+    fn team_org_url_defaults_to_unconfigured_for_old_prefs() {
+        // 老 prefs.json 没有 team_org_url：没配 = 个人版。
+        let prefs: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(prefs.team_org_url.is_none());
+        assert!(prefs.team_org_url_effective().is_none());
+    }
+
+    #[test]
+    fn team_org_url_is_trimmed_and_drops_trailing_slashes() {
+        // 配置里怎么写都能用：首尾空白与末尾斜杠清洗掉，空串按没配处理。
+        let prefs: Prefs =
+            serde_json::from_str(r#"{"team_org_url":"  https://team.acme-ai.cn///  "}"#).unwrap();
+        assert_eq!(
+            prefs.team_org_url_effective().as_deref(),
+            Some("https://team.acme-ai.cn")
+        );
+
+        let blank: Prefs = serde_json::from_str(r#"{"team_org_url":"   "}"#).unwrap();
+        assert!(blank.team_org_url_effective().is_none());
+    }
+
+    #[test]
+    fn team_scope_defaults_to_this_account_for_old_prefs() {
+        // 老 prefs.json 没有显示范围字段：缺字段 = 仅当前账号，指定账号是空的。
+        let prefs: Prefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(prefs.team_chat_scope, TeamScope::Mine);
+        assert_eq!(prefs.team_app_scope, TeamScope::Mine);
+        assert!(prefs.team_chat_accounts.is_empty());
+        assert!(prefs.team_app_accounts.is_empty());
+    }
+
+    #[test]
+    fn team_scope_shows_own_content_in_every_scope() {
+        // 自己发布的东西三档都看得见。
+        for scope in TeamScope::ALL {
+            assert!(team_scope_allows(scope, &[], "u_7", "u_7"));
+        }
+    }
+
+    #[test]
+    fn team_scope_picks_only_listed_accounts_and_all_shows_everyone() {
+        let picked = vec!["u_3".to_string()];
+        assert!(!team_scope_allows(TeamScope::Mine, &picked, "u_7", "u_3"));
+        assert!(team_scope_allows(TeamScope::Picked, &picked, "u_7", "u_3"));
+        assert!(!team_scope_allows(TeamScope::Picked, &picked, "u_7", "u_9"));
+        assert!(team_scope_allows(TeamScope::All, &picked, "u_7", "u_9"));
+        // 没有账号归属的数据只在「所有」里出现。
+        assert!(!team_scope_allows(TeamScope::Picked, &picked, "u_7", ""));
+        assert!(team_scope_allows(TeamScope::All, &picked, "u_7", ""));
     }
 
     #[test]
@@ -2430,18 +2559,14 @@ mod tests {
     }
 
     #[test]
-    fn code_view_defaults_to_solo_and_roundtrips() {
-        // 老的 prefs.json 没有 code_view：默认是 SOLO。
-        let old: Prefs = serde_json::from_str(r#"{"chat_history_limit": 12}"#).unwrap();
-        assert_eq!(old.code_view, CodeView::Solo);
-        // 写到文件再读回来还是同一个视图。
-        let mut prefs = Prefs::default();
-        prefs.code_view = CodeView::Ide;
-        let text = serde_json::to_string(&prefs).unwrap();
-        let loaded: Prefs = serde_json::from_str(&text).unwrap();
-        assert_eq!(loaded.code_view, CodeView::Ide);
-        assert_eq!(CodeView::Solo.label(), "SOLO");
-        assert_eq!(CodeView::Ide.label(), "IDE");
+    fn old_code_view_key_is_ignored_on_load() {
+        // 去掉 SOLO / IDE 开关之前写下的 prefs.json 里还有 `code_view`：读的时候忽略
+        // 它，别的偏好照常读出来；再落盘时不会把这个键写回去。
+        let old: Prefs =
+            serde_json::from_str(r#"{"code_view":"solo","chat_history_limit": 12}"#).unwrap();
+        assert_eq!(old.language, Language::default());
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(!text.contains("code_view"), "code_view 还会被写回：{text}");
     }
 
     #[test]

@@ -1,8 +1,8 @@
 /**
  * Unified backend interface client.
  *
- * `aiapp-server` is the single HTTP interface for every client (web shell, desktop shell,
- * Tauri mobile shell, native host App through http_request). This module is the only place
+ * `aiapp-server` is the single HTTP interface for every client (this web client, the desktop
+ * client, mobile, native host App through http_request). This module is the only place
  * that knows route paths, so a backend route change is a one-line edit here.
  *
  * Route map (aiapp-server):

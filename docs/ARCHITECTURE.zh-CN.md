@@ -34,12 +34,12 @@
 | 打包 | crates/aiapp-pack | 独立 App 打包器：`.aiapp` → Capacitor（移动）壳工程 + 品牌定制 |
 | 服务 | crates/server | Web 后端（axum）：市场 / 生成 / 后台 / 浏览器内运行 / 鉴权 / 分享 / 审核 / 遥测 |
 
-## 客户端分层（crates/vue + mobile + crates/server）
+## 客户端分层（crates/server/web + mobile + crates/server）
 
 PC/Web 是一套 Vue 代码，移动端是原生实现；两边共用同一个后端接口与同一份 HostApi 契约：
 
 ```
-crates/vue/frontend/           Web：Vue 3 + Vite + Element Plus
+crates/server/web/frontend/           Web：Vue 3 + Vite + Element Plus
   ├── src/shared/bridge.ts     HostApi 桥（与 aiapp-render::host_api 1:1）
   │     Web 适配：localStorage / Notification / geolocation / fetch
   ├── src/shared/api.ts        统一后端接口客户端（唯一的路由定义处）

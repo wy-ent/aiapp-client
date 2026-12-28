@@ -218,7 +218,14 @@ fn handle_connection(stream: &mut TcpStream, root: &Path, artifacts: &Path) {
 
     match fs::read(&path) {
         Ok(bytes) => {
-            let mime = content_type(&path);
+            // 未知扩展名（`Makefile` / `LICENSE` / `.env`…）本来是 octet-stream，WebView
+            // 只会弹下载或显示一片空白；内容其实是文本的按纯文本给，预览页签才有东西看。
+            let mime = match content_type(&path) {
+                "application/octet-stream" if looks_like_text(&bytes) => {
+                    "text/plain; charset=utf-8"
+                }
+                other => other,
+            };
             let _ = write_body(stream, method, 200, mime, &bytes);
         }
         Err(_) => {
@@ -309,6 +316,15 @@ fn content_type(path: &Path) -> &'static str {
         }
         _ => "application/octet-stream",
     }
+}
+
+/// 内容看起来是不是一段可读文本：合法 UTF-8 且不含 NUL 字节（二进制文件几乎一定带
+/// NUL，或者根本不是 UTF-8）。只看内容，不看扩展名。
+fn looks_like_text(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
 }
 
 fn percent_decode(input: &str) -> String {
@@ -1635,6 +1651,7 @@ mod tests {
         csv_to_html, friendly_address, missing_page, percent_decode, percent_encode,
         resolve_address, reusable_tab_index, scan_documents, BrowserTab, TabKind,
     };
+    use std::path::Path;
 
     const BASE: &str = "http://127.0.0.1:4444";
 
@@ -1697,6 +1714,22 @@ mod tests {
         assert!(super::is_binary_document("a.PDF"));
         assert!(!super::is_binary_document("notes.md"));
         assert!(!super::is_binary_document("main.rs"));
+    }
+
+    #[test]
+    fn unknown_text_files_are_previewed_as_plain_text() {
+        // 扩展名不认识（`Makefile` / `.env` …）但内容是可读文本：按纯文本给预览。
+        assert!(super::looks_like_text(b"all:\n\tcargo build\n"));
+        assert!(super::looks_like_text(b""));
+        // 真的二进制：带 NUL 或不是合法 UTF-8 的不当文本。
+        assert!(!super::looks_like_text(b"\x7fELF\x02\x01\x01\x00"));
+        assert!(!super::looks_like_text(&[0xff, 0xfe, 0x00, 0x41]));
+        // 扩展名认识的照旧按扩展名定的类型走。
+        assert_eq!(super::content_type(Path::new("a/b.rs")), "text/plain; charset=utf-8");
+        assert_eq!(
+            super::content_type(Path::new("Makefile")),
+            "application/octet-stream"
+        );
     }
 
     #[test]

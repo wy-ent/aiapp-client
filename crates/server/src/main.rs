@@ -838,7 +838,7 @@ pub async fn router() -> Router {
         }
     }
 
-    // Built Vue web UI (`npm --prefix crates/vue/frontend run build`). When present it serves `/`;
+    // Built Vue web UI (`npm --prefix crates/server/web/frontend run build`). When present it serves `/`;
     // otherwise the legacy embedded page stays as the market + runner.
     let _ = WEB_DIR.set(cfg.web_dir.clone());
     let web_assets = cfg.web_dir.join("assets");
@@ -849,7 +849,7 @@ pub async fn router() -> Router {
         );
     } else {
         eprintln!(
-            "[web] No Vue build at {}; serving the legacy embedded page (run `npm --prefix crates/vue/frontend run build` to enable the new UI)",
+            "[web] No Vue build at {}; serving the legacy embedded page (run `npm --prefix crates/server/web/frontend run build` to enable the new UI)",
             cfg.web_dir.display()
         );
     }

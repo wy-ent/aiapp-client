@@ -1,9 +1,11 @@
-//! Developer mode shell: one left sidebar whose header holds the mode switch
-//! (top-left), followed by the conversation list and a settings row right below
-//! the list. Then the 46px top bar, the 26px status bar and the content
-//! dispatch (V1 workbench / V2 Git / V3-V4 remote / V5 settings).
+//! 代码页外壳：左边一列文件树侧栏（工作区文件树 + AI 已修改 + 设置），右边是
+//! 46px 顶栏、内容区（工作台 / Git / 远程 / 设置）与工作台底部的 26px 状态栏。
 //!
-//! Layout:  [ 侧栏：模式切换 / 对话列表 / 设置 ] | [ topbar / content / status ]
+//! Layout:  [ 侧栏：文件树 / 设置 ] | [ topbar / content / status ]
+//!
+//! 代码页以前还分 SOLO（聊天列表 + 对话）与 IDE（文件树 + 编辑区 + 对话列）两种
+//! 视图，左上角有两段开关；现在只剩这一套：工作台就是文件树 + 代码编辑 + 右侧
+//! 对话列（整列可以收起），对话界面在 AI 页那边。
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
@@ -16,9 +18,9 @@ use gpui_kit::*;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use crate::app::{Activity, App, DevTab, ProjectTab, RemoteScreen, RightDockTab};
+use crate::app::{App, DevTab, ProjectTab, RemoteScreen, RightDockTab};
 use crate::chat;
-use crate::core::prefs::{CodeView, UiMode};
+use crate::core::prefs::UiMode;
 use crate::ui::theme;
 use crate::ui::{self, c};
 
@@ -31,26 +33,17 @@ const SIDEBAR_MAX_W: f32 = 520.;
 /// current width lives in `prefs.browser_width`.
 const BROWSER_MIN_W: f32 = 300.;
 const BROWSER_MAX_W: f32 = 820.;
-/// IDE 右侧对话列的宽度范围：默认宽度沿用 `prefs.ai_panel_width`。
+/// 右侧对话列的宽度范围：默认宽度沿用 `prefs.ai_panel_width`。
 const CHAT_COL_MIN_W: f32 = 260.;
 const CHAT_COL_MAX_W: f32 = 560.;
 const TOPBAR_H: f32 = 46.;
 const STATUSBAR_H: f32 = 26.;
-/// Height of the mode-switch row at the very top-left of the sidebar.
-const SIDEBAR_HEADER_H: f32 = TOPBAR_H;
 /// 左侧会话列表的标题字号：列表只有标题一行，字比正文略大一点更好认。
 const CONV_TITLE_FONT: f32 = 13.;
 
 pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
-    let ide = app.prefs.code_view == CodeView::Ide;
-    // 正在看的对话清掉「回复完了」的绿点：SOLO 一进对话页就算在看，IDE 要右侧
-    // 对话列开着。
-    let chat_visible = if ide {
-        app.dev_tab == DevTab::Workbench && app.ide_chat_col_open
-    } else {
-        app.dev_tab != DevTab::Settings
-    };
-    if chat_visible {
+    // 正在看的对话清掉「回复完了」的绿点：对话在右侧对话列里，整列收起就不算在看。
+    if app.dev_tab == DevTab::Workbench && app.ide_chat_col_open {
         app.clear_active_conversation_unread(cx);
     }
     // Every spinner of the shell is drawn below, so this is where the repaints
@@ -73,20 +66,12 @@ pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
         app.prefs.dev_sidebar_width = sidebar_w;
         let _ = crate::core::prefs::save_prefs(&app.prefs);
     }
-    let sidebar = if ide {
-        ide_sidebar(app, window, cx)
-    } else {
-        project_sidebar(app, window, cx)
-    };
-    // SOLO 的对话页自己带页头（头像 / 会话名 / 更多 / AI↗），顶栏只留给设置这类
-    // 整页；IDE 一直有顶栏（运行、预览、对话、AI↗ 都在上面）。
-    let show_topbar = ide || app.dev_tab != DevTab::Workbench;
+    let sidebar = ide_sidebar(app, window, cx);
+    // 代码页一直有顶栏（运行、预览、对话、AI↗ 都在上面）。
     let topbar = top_bar(app, window, cx);
-    // 工作台是两种视图唯一的差别：SOLO 是对话页，IDE 是代码编辑区 + 右侧对话列。
-    // Git / 远程 / 项目详情 / 设置这几个整页两种视图共用。
+    // 工作台是代码编辑区 + 右侧对话列；Git / 远程 / 项目详情 / 设置是整页。
     let content: AnyElement = match app.dev_tab {
-        DevTab::Workbench if ide => ide_workbench(app, window, cx),
-        DevTab::Workbench => chat_page(app, window, cx),
+        DevTab::Workbench => ide_workbench(app, window, cx),
         DevTab::Git => git_page(app, window, cx),
         DevTab::Remote => crate::views::remote::render(app, window, cx),
         DevTab::Settings => crate::views::settings::render(app, window, cx),
@@ -96,7 +81,7 @@ pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
 
     // Sidebar | (topbar / content), split by a draggable handle: the sidebar
     // width is what the user last dragged it to. 状态栏（分支 / 语言服务）只贴在
-    // IDE 代码编辑区底部，这里不再铺一条。
+    // 代码编辑区底部，这里不再铺一条。
     let mut root = div()
         .size_full()
         .relative()
@@ -116,7 +101,7 @@ pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
                     v_flex()
                         .size_full()
                         .min_w_0()
-                        .when(show_topbar, |s| s.child(topbar))
+                        .child(topbar)
                         .child(
                             div()
                                 .flex_1()
@@ -187,8 +172,8 @@ pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
             )
             .child(more_menu(app, window, cx));
     }
-    // 状态栏上方的分支下拉（只有 IDE 的代码编辑区有状态栏）。
-    if app.branch_menu_open && ide && app.dev_tab == DevTab::Workbench {
+    // 状态栏上方的分支下拉（只有代码页的代码编辑区有状态栏）。
+    if app.branch_menu_open && app.dev_tab == DevTab::Workbench {
         root = root
             .child(
                 div()
@@ -290,7 +275,8 @@ fn right_dock_column(
         RightDockTab::Files => v_flex()
             .size_full()
             .child(crate::views::workbench::explorer_folder_row(app))
-            .child(crate::views::workbench::tree_body(app, window, cx, true))
+            // 右侧「文件」页签：点文件名开进「预览」页签（不切页面、也不进编辑器）。
+            .child(crate::views::workbench::tree_body(app, window, cx, false))
             .child(crate::views::workbench::explorer_note(app))
             .into_any_element(),
         RightDockTab::Git => crate::views::git_panel::side_panel(app, window, cx),
@@ -359,7 +345,7 @@ fn right_dock_tabs(current: RightDockTab, cx: &mut Context<App>) -> AnyElement {
                 // 「预览」页签：停靠面板还在就只是切回去，没有就先开起来。
                 RightDockTab::Preview => {
                     if this.browser.is_some() {
-                        this.right_dock = Some(RightDockTab::Preview);
+                        this.set_right_dock(Some(RightDockTab::Preview));
                         cx.notify();
                     } else {
                         this.open_preview(window, cx);
@@ -369,7 +355,7 @@ fn right_dock_tabs(current: RightDockTab, cx: &mut Context<App>) -> AnyElement {
                 // Git 状态），别让页签里还停在上次看过的差异上。
                 RightDockTab::Git => this.open_right_dock_git(window, cx),
                 other => {
-                    this.right_dock = Some(other);
+                    this.set_right_dock(Some(other));
                     cx.notify();
                 }
             }))
@@ -765,7 +751,6 @@ fn conversation_row(
         )
         .on_click(cx.listener(move |this, _, window, cx| {
             this.dev_tab = DevTab::Workbench;
-            this.activity = Activity::Chat;
             this.select_conversation(&conv_id, window, cx);
         }))
         // Right-click: 置顶 / 标记为待办 / 归档.
@@ -867,9 +852,8 @@ pub(crate) fn doc_icon(name: &str) -> IconName {
     }
 }
 
-/// 文件树侧栏（IDE 视图）：模式开关 / 工作区文件树 / AI 已修改 / 设置。
+/// 代码页侧栏：工作区文件树 / AI 已修改 / 设置。
 fn ide_sidebar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
-    let header = sidebar_header(app, cx);
     let folder = crate::views::workbench::explorer_folder_row(app);
     let tree = crate::views::workbench::tree_body(app, window, cx, true);
     let note = crate::views::workbench::explorer_note(app);
@@ -878,7 +862,6 @@ fn ide_sidebar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> Any
         .size_full()
         .min_w_0()
         .bg(c(theme::SURFACE_SOFT))
-        .child(header)
         .child(folder)
         .child(tree)
         .child(note)
@@ -886,7 +869,7 @@ fn ide_sidebar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> Any
         .into_any_element()
 }
 
-/// IDE 工作台：中间代码编辑区（底部贴状态栏）+ 右侧对话列（可隐藏）。
+/// 代码页工作台：中间代码编辑区（底部贴状态栏）+ 右侧对话列（可隐藏）。
 fn ide_workbench(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
     let center = crate::views::workbench::ide_center(app, window, cx);
     if !app.ide_chat_col_open {
@@ -921,7 +904,7 @@ fn ide_workbench(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> A
         .into_any_element()
 }
 
-/// IDE 右侧的对话列：标题条（对话列表开关 / 整列隐藏）+ 对话列表（可收起）+
+/// 右侧的对话列：标题条（对话列表开关 / 整列隐藏）+ 对话列表（可收起）+
 /// 当前对话。对话列表收起来后只剩一条「对话列表」窄条。
 fn ide_chat_column(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
     let list_open = app.ide_chat_list_open;
@@ -1024,7 +1007,7 @@ fn ide_chat_column(app: &mut App, window: &mut Window, cx: &mut Context<App>) ->
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .child(chat_page(app, window, cx)),
+                .child(chat_page(app, window, cx, false)),
         )
         .into_any_element()
 }
@@ -1149,31 +1132,8 @@ fn branch_menu(app: &App, cx: &mut Context<App>) -> AnyElement {
     menu.into_any_element()
 }
 
-fn project_sidebar(
-    app: &mut App,
-    window: &mut Window,
-    cx: &mut Context<App>,
-) -> AnyElement {
-    let header = sidebar_header(app, cx);
-    let body = project_sidebar_body(app, window, cx);
-    let tools = solo_sidebar_tools(app, cx);
-    let settings = sidebar_settings_row(app, cx);
-
-    // Width comes from the surrounding resizable panel (drag handle), not from
-    // the sidebar itself.
-    v_flex()
-        .size_full()
-        .min_w_0()
-        .bg(c(theme::SURFACE_SOFT))
-        .child(header)
-        .child(body)
-        .child(tools)
-        .child(settings)
-        .into_any_element()
-}
-
 /// Middle section of the sidebar: the conversation list (grouped by project).
-fn project_sidebar_body(
+pub(crate) fn project_sidebar_body(
     app: &mut App,
     window: &mut Window,
     cx: &mut Context<App>,
@@ -1478,6 +1438,11 @@ fn project_group_header(
                     this.toggle_project_group(&path_for_name, cx);
                 })),
         );
+
+    // 团队版：项目名后面挂一枚团队 tag（组织名）。个人版 / 未登录时不显示。
+    if let Some(tag) = app.team_login.team_tag() {
+        header = header.child(ui::pill(tag, theme::BRAND_50, theme::BRAND_600));
+    }
 
     // 子项目跟在名字后面的小标记：总项目下的子项目一眼能认出来。
     if nested {
@@ -2081,13 +2046,14 @@ fn chat_search_results(app: &App, cx: &mut Context<App>) -> AnyElement {
 // Chat page (main area only; the conversation list lives in the left sidebar)
 // -------------------------------------------------------------------------
 
-fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
-    // SOLO 的对话页头右上角是「AI↗」返回 AI 页；IDE 的右侧对话列里放同一个按钮
-    // 会和顶栏重复，不放。
-    let solo_view = app.prefs.code_view == CodeView::Solo;
-    // 调试模式下 SOLO 页头也放一个「选择元素」：IDE 的顶栏自带，SOLO 没有顶栏。
-    let debug_mode = app.prefs.debug_mode;
-    let element_picking = app.app_element_picking(window, cx);
+pub(crate) fn chat_page(
+    app: &mut App,
+    window: &mut Window,
+    cx: &mut Context<App>,
+    ai_page: bool,
+) -> AnyElement {
+    // 只有 AI 页的对话页头带那一排按钮（运行 / 预览 / 外观 / CODE↗）：AI 页没有顶栏。
+    // 代码页的对话在右侧对话列里，运行 / 预览 / 对话 / AI↗ 都在顶栏，不重复。
     // 消息下方的「产物引用」chip 要读产物清单；清单还没扫过（首次进对话页、或刚
     // 换过项目）就先扫一次。
     if !app.browser_lists_loaded {
@@ -2095,9 +2061,9 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
     }
     // 可运行目标：首次进入这个项目的对话时在后台扫一次（同一项目只扫一次）。
     app.ensure_run_targets_auto(cx);
-    // SOLO 没有顶栏，原来在顶栏里的「运行」入口（运行中胶囊 + 运行按钮）改放在
-    // 对话页右上角；IDE 的顶栏自带这两个，右侧对话列不重复。
-    let run_chip = if solo_view {
+    // AI 页没有顶栏，原来在顶栏里的「运行」入口（运行中胶囊 + 运行按钮）改放在
+    // 对话页右上角；代码页的顶栏自带这两个，右侧对话列不重复。
+    let run_chip = if ai_page {
         crate::views::run_panel::running_chip(app, cx)
     } else {
         None
@@ -2397,17 +2363,14 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                         this.toggle_chat_find(window, cx)
                     })),
                 )
-                // SOLO 的「运行」入口：运行中胶囊 + 运行按钮。
+                // AI 页的「运行」入口：运行中胶囊 + 运行按钮。
                 .when_some(run_chip, |s, chip| s.child(chip))
-                .when(solo_view, |s| {
+                .when(ai_page, |s| {
                     s.child(crate::views::run_panel::top_button(app.run_menu_open, cx))
                 })
-                // SOLO 没有顶栏：预览按钮也留在页头右上角，与运行按钮并排。终端 /
-                // 文件 / Git 在左下角侧栏底部，产物在「更多」菜单里。
-                .when(solo_view, |s| s.child(preview_top_button(app.preview_dock_active(), cx)))
-                .when(solo_view && debug_mode, |s| {
-                    s.child(select_element_button(element_picking, cx))
-                })
+                // AI 页没有顶栏：功能面板的显示 / 收起按钮也留在页头右上角，与运行
+                // 按钮并排；终端 / 文件 / Git / 产物在「更多」菜单里。
+                .when(ai_page, |s| s.child(dock_top_button(app, cx)))
                 .child(
                     ui::btn_outline(
                         "chat-more-actions",
@@ -2429,12 +2392,21 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                         cx.notify();
                     })),
                 )
-                // SOLO 没有顶栏，外观按钮与「AI↗」一起放在页头右上角（IDE 的顶栏
-                // 已经有外观按钮，右侧对话列里不再重复）。
-                .when(solo_view, |s| {
+                // AI 页没有顶栏，外观按钮与「CODE↗」一起放在页头右上角（代码页的
+                // 顶栏已经有外观按钮与「AI↗」，右侧对话列里不再重复）。
+                .when(ai_page, |s| {
                     s.child(crate::views::theme_menu::top_button(app, cx))
                 })
-                .when(solo_view, |s| s.child(ai_jump_button(cx)));
+                // AI 页页头右上角是「CODE↗」进代码页。
+                .when(ai_page, |s| {
+                    s.child(crate::views::dev::jump_button(
+                        "jump-code",
+                        IconName::Code,
+                        "CODE",
+                        cx,
+                        Box::new(|this, window, cx| this.open_code_page(window, cx)),
+                    ))
+                });
 
             // 下拉菜单挂在页头内部（贴着页头右上角定位），并用 `deferred` 延后绘制：
             // 否则排在后面的消息列表会盖在菜单上。「Git」项上的数字就是这个工作区
@@ -2546,7 +2518,7 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
             .justify_center()
             .gap(px(10.))
             // 没有对话时页头整块不画，运行入口与外观按钮仍然留在右上角（与页头同一位置）。
-            .when(solo_view, |s| {
+            .when(ai_page, |s| {
                 s.child(
                     ui::h_flex()
                         .absolute()
@@ -2556,11 +2528,17 @@ fn chat_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                         .items_center()
                         .when_some(run_chip, |s, chip| s.child(chip))
                         .child(crate::views::run_panel::top_button(app.run_menu_open, cx))
-                        .child(preview_top_button(app.preview_dock_active(), cx))
-                        .when(debug_mode, |s| {
-                            s.child(select_element_button(element_picking, cx))
-                        })
-                        .child(crate::views::theme_menu::top_button(app, cx)),
+                        .child(dock_top_button(app, cx))
+                        .child(crate::views::theme_menu::top_button(app, cx))
+                        .when(ai_page, |s| {
+                            s.child(crate::views::dev::jump_button(
+                                "jump-code",
+                                IconName::Code,
+                                "CODE",
+                                cx,
+                                Box::new(|this, window, cx| this.open_code_page(window, cx)),
+                            ))
+                        }),
                 )
             })
             .child(ui::icon(IconName::MessagesSquare, 32., theme::INK_4))
@@ -2823,25 +2801,8 @@ fn git_page(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
 }
 
 // -------------------------------------------------------------------------
-// Sidebar chrome: mode switch header, settings row
+// Sidebar chrome: settings row
 // -------------------------------------------------------------------------
-
-/// Top row of the sidebar: the mode switch sits in the top-left corner (same
-/// place in both modes). 头像按钮已去掉，这一行只放模式开关。
-fn sidebar_header(app: &mut App, cx: &mut Context<App>) -> AnyElement {
-    ui::h_flex()
-        .h(px(SIDEBAR_HEADER_H))
-        .w_full()
-        .flex_shrink_0()
-        .px(px(8.))
-        .gap(px(4.))
-        .items_center()
-        .child(crate::views::mode_switch::code_toggle(
-            app.prefs.code_view,
-            cx,
-        ))
-        .into_any_element()
-}
 
 /// Settings entry sitting directly under the conversation list (no separate
 /// footer bar).
@@ -2891,7 +2852,7 @@ fn sidebar_settings_row(app: &App, cx: &mut Context<App>) -> AnyElement {
 // -------------------------------------------------------------------------
 
 /// 工具图标按钮：26×26 圆角方块，只有图标 + 悬停提示。「预览」与右侧面板的几个工具
-/// （终端 / 文件 / Git / 产物）共用这一套，顶栏和 SOLO 对话页头都用它。
+/// （终端 / 文件 / Git / 产物）共用这一套，顶栏和 AI 页对话页头都用它。
 ///
 /// `active` = 这个工具正开着（品牌淡底 + 品牌描边），与「运行」按钮的展开态同一套配色。
 fn tool_icon_button(
@@ -2923,20 +2884,36 @@ fn tool_icon_button(
         .into_any_element()
 }
 
-/// 顶栏「预览」图标按钮：紧挨着「运行」，点一下把预览开进右侧面板（再点收起）。
-/// 预览正停在右侧面板时高亮。
-fn preview_top_button(active: bool, cx: &mut Context<App>) -> AnyElement {
+/// 顶栏 / AI 页页头的「功能面板」图标按钮：一个按钮统一显示 / 收起右侧停靠面板
+/// （预览 / 终端 / 文件 / Git 共用那一列）。面板开着就收起，收着就回到上次那个
+/// 页签；面板开着时按钮高亮，图标也跟着换成「收起面板」那一枚。
+fn dock_top_button(app: &App, cx: &mut Context<App>) -> AnyElement {
+    let open = app.right_dock.is_some();
+    let (icon, hint) = if open {
+        (
+            IconName::PanelRightClose,
+            crate::ui::i18n::tr("收起功能面板", "Hide the side panel"),
+        )
+    } else {
+        (
+            IconName::PanelRightOpen,
+            crate::ui::i18n::tr(
+                "显示功能面板（终端 / 文件 / Git / 预览）",
+                "Show the side panel (terminal / files / Git / preview)",
+            ),
+        )
+    };
     tool_icon_button(
-        "top-preview",
-        IconName::MonitorPlay,
-        crate::ui::i18n::tr("预览", "Preview"),
-        active,
+        "top-right-dock",
+        icon,
+        hint,
+        open,
         cx,
-        Box::new(|this, window, cx| this.toggle_preview_dock(window, cx)),
+        Box::new(|this, window, cx| this.toggle_right_dock(window, cx)),
     )
 }
 
-/// 「选择元素」文字按钮：只在设置里开了「调试模式」时出现（顶栏与 SOLO 页头都放它）。
+/// 「选择元素」文字按钮：只在设置里开了「调试模式」时出现（顶栏与 AI 页页头都放它）。
 ///
 /// 点了之后进入拾取模式（界面上鼠标扫过的控件会高亮），再点一下控件就把它的位置与
 /// 代码行发给对话；拾取期间按钮保持高亮。
@@ -2993,67 +2970,6 @@ pub(crate) fn select_element_button(picking: bool, cx: &mut Context<App>) -> Any
         .into_any_element()
 }
 
-/// SOLO 侧栏左下角的一排侧边工具：文件 / 终端 / Git。
-///
-/// 与对话页头原来的工具图标是同一件事，只是从右上角挪到左下角：正停在右侧面板时
-/// 高亮，再点一下把面板收起。IDE 视图不要这一排（文件树本身就是侧栏，终端 / Git 在
-/// 右侧面板的页签条上）；「产物」入口在页头「更多」菜单里。
-///
-/// AI 页的侧栏也复用它：两边开的是同一列右侧面板、同一个终端面板。
-pub(crate) fn solo_sidebar_tools(app: &App, cx: &mut Context<App>) -> AnyElement {
-    let dock = app.right_dock;
-    ui::h_flex()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(8.))
-        .pb(px(4.))
-        .gap(px(4.))
-        .items_center()
-        .child(tool_icon_button(
-            "solo-dock-files",
-            IconName::FolderTree,
-            crate::ui::i18n::tr("文件", "Files"),
-            dock == Some(RightDockTab::Files),
-            cx,
-            Box::new(|this, _window, cx| {
-                if this.right_dock == Some(RightDockTab::Files) {
-                    this.close_right_dock(cx);
-                } else {
-                    this.open_right_dock_files(cx);
-                }
-            }),
-        ))
-        .child(tool_icon_button(
-            "solo-dock-terminal",
-            IconName::SquareTerminal,
-            crate::ui::i18n::tr("终端", "Terminal"),
-            dock == Some(RightDockTab::Terminal),
-            cx,
-            Box::new(|this, window, cx| {
-                if this.right_dock == Some(RightDockTab::Terminal) {
-                    this.close_right_dock(cx);
-                } else {
-                    this.open_right_dock_terminal(window, cx);
-                }
-            }),
-        ))
-        .child(tool_icon_button(
-            "solo-dock-git",
-            IconName::GitBranch,
-            crate::ui::i18n::tr("Git", "Git"),
-            dock == Some(RightDockTab::Git),
-            cx,
-            Box::new(|this, window, cx| {
-                if this.right_dock == Some(RightDockTab::Git) {
-                    this.close_right_dock(cx);
-                } else {
-                    this.open_right_dock_git(window, cx);
-                }
-            }),
-        ))
-        .into_any_element()
-}
-
 fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
     let mut bar = ui::h_flex()
         .h(px(TOPBAR_H))
@@ -3090,14 +3006,10 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
                     app.run_menu_open,
                     cx,
                 ))
-                // 运行旁边的「预览」图标按钮：点一下把预览开进右侧面板，再点收起。
-                .child(preview_top_button(app.preview_dock_active(), cx));
-            // 设置里开了「调试模式」才有：点一下在界面上选控件（「选择元素」）。
-            if app.prefs.debug_mode {
-                let picking = app.app_element_picking(window, cx);
-                bar = bar.child(select_element_button(picking, cx));
-            }
-            // 顶栏「对话」按钮：开关 IDE 右侧的对话列（隐藏后编辑区占满整窗宽）。
+                // 运行旁边的「功能面板」按钮：一个按钮统一显示 / 收起右侧面板
+                // （预览 / 终端 / 文件 / Git 共用那一列）。
+                .child(dock_top_button(app, cx));
+            // 顶栏「对话」按钮：开关右侧的对话列（隐藏后编辑区占满整窗宽）。
             let chat_col_open = app.ide_chat_col_open;
             bar = bar
                 .child(
@@ -3297,7 +3209,6 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dev_tab = DevTab::Workbench;
-                        this.activity = Activity::Chat;
                         cx.notify();
                     })),
                 );
@@ -3316,7 +3227,7 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
 // Status bar
 // -------------------------------------------------------------------------
 
-/// 状态栏（只有 IDE 的代码编辑区底部有）：dev 分支（点开可切换分支）+ 语言服务。
+/// 状态栏（只有代码页的代码编辑区底部有）：dev 分支（点开可切换分支）+ 语言服务。
 pub(crate) fn status_bar(app: &mut App, cx: &mut Context<App>) -> AnyElement {
     // 工作区外的文件（菜单 / 拖放 / 最近打开）：标签上只有文件名，完整路径放状态栏。
     let external_tab = app
@@ -3875,6 +3786,17 @@ fn chat_actions_menu(git_changed: usize, cx: &mut Context<App>) -> AnyElement {
         .shadow_md()
         .gap(px(2.))
         .occlude()
+        // 「预览」排在最前：页头那个单独的预览按钮已经并进「功能面板」开关，这里
+        // 留一个直达「预览」页签的入口。
+        .child(menu_item(
+            "chat-more-preview",
+            IconName::MonitorPlay,
+            crate::ui::i18n::tr("预览", "Preview"),
+            cx,
+            Box::new(|this, window, cx| {
+                this.open_right_dock_preview(window, cx);
+            }),
+        ))
         .child(menu_item(
             "chat-more-terminal",
             IconName::SquareTerminal,
@@ -4373,7 +4295,6 @@ fn project_menu_archived_row(conv: &ConvSnapshot, now: u64, cx: &mut Context<App
             cx.stop_propagation();
             this.project_menu = None;
             this.dev_tab = DevTab::Workbench;
-            this.activity = Activity::Chat;
             this.select_conversation(&conv_id, window, cx);
         }))
         .context_menu(conversation_context_menu(
@@ -5015,6 +4936,19 @@ fn more_menu(app: &mut App, _window: &mut Window, cx: &mut Context<App>) -> AnyE
             cx,
             Box::new(|this, window, cx| {
                 this.open_dir_modal(window, cx);
+            }),
+        ))
+        // 「产物」：与对话页头「更多」里的同一项，进项目详情页的产物清单。
+        .child(menu_item(
+            "dev-more-artifacts",
+            IconName::Package,
+            crate::ui::i18n::tr("产物", "Artifacts"),
+            cx,
+            Box::new(|this, window, cx| {
+                let path = this.active_project.clone();
+                if !path.is_empty() {
+                    this.open_project_artifacts(&path, window, cx);
+                }
             }),
         ))
         .child(menu_item(

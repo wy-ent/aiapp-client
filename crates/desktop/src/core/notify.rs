@@ -3,7 +3,8 @@
 //! 桌面端是常驻应用，一个 AI 任务（对话回合）经常要跑好几分钟，用户会把窗口
 //! 切走甚至走开等结果。回合结束时这里负责两件事：
 //!
-//! * **提示音**：macOS 用系统自带的 `afplay` 播放 `/System/Library/Sounds/Glass.aiff`；
+//! * **提示音**：macOS 用系统自带的 `afplay` 播放系统音，「完成 / 失败」是
+//!   `Glass.aiff`，「等用户确认」换成 `Submarine.aiff`，两件事一听就能分开；
 //! * **系统通知**：macOS 用 `osascript -e 'display notification …'`（不引第三方
 //!   依赖，也不用打包成 `.app`），Linux 用 `notify-send`，Windows 用 PowerShell
 //!   的 WinRT 通知。
@@ -19,7 +20,7 @@ use crate::ui::i18n::tr;
 const MAX_TITLE_CHARS: usize = 60;
 const MAX_BODY_CHARS: usize = 120;
 
-/// 提醒的种类：决定通知正文怎么说（不影响提示音）。
+/// 提醒的种类：决定通知正文怎么说，也决定提示音用哪个音色。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskAlert {
     /// 回合正常结束，模型给出了回复。
@@ -69,6 +70,7 @@ impl TaskAlert {
 /// 必须在 UI 线程调用（`tr` 读的是界面语言），真正的子进程放到后台线程跑。
 pub fn task_finished(alert: TaskAlert, conversation_title: &str, sound: bool, banner: bool) {
     dispatch(
+        alert,
         alert.title().to_string(),
         alert.body(conversation_title),
         sound,
@@ -79,6 +81,7 @@ pub fn task_finished(alert: TaskAlert, conversation_title: &str, sound: bool, ba
 /// 设置页的「试听」按钮：按当前开关立刻发一条示例提醒。
 pub fn preview(sound: bool, banner: bool) {
     dispatch(
+        TaskAlert::Reply,
         TaskAlert::Reply.title().to_string(),
         tr(
             "这是一条示例提醒，可以在设置里关掉。",
@@ -90,7 +93,7 @@ pub fn preview(sound: bool, banner: bool) {
     );
 }
 
-fn dispatch(title: String, body: String, sound: bool, banner: bool) {
+fn dispatch(alert: TaskAlert, title: String, body: String, sound: bool, banner: bool) {
     if !sound && !banner {
         return;
     }
@@ -99,12 +102,20 @@ fn dispatch(title: String, body: String, sound: bool, banner: bool) {
     // 起子进程 / 等它退出都要时间，放到后台线程里，UI 线程只做状态更新。
     std::thread::spawn(move || {
         if sound {
-            play_sound();
+            play_sound(alert);
         }
         if banner {
             show_notification(&title, &body);
         }
     });
+}
+
+/// 「等你点头」这一类提醒要不要用另一种音色。
+///
+/// 完成 / 失败共用一声「完成音」，只有停下来等确认换成另一个音，用户不用抬头
+/// 看通知就知道是跑完了还是卡在权限 / 需求确认上。
+fn waits_for_user(alert: TaskAlert) -> bool {
+    matches!(alert, TaskAlert::WaitingConfirmation)
 }
 
 /// 按字符数截断（不是字节），超出的部分用「…」收尾。
@@ -163,9 +174,17 @@ fn run(program: &str, args: &[&str]) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn play_sound() {
-    const SOUND_FILE: &str = "/System/Library/Sounds/Glass.aiff";
-    if std::path::Path::new(SOUND_FILE).exists() && run("/usr/bin/afplay", &[SOUND_FILE]) {
+fn play_sound(alert: TaskAlert) {
+    /// 任务完成 / 失败：清亮的一声。
+    const DONE_SOUND: &str = "/System/Library/Sounds/Glass.aiff";
+    /// 等用户确认（需求确认 / 权限确认）：低沉的一声，和完成音明显不同。
+    const CONFIRM_SOUND: &str = "/System/Library/Sounds/Submarine.aiff";
+    let file = if waits_for_user(alert) {
+        CONFIRM_SOUND
+    } else {
+        DONE_SOUND
+    };
+    if std::path::Path::new(file).exists() && run("/usr/bin/afplay", &[file]) {
         return;
     }
     // 系统音文件被删掉时退回终端响铃，至少能听见一声。
@@ -181,12 +200,23 @@ fn show_notification(title: &str, body: &str) {
 }
 
 #[cfg(target_os = "linux")]
-fn play_sound() {
-    const SOUND_FILE: &str = "/usr/share/sounds/freedesktop/stereo/complete.oga";
-    if std::path::Path::new(SOUND_FILE).exists() && run("paplay", &[SOUND_FILE]) {
+fn play_sound(alert: TaskAlert) {
+    // 主题音里 complete 是「完成」，message-new-instant 是「有新消息要你处理」。
+    let (file, theme_id) = if waits_for_user(alert) {
+        (
+            "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga",
+            "message-new-instant",
+        )
+    } else {
+        (
+            "/usr/share/sounds/freedesktop/stereo/complete.oga",
+            "complete",
+        )
+    };
+    if std::path::Path::new(file).exists() && run("paplay", &[file]) {
         return;
     }
-    if run("canberra-gtk-play", &["-i", "complete"]) {
+    if run("canberra-gtk-play", &["-i", theme_id]) {
         return;
     }
     run("aplay", &["/usr/share/sounds/alsa/Front_Center.wav"]);
@@ -202,15 +232,14 @@ fn show_notification(title: &str, body: &str) {
 }
 
 #[cfg(target_os = "windows")]
-fn play_sound() {
-    run(
-        "powershell",
-        &[
-            "-NoProfile",
-            "-Command",
-            "[console]::beep(880,180); [console]::beep(1175,240)",
-        ],
-    );
+fn play_sound(alert: TaskAlert) {
+    // 完成音上行（880 → 1175），等确认换成下行（1046 → 784），方向不同就不会听混。
+    let beeps = if waits_for_user(alert) {
+        "[console]::beep(1046,160); [console]::beep(784,260)"
+    } else {
+        "[console]::beep(880,180); [console]::beep(1175,240)"
+    };
+    run("powershell", &["-NoProfile", "-Command", beeps]);
 }
 
 #[cfg(target_os = "windows")]
@@ -231,7 +260,7 @@ fn show_notification(title: &str, body: &str) {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn play_sound() {}
+fn play_sound(_alert: TaskAlert) {}
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn show_notification(_title: &str, _body: &str) {}
@@ -289,6 +318,14 @@ mod tests {
         assert!(waiting.contains("确认"));
         let failed = TaskAlert::Failed.body("跑构建");
         assert!(failed.contains("跑构建"));
+    }
+
+    #[test]
+    fn only_waiting_confirmation_uses_the_other_sound() {
+        // 等确认必须和「完成 / 失败」分开音色，否则用户会把要点头听成跑完了。
+        assert!(waits_for_user(TaskAlert::WaitingConfirmation));
+        assert!(!waits_for_user(TaskAlert::Reply));
+        assert!(!waits_for_user(TaskAlert::Failed));
     }
 
     #[test]

@@ -7,9 +7,9 @@
 FROM node:20-bookworm-slim AS web
 
 WORKDIR /web
-COPY crates/vue/frontend/package.json crates/vue/frontend/package-lock.json ./
+COPY crates/server/web/frontend/package.json crates/server/web/frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
-COPY crates/vue/frontend/ ./
+COPY crates/server/web/frontend/ ./
 RUN npm run build
 
 # ---------- Build stage ----------

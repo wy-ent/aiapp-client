@@ -7,8 +7,10 @@
 //! * [`md`]：助手输出的轻量 markdown 渲染
 //! * [`i18n`]：运行期中英文切换（`tr` 与 `trf!`）
 //! * [`highlight`]：文件后缀 → 编辑器高亮语言
+//! * [`file_icon`]：文件名 → 文件树里的图标与类型色
 //! * [`split`]：可拖动分栏的宽度读取与保存
 
+pub mod file_icon;
 pub mod highlight;
 pub mod i18n;
 pub mod md;

@@ -13,14 +13,7 @@ import {
   type VersionInfo,
 } from '../shared/api';
 import { bridge } from '../shared/bridge';
-import {
-  closeAppWindows,
-  deepLink,
-  defaultBackend,
-  isDesktop,
-  launchApp,
-  openAppWindow,
-} from '../shared/desktop';
+import { deepLink, launchApp } from '../shared/deepLink';
 import {
   WasmViewRunner,
   activeRunner,
@@ -182,8 +175,6 @@ const TOKEN_KEY = 'aiapp_token';
 export const useAppStore = defineStore('app', () => {
   const lang = ref<Lang>('zh');
   const backendUrl = ref('');
-  /** True in the Tauri shell: every app launches in its own native window. */
-  const isDesktopShell = ref(isDesktop());
   /** Guest-mode favorites (signed out). Signed in, the server is the source of truth. */
   const installed = ref<InstalledApp[]>([]);
   const storeApps = ref<MarketApp[]>([]);
@@ -458,16 +449,11 @@ export const useAppStore = defineStore('app', () => {
   /**
    * One backend for every target:
    *   1. an explicit choice saved in settings wins;
-   *   2. desktop shell: the backend its launcher handed in (`AIAPP_BACKEND_URL`), else :8080;
-   *   3. web: if the UI is served by aiapp-server itself, use the same origin;
-   *   4. otherwise (static host) use the local development backend.
+   *   2. if the UI is served by aiapp-server itself, use the same origin;
+   *   3. otherwise (static host) use the local development backend.
    */
   async function resolveBackendUrl(): Promise<string> {
     // Distribution / private deployment decides the backend; users never configure it.
-    if (isDesktop()) {
-      const fromLauncher = await defaultBackend();
-      if (fromLauncher) return fromLauncher;
-    }
     if (BUILD_BACKEND) return BUILD_BACKEND;
     if (location.protocol === 'http:' || location.protocol === 'https:') {
       try {
@@ -1175,9 +1161,9 @@ export const useAppStore = defineStore('app', () => {
   }
 
   /**
-   * Boot one app window (`app-<id>`): settings only, no market, then the app itself.
-   * `opts.backend` / `opts.lang` come from the window boot payload, so the window keeps
-   * talking to the same backend as the shell that opened it.
+   * Boot one standalone app tab: settings only, no market, then the app itself.
+   * `opts.backend` / `opts.lang` come from the tab's query string, so the tab keeps talking
+   * to the same backend as the page that opened it.
    */
   async function initStandalone(
     appId: string,
@@ -1456,7 +1442,6 @@ export const useAppStore = defineStore('app', () => {
       detailOpen.value = false;
       versions.value = [];
       versionsAppId.value = '';
-      void closeAppWindows();
       await loadChatHistory();
       await Promise.all([loadStore(), refreshMyApps(), refreshJobs()]);
       return true;
@@ -1792,27 +1777,10 @@ export const useAppStore = defineStore('app', () => {
   }
 
   /**
-   * Start an app.
-   *   desktop shell → always a dedicated native window (`app-<id>`), one window per app;
-   *   browser       → run it inline when it targets `universal` and needs no native capability,
-   *                   otherwise hand it to the desktop client through `aiapp://`.
+   * Start an app: run it inline when it targets `universal` and needs no native capability,
+   * otherwise hand it to the desktop client through `aiapp://`.
    */
   async function launch(app: MarketApp) {
-    if (isDesktopShell.value) {
-      try {
-        await openAppWindow(app.id, {
-          title: app.name,
-          backend: backendUrl.value,
-          lang: lang.value,
-        });
-        return;
-      } catch (e) {
-        // Window creation is the only path on desktop; fall back to the in-shell runner.
-        console.warn('[aiapp] failed to open the app window, running it in the shell:', e);
-        await open(app);
-        return;
-      }
-    }
     if (canRunHere(app)) {
       await open(app);
       return;
@@ -1847,15 +1815,6 @@ export const useAppStore = defineStore('app', () => {
     if (cached) {
       await launch(cached);
       return;
-    }
-    // Desktop: open the dedicated window right away; it resolves its own metadata.
-    if (isDesktopShell.value) {
-      try {
-        await openAppWindow(id, { backend: backendUrl.value, lang: lang.value });
-        return;
-      } catch {
-        // fall through to the in-shell loader
-      }
     }
     // Full metadata is required to decide where the app runs (platforms / capabilities).
     try {
@@ -1905,7 +1864,6 @@ export const useAppStore = defineStore('app', () => {
     // state
     lang,
     backendUrl,
-    isDesktopShell,
     installed,
     storeApps,
     features,

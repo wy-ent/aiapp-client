@@ -1,15 +1,14 @@
 //! 语言服务在 `App` 上的协调：什么时候起、什么时候停、文档同步、诊断上屏、
 //! 一键安装，以及状态栏那个状态图标与详情面板能点的几个动作。
 //!
-//! 状态按 server 分开（见 [`crate::lsp::service::ServerRuntime`]）：一个 IDE 工作区里
+//! 状态按 server 分开（见 [`crate::lsp::service::ServerRuntime`]）：一个工作区里
 //! 可以同时跑多门服务。什么时候起停由三条规则决定：
 //!
-//! * 进 IDE 模式（代码页 + IDE 视图）自动拉起列表里开着的服务；退出 IDE（切 SOLO、
-//!   回 AI 页）全部停掉。这行为由设置里的「进入 IDE 时自动启动语言服务」
-//!   （`prefs.lsp_auto_start`，默认开）控制——关掉后进 IDE 不起，要在详情面板里点
-//!   开关 / 「全部重启」手动起；
+//! * 进代码页自动拉起列表里开着的服务；回 AI 页全部停掉。这行为由设置里的「进入
+//!   代码页时自动启动语言服务」（`prefs.lsp_auto_start`，默认开）控制——关掉后
+//!   进代码页不起，要在详情面板里点开关 / 「全部重启」手动起；
 //! * 详情面板里每门服务各有一个开关（存 `prefs.lsp_disabled`），关掉的那门不起；
-//! * 轻量模式（`prefs.light_mode`）下语言服务整个停用：进 IDE 也不起，已经在跑的停掉。
+//! * 轻量模式（`prefs.light_mode`）下语言服务整个停用：进代码页也不起，已经在跑的停掉。
 //!
 //! 每 160ms 一次的 ticker 收安装 / 起进程 / `initialize` / `publishDiagnostics`
 //! 的结果，并把编辑器里改过的文档合并发给负责它的那门 server。
@@ -27,7 +26,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::json;
 
-use crate::core::prefs::{self, CodeView};
+use crate::core::prefs;
 use crate::lsp::client::LspClient;
 use crate::lsp::install::{self, InstallRunner, InstallStage};
 use crate::lsp::providers::LspProviders;
@@ -98,9 +97,9 @@ impl App {
         }
     }
 
-    /// 现在是不是 IDE 模式：代码页 + IDE 视图。只有 IDE 才跑语言服务。
-    fn lsp_in_ide(&self) -> bool {
-        self.screen == Screen::Developer && self.prefs.code_view == CodeView::Ide
+    /// 现在是不是在代码页：只有代码页才跑语言服务。
+    fn lsp_in_code_page(&self) -> bool {
+        self.screen == Screen::Developer
     }
 
     /// 这门服务是不是开着（详情面板里的开关，默认全开）。
@@ -165,18 +164,18 @@ impl App {
     }
 
     // ---------------------------------------------------------------------
-    // 目标对齐：进 IDE 起服务，退出 IDE 停服务
+    // 目标对齐：进代码页起服务，回 AI 页停服务
     // ---------------------------------------------------------------------
 
     /// 渲染每帧调一次：对齐工作区、按开关推进每一门服务、把当前文件交给它的
     /// server。目标没变时什么都不做（不重起进程、不重设 provider），所以每帧调用
     /// 也很便宜。
     pub(crate) fn lsp_refresh(&mut self, cx: &mut Context<Self>) {
-        // 轻量模式不跑任何语言服务：当成「不在 IDE」处理——进 IDE 也不起，已经在跑的
+        // 轻量模式不跑任何语言服务：当成「不在代码页」处理——进代码页也不起，已经在跑的
         // 全部停掉（工作区目标清空，走下面那段重置）。
         let light = self.prefs.light_mode;
         let auto_start = self.prefs.lsp_auto_start;
-        let root = if self.lsp_in_ide() && !light {
+        let root = if self.lsp_in_code_page() && !light {
             self.lsp_root()
         } else {
             None
@@ -188,8 +187,8 @@ impl App {
             .map(|runtime| self.lsp_server_enabled(runtime.spec.id))
             .collect();
 
-        // 退出 IDE / 换了工作区：所有服务停掉、诊断与 provider 卸掉，状态回到
-        // 「已停止」，等下次进 IDE 再起。
+        // 回 AI 页 / 换了工作区：所有服务停掉、诊断与 provider 卸掉，状态回到
+        // 「已停止」，等下次进代码页再起。
         if self.lsp.root != root {
             self.lsp_stop_all(cx);
             self.lsp.root = root.clone();
@@ -226,7 +225,7 @@ impl App {
                 runtime.phase = LspPhase::Stopped;
                 runtime.tried = false;
             }
-            // 关掉了「进入 IDE 时自动启动语言服务」、这次也没手动要求过它跑：停掉、状态
+            // 关掉了「进入代码页时自动启动语言服务」、这次也没手动要求过它跑：停掉、状态
             // 「已停止」，等用户在详情面板里点开关 / 「全部重启」。
             if !server_wanted(true, auto_start, runtime.manual) {
                 if runtime.has_process() || runtime.phase.is_live() {
@@ -250,7 +249,7 @@ impl App {
         self.lsp_sync_documents(cx);
     }
 
-    /// 停掉全部服务，并把编辑器上的 provider / 诊断一起卸掉（退出 IDE、换工作区时）。
+    /// 停掉全部服务，并把编辑器上的 provider / 诊断一起卸掉（回 AI 页、换工作区时）。
     fn lsp_stop_all(&mut self, cx: &mut Context<Self>) {
         // 顺序要紧：`lsp_clear_*` 是按「有没有装着」早退的，得在 `stop_all` 之前调。
         self.lsp_clear_providers(cx);
@@ -415,7 +414,7 @@ impl App {
         }
         // 收完这一轮结果再对齐一次目标：装完了状态回到「未安装」、`tried` 也清了，
         // 在这里直接就把服务起起来。只靠编辑器那一帧的 `lsp_refresh` 的话，
-        // 安装跑完时用户要是不在 IDE 视图，服务就一直不会起来。
+        // 安装跑完时用户要是不在代码页，服务就一直不会起来。
         self.lsp_refresh(cx);
     }
 
@@ -826,7 +825,7 @@ impl App {
 
     /// 详情面板底部的「全部重启」：开着的服务一律重起。
     ///
-    /// 轻量模式下语言服务是停用的，这里什么都不做；关掉「进入 IDE 时自动启动」时它
+    /// 轻量模式下语言服务是停用的，这里什么都不做；关掉「进入代码页时自动启动」时它
     /// 就是手动启动的入口（把每一门都记成「这次手动要求过」）。
     pub(crate) fn lsp_restart_all(&mut self, cx: &mut Context<Self>) {
         if self.prefs.light_mode {

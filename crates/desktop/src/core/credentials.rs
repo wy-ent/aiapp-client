@@ -190,6 +190,33 @@ fn ssh_keychain_account(host_name: &str) -> String {
     format!("ssh:{host_name}")
 }
 
+/// 团队版登录会话（token）在凭据库里的账号键：与模型 API Key、连接器凭据共用
+/// 同一套存储，按前缀区分。
+pub fn team_account() -> String {
+    "team:token".to_string()
+}
+
+/// 读回团队版登录会话 token（没登录 / 已退出时是 `None`）。
+pub fn read_team_token() -> Option<String> {
+    let stored = read_secret(&team_account()).ok().flatten();
+    stored.filter(|token| !token.trim().is_empty())
+}
+
+/// 保存团队版登录会话 token（登录成功后调用）。
+pub fn write_team_token(token: &str) -> Result<(), String> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(crate::ui::i18n::tr("组织服务没有返回登录凭据", "The organization service returned no session token").to_string());
+    }
+    write_secret(&team_account(), token)
+}
+
+/// 删除团队版登录会话 token（退出登录 / 服务端说会话已失效时调用）。
+/// 本来就没有也不算错。
+pub fn delete_team_token() -> Result<(), String> {
+    delete_secret(&team_account())
+}
+
 // -------------------------------------------------------------------------
 // File-backed stores (development fallback / local fallback, and tests)
 // -------------------------------------------------------------------------

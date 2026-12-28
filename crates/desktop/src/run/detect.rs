@@ -12,7 +12,7 @@ use crate::remote::ssh;
 use crate::workspace::git;
 use crate::workspace::target::RemoteTarget;
 
-/// 单个扫描根向下最多走几层目录（`aiapp-client/crates/vue/src-tauri` 是第 4 层）。
+/// 单个扫描根向下最多走几层目录（`crates/server/web/frontend` 是第 4 层）。
 const MAX_DEPTH: usize = 5;
 /// 最多读这么多个目录：超大 monorepo 也不至于让后台扫描跑很久。
 const MAX_DIRS: usize = 800;

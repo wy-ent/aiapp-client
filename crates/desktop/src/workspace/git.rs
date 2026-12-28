@@ -741,6 +741,20 @@ pub fn checkout_all(root: &Path) -> Result<String, String> {
     }
 }
 
+/// 撤销单个文件的改动：把 `rel`（**仓库相对**路径）恢复成上一次提交（`HEAD`）的样子。
+///
+/// 与 [`checkout_all`] 同理：`git checkout HEAD -- <path>` 会把工作区与索引里的这个
+/// 文件一起回到 HEAD，索引里暂存着的 AI 内容也一并撤掉。空仓库（还没有提交）时退回
+/// `git checkout -- <path>`。找不到这个路径（新建成还没跟踪的文件）时 git 会报错，
+/// 由调用方把错误显示给用户。
+pub fn checkout_file(root: &Path, rel: &str) -> Result<String, String> {
+    if has_head(root) {
+        run_git_raw(root, &["checkout", "HEAD", "--", rel])
+    } else {
+        run_git_raw(root, &["checkout", "--", rel])
+    }
+}
+
 /// `files`（**工作区相对**路径）里属于 `rel` 这个仓库（工作区相对路径，"" = 工作区
 /// 根就是仓库）的那些，去掉仓库前缀后得到的**仓库相对**路径；不属于这个仓库的丢掉。
 ///
@@ -971,6 +985,66 @@ pub fn pull_rebase(root: &Path) -> Result<String, String> {
 /// `git pull --no-rebase`：与 [`pull_rebase`] 相对，关掉「推送前变基」时「同步」用它。
 pub fn pull_merge(root: &Path) -> Result<String, String> {
     run_git(root, &["pull", "--no-rebase"])
+}
+
+/// 当前 HEAD 的完整哈希；还没有提交时返回 `None`。
+///
+/// 拉取前记下它，拉取后一比对就知道这次拉取有没有新产生一条合并提交
+/// （[`is_merge_commit`]）：快进、已是最新都不会多出提交。
+pub fn head_commit(root: &Path) -> Option<String> {
+    run_git(root, &["rev-parse", "--verify", "HEAD"])
+        .ok()
+        .map(|out| out.trim().to_string())
+        .filter(|hash| !hash.is_empty())
+}
+
+/// `rev` 这条提交是不是合并提交：父提交不止一个。
+pub fn is_merge_commit(root: &Path, rev: &str) -> bool {
+    run_git(root, &["rev-list", "--parents", "-n", "1", rev])
+        .map(|out| out.split_whitespace().count() > 2)
+        .unwrap_or(false)
+}
+
+/// `from..to` 之间带进来的提交标题（合并进来的那些提交，合并自己不算）。
+pub fn subjects_between(root: &Path, from: &str, to: &str) -> Vec<String> {
+    let range = format!("{from}..{to}");
+    run_git(root, &["log", "--no-merges", "--format=%s", &range])
+        .map(|out| {
+            out.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `from` 到 `to` 的逐文件增删行数（合并带进来的改动文件）。
+pub fn numstat_between(root: &Path, from: &str, to: &str) -> HashMap<String, DiffStats> {
+    run_git(root, &["diff", "--numstat", from, to])
+        .map(|text| parse_numstat(&text))
+        .unwrap_or_default()
+}
+
+/// `from` 到 `to` 的差异文本（合并时 `from` = 合并前的 HEAD）。
+pub fn diff_between(root: &Path, from: &str, to: &str) -> Result<String, String> {
+    run_git(root, &["diff", from, to])
+}
+
+/// 改写 `rev` 这条提交的提交信息（合并提交用 AI 写好的「标题 + 正文」）。
+///
+/// `rev` 必须仍是当前 HEAD：期间又提交过、切了分支的话返回 `Ok(false)` 并原样留着
+/// —— 只改我们刚看着生成的那条合并提交，不去动别人的提交。
+pub fn amend_message(root: &Path, rev: &str, message: &str) -> Result<bool, String> {
+    let message = message.trim();
+    if message.is_empty() {
+        return Err(crate::ui::i18n::tr("请填写提交信息", "Please enter a commit message").into());
+    }
+    if head_commit(root).as_deref() != Some(rev) {
+        return Ok(false);
+    }
+    run_git(root, &["commit", "--amend", "-m", message])?;
+    Ok(true)
 }
 
 /// Commit and optionally pull --rebase then push.

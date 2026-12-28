@@ -1635,6 +1635,142 @@ fn the_change_list_only_reports_files_the_conversation_touched() {
 }
 
 #[test]
+fn only_a_single_changed_file_gets_an_auto_commit_message() {
+    use super::auto_commit_message;
+    use crate::workspace::git::{GitFile, GitStatus};
+
+    let file = |path: &str| GitFile {
+        path: path.into(),
+        status: 'M',
+    };
+
+    // 一个文件：自动填 `update <文件名>`，子目录里的文件只取文件名。
+    let one = GitStatus {
+        is_repo: true,
+        unstaged: vec![file("src/app/main.rs")],
+        ..GitStatus::default()
+    };
+    assert_eq!(auto_commit_message(&one).as_deref(), Some("update main.rs"));
+
+    // 同一个文件同时挂在已暂存 / 未暂存两个列表里也只算一个文件。
+    let both = GitStatus {
+        is_repo: true,
+        staged: vec![file("src/lib.rs")],
+        unstaged: vec![file("src/lib.rs")],
+        ..GitStatus::default()
+    };
+    assert_eq!(auto_commit_message(&both).as_deref(), Some("update lib.rs"));
+
+    // 多个文件：不自动填，留给用户写。
+    let many = GitStatus {
+        is_repo: true,
+        staged: vec![file("src/lib.rs")],
+        unstaged: vec![file("README.md")],
+        ..GitStatus::default()
+    };
+    assert_eq!(auto_commit_message(&many), None);
+
+    // 没有改动：也不填。
+    assert_eq!(auto_commit_message(&GitStatus::default()), None);
+}
+
+#[test]
+fn a_merge_commit_can_be_given_an_ai_title_and_body() {
+    use super::merge_message_context;
+    use crate::workspace::git;
+    use crate::workspace::target::WorkspaceTarget;
+
+    // 一个真的仓库：主分支上先有一条提交，feature 改一个文件，再 `--no-ff` 合并
+    // —— 合并提交的两个父提交、带进来的提交与文件差异都要能被认出来，提交信息也
+    // 要能改写成「标题 + 正文」。
+    let base = std::env::temp_dir().join(format!(
+        "aiapp-merge-message-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+    let try_run = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&base)
+            .args(args)
+            .output()
+    };
+    if try_run(&["init", "-q"]).is_err() {
+        // 环境里没有 git：这条测试没东西可验证。
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    }
+    let run = |args: &[&str]| try_run(args).expect("无法执行 git");
+    run(&["config", "user.email", "t@example.com"]);
+    run(&["config", "user.name", "t"]);
+    std::fs::write(base.join("a.txt"), "1\n").unwrap();
+    run(&["add", "-A"]);
+    run(&["commit", "-q", "-m", "init"]);
+    git::set_active_repo(None);
+    let target = WorkspaceTarget::local(&base);
+    let from = target.git_head_commit().expect("init 提交之后有 HEAD");
+    assert!(!target.git_is_merge_commit(&from), "init 不是合并提交");
+
+    let branch = String::from_utf8_lossy(&run(&["branch", "--show-current"]).stdout)
+        .trim()
+        .to_string();
+    run(&["checkout", "-q", "-b", "feature"]);
+    std::fs::write(base.join("b.txt"), "hello\n").unwrap();
+    run(&["add", "-A"]);
+    run(&["commit", "-q", "-m", "feat: 加一个 b.txt"]);
+    run(&["checkout", "-q", branch.as_str()]);
+    let merged = run(&["merge", "--no-ff", "-m", "Merge branch 'feature'", "feature"]);
+    assert!(
+        merged.status.success(),
+        "合并应当成功：{}",
+        String::from_utf8_lossy(&merged.stderr)
+    );
+
+    // 合并之后 HEAD 变了，而且是一条合并提交。
+    let to = target.git_head_commit().expect("合并之后有 HEAD");
+    assert_ne!(to, from);
+    assert!(target.git_is_merge_commit(&to));
+
+    // 送模型的素材：带进来的提交标题 + 改动文件 + 差异。
+    assert_eq!(
+        target.git_subjects_between(&from, &to),
+        vec!["feat: 加一个 b.txt".to_string()]
+    );
+    let stats = target.git_numstat_between(&from, &to);
+    assert_eq!(stats.get("b.txt").map(|s| s.added), Some(1));
+    let context = merge_message_context(&target, &from, &to);
+    assert!(context.contains("feat: 加一个 b.txt"), "缺提交标题：{context}");
+    assert!(context.contains("b.txt"), "缺改动文件：{context}");
+    assert!(context.contains("+hello"), "缺差异文本：{context}");
+
+    // 改写合并提交的提交信息：标题 + 正文都写进去，而且它仍然是合并提交（父提交
+    // 没被 --amend 丢掉）。
+    assert!(target
+        .git_amend_message(&to, "chore: 合并 feature\n\n带进来 b.txt")
+        .unwrap());
+    let message = String::from_utf8_lossy(&run(&["log", "-1", "--format=%B"]).stdout).to_string();
+    assert!(message.contains("chore: 合并 feature"), "标题没写进去：{message}");
+    assert!(message.contains("带进来 b.txt"), "正文没写进去：{message}");
+    let amended = target.git_head_commit().unwrap();
+    let parents = String::from_utf8_lossy(&run(&["rev-list", "--parents", "-n", "1", &amended]).stdout)
+        .to_string();
+    assert_eq!(parents.split_whitespace().count(), 3, "改写后应当还有两个父提交：{parents}");
+
+    // 传进来的不是当前 HEAD（期间又提交过 / 切了分支）：放弃改写，不动别人的提交。
+    assert!(!target
+        .git_amend_message(&from, "不该写进去")
+        .unwrap());
+    // 空的提交信息直接拒绝（git 自己也不接受）。
+    assert!(target.git_amend_message(&amended, "  ").is_err());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn the_changes_view_only_shows_what_this_conversation_touched() {
     use super::{ChangesDiff, conversation_changes_diff};
     use crate::workspace::target::WorkspaceTarget;
@@ -1782,7 +1918,41 @@ fn the_change_list_matches_conversation_records_in_a_sub_folder_repository() {
     let all = patches_from_status_for(&target, &status, None);
     assert_eq!(all.len(), 2);
 
+    // 没有对话 id（空串）时同样不过滤。
+    assert_eq!(patches_from_status_for(&target, &status, Some("  ")).len(), 2);
+
+    // 有对话 id、本地工作区、但没有这条对话的任何改动记录（纯问答）：列表是空的
+    // —— 不能再退回整份仓库改动，否则一问一答的对话也会显示「文件变更 2」。
+    let quiet = format!("conv-ask-only-{}", std::process::id());
+    assert!(patches_from_status_for(&target, &status, Some(&quiet)).is_empty());
+
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn stale_patches_outside_the_conversation_records_are_dropped() {
+    use super::retain_recorded_patches;
+    use super::state::PatchItem;
+
+    // 老版本退回整份仓库时存下来的列表：三行里有只有一行是这条对话自己改的。
+    let mut patches = vec![
+        PatchItem { rel: "src/app.js".into(), added: 3, removed: 1 },
+        PatchItem { rel: "crates/desktop/src/main.rs".into(), added: 7, removed: 2 },
+        PatchItem { rel: "README.md".into(), added: 1, removed: 0 },
+    ];
+    let allowed = vec!["crates/desktop/src/main.rs".to_string()];
+    assert!(retain_recorded_patches(&mut patches, &allowed));
+    let left: Vec<&str> = patches.iter().map(|p| p.rel.as_str()).collect();
+    assert_eq!(left, vec!["crates/desktop/src/main.rs"]);
+
+    // 全是这条对话自己的：一行都不动，也不报告改动（不触发重存）。
+    assert!(!retain_recorded_patches(&mut patches, &allowed));
+    assert_eq!(patches.len(), 1);
+
+    // 一条都对不上（纯问答对话上的残留）：列表清空。
+    let mut stale = vec![PatchItem { rel: "README.md".into(), added: 1, removed: 0 }];
+    assert!(retain_recorded_patches(&mut stale, &allowed));
+    assert!(stale.is_empty());
 }
 
 #[test]
@@ -2317,4 +2487,145 @@ fn cli_timeline_renders_like_the_model_loop() {
     assert_eq!(rounds.len(), 2);
     assert_eq!(rounds[0].reasoning, "先看一眼目录");
     assert_eq!(rounds[1].tools.len(), 1);
+}
+
+#[test]
+fn reverting_one_file_leaves_the_other_changes_alone() {
+    use crate::workspace::{checkpoint, conv_branch, git};
+    // 检查点与对话分支记录都落在 `config_dir()` 下：与临时改这个环境变量的测试串起来。
+    let _guard = crate::core::prefs::lock_config_dir();
+
+    // 文件变更列表里逐行的「撤销」：只把这一个文件还原成这条对话动手之前的样子，
+    // 同一轮改过的别的文件、别的对话的改动都不动。
+    let base = std::env::temp_dir().join(format!(
+        "aiapp-revert-file-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&base)
+            .args(args)
+            .output()
+    };
+    if run(&["init", "-q"]).is_err() {
+        // 环境里没有 git：这条测试没东西可验证。
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    }
+    run(&["config", "user.email", "t@example.com"]);
+    run(&["config", "user.name", "t"]);
+    std::fs::write(base.join("a.txt"), "v0\n").unwrap();
+    std::fs::write(base.join("b.txt"), "v0\n").unwrap();
+    std::fs::write(base.join("d.txt"), "v0\n").unwrap();
+    run(&["add", "-A"]);
+    run(&["commit", "-q", "-m", "init"]);
+    git::set_active_repo(None);
+
+    // 这一轮改了 a.txt 与 b.txt，还新建了 c.txt。
+    let conv = format!("conv-revert-file-{}", std::process::id());
+    checkpoint::begin_turn(&base, &conv, 1, "改 a、b 两个文件");
+    checkpoint::note_write(&base, &conv, "a.txt");
+    checkpoint::note_write(&base, &conv, "b.txt");
+    checkpoint::note_write(&base, &conv, "c.txt");
+    std::fs::write(base.join("a.txt"), "v1\n").unwrap();
+    std::fs::write(base.join("b.txt"), "v1\n").unwrap();
+    std::fs::write(base.join("c.txt"), "fresh\n").unwrap();
+    checkpoint::end_turn(&base, &conv, 1);
+
+    // 撤销 a.txt：只有它回到 v0，同一轮改的 b.txt 原样留着。
+    assert!(conv_branch::restore_file(&base, &conv, "a.txt").unwrap());
+    assert_eq!(std::fs::read_to_string(base.join("a.txt")).unwrap(), "v0\n");
+    assert_eq!(std::fs::read_to_string(base.join("b.txt")).unwrap(), "v1\n");
+
+    // 这一轮新建的 c.txt：撤销就是删掉它。
+    assert!(conv_branch::restore_file(&base, &conv, "c.txt").unwrap());
+    assert!(!base.join("c.txt").exists(), "这一轮新建的文件应当被删除");
+
+    // 这条对话没碰过的文件没有记录：返回 false，交给调用方退回 `git checkout`。
+    assert!(!conv_branch::restore_file(&base, &conv, "d.txt").unwrap());
+
+    // 检查点被清理掉之后：退到对话基线提交里的原样（这里只有对话分支的记录）。
+    let conv2 = format!("conv-revert-base-{}", std::process::id());
+    conv_branch::register_write(&base, &conv2, "d.txt");
+    std::fs::write(base.join("d.txt"), "v2\n").unwrap();
+    assert!(conv_branch::restore_file(&base, &conv2, "d.txt").unwrap());
+    assert_eq!(std::fs::read_to_string(base.join("d.txt")).unwrap(), "v0\n");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn commit_outcome_stages_the_worktree_and_reports_what_it_did() {
+    use super::git::commit_outcome;
+    use crate::core::prefs::Prefs;
+    use crate::workspace::git;
+    use crate::workspace::target::WorkspaceTarget;
+
+    // 一个真的仓库：面板上点「提交」时后台跑的就是这个函数，它得自己把该带上的
+    // 改动暂存进索引，再把结果（成功 / 没有可提交的更改）交回 UI 线程。
+    let base = std::env::temp_dir().join(format!(
+        "aiapp-commit-outcome-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+    let try_run = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&base)
+            .args(args)
+            .output()
+    };
+    if try_run(&["init", "-q"]).is_err() {
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    }
+    let run = |args: &[&str]| try_run(args).expect("无法执行 git");
+    run(&["config", "user.email", "t@example.com"]);
+    run(&["config", "user.name", "t"]);
+    std::fs::write(base.join("a.txt"), "1\n").unwrap();
+    run(&["add", "-A"]);
+    run(&["commit", "-q", "-m", "init"]);
+    git::set_active_repo(None);
+    let target = WorkspaceTarget::local(&base);
+    let prefs = Prefs::default();
+
+    // 工作区是干净的：报失败，不提交也不刷新面板。
+    let clean = commit_outcome(&target, "update a.txt", &prefs, false, true, true);
+    assert!(clean.result.is_err(), "{:?}", clean.result);
+    assert!(clean.submitted.is_none());
+    assert!(!clean.refresh);
+
+    // 改了文件没勾选任何东西（「自动暂存」开着）：整份工作区带着一起提交。
+    std::fs::write(base.join("a.txt"), "2\n").unwrap();
+    let done = commit_outcome(&target, "update a.txt", &prefs, false, true, true);
+    assert!(done.result.is_ok(), "{:?}", done.result);
+    assert_eq!(
+        done.submitted.as_deref(),
+        Some("update a.txt"),
+        "提交成功要记下提交用的那条信息，回来据此清提交框、恢复自动暂存"
+    );
+    assert!(done.refresh, "提交改了仓库状态，面板要重新取快照");
+    assert!(done.secret_blocked.is_none());
+    let subject = String::from_utf8_lossy(&run(&["log", "-1", "--format=%s"]).stdout).to_string();
+    assert_eq!(subject.trim(), "update a.txt");
+    assert_eq!(target.git_status().changed_count(), 0, "提交后工作区应当干净");
+
+    // 「自动暂存」关掉、又没有勾选文件：不提交，说清楚是没有勾选。
+    std::fs::write(base.join("a.txt"), "3\n").unwrap();
+    let skipped = commit_outcome(&target, "update a.txt", &prefs, false, true, false);
+    assert!(skipped.result.is_err(), "{:?}", skipped.result);
+    assert!(skipped.submitted.is_none());
+    assert_eq!(target.git_status().changed_count(), 1, "没勾选就不该动索引");
+
+    let _ = std::fs::remove_dir_all(&base);
 }

@@ -21,19 +21,11 @@ target/
 # Everything mutable lives here — never inside the source tree; deployments mount one volume.
 /data/
 
-# Tauri build-generated schemas (the mobile projects in gen/android and gen/apple are kept)
-**/src-tauri/gen/schemas/
-
-# Client shell build output
-/crates/vue/src-tauri/target/
-# Tauri CLI (root package.json at crates/vue)
-/crates/vue/node_modules/
-
 # Vue frontend build output and dependencies
-/crates/vue/frontend/node_modules/
-/crates/vue/frontend/dist/
-/crates/vue/frontend/.vite/
-/crates/vue/frontend/*.tsbuildinfo
+/crates/server/web/frontend/node_modules/
+/crates/server/web/frontend/dist/
+/crates/server/web/frontend/.vite/
+/crates/server/web/frontend/*.tsbuildinfo
 
 # Native mobile build output
 /mobile/android/.gradle/
@@ -54,3 +46,6 @@ DerivedData/
 # System
 .DS_Store
 /crates/desktop/Cargo.lock
+
+# 桌面客户端 CI 打包产物
+/dist/

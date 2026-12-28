@@ -1,3 +1,8 @@
+// 正式版在 Windows 上按 GUI 子系统链接，双击 exe 不再弹一个空的黑色控制台窗口；
+// dev 构建（cargo run / 本地调试）照旧带控制台，方便看 println! / eprintln! 输出。
+// 其它平台忽略这个属性。
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 //! aiapp desktop client: a native GPUI shell (gpui-kit) with a normal mode and a
 //! developer mode that share the same local data. The WebView is created on
 //! demand inside the browser panel docked on the right of the dev shell.

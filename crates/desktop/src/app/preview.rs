@@ -18,7 +18,7 @@ use crate::preview::{
 };
 use crate::workspace;
 use super::project::scan_artifacts_dir;
-use super::state::{Activity, App, DevTab, RightDockTab};
+use super::state::{App, DevTab, RightDockTab};
 
 /// 独立预览窗的尺寸边界：再小工具栏会挤，再大记着没意义（下次弹还是夹回来）。
 const PREVIEW_WINDOW_MIN_W: f32 = 720.0;
@@ -39,7 +39,7 @@ impl App {
         if self.browser.take().is_some() {
             // 预览没了，右侧面板的「预览」页签跟着收起。
             if self.right_dock == Some(RightDockTab::Preview) {
-                self.right_dock = None;
+                self.set_right_dock(None);
             }
             cx.notify();
         }
@@ -114,7 +114,7 @@ impl App {
     }
 
     /// 消费上一步记下的元素：追加进对话输入框（和「添加到对话」是同一段逻辑），
-    /// 并把主窗停在对话页 —— 否则用户可能正在 IDE 三栏里，看不见加进去的那一行。
+    /// 并把主窗停在对话页 —— 否则用户可能正在代码页三栏里，看不见加进去的那一行。
     pub(crate) fn flush_picked_element(
         &mut self,
         window: &mut Window,
@@ -125,7 +125,6 @@ impl App {
         };
         crate::views::git_panel::append_composer_snippet(self, &element.note(), window, cx);
         self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Chat;
         cx.notify();
     }
 
@@ -193,7 +192,7 @@ impl App {
         self.reap_detached_preview(cx);
         if self.browser.is_some() {
             // 停靠面板已经开着：只把右侧面板切回「预览」页签，不再压一张新标签。
-            self.right_dock = Some(RightDockTab::Preview);
+            self.set_right_dock(Some(RightDockTab::Preview));
             cx.notify();
             return;
         }
@@ -277,33 +276,11 @@ impl App {
         self.open_browser_artifact(name, window, cx);
     }
 
-    /// 顶栏「预览」按钮的高亮条件：预览正显示在右侧面板的「预览」页签里。
-    pub(crate) fn preview_dock_active(&self) -> bool {
-        self.right_dock == Some(RightDockTab::Preview) && self.browser.is_some()
-    }
-
-    /// 关掉右侧面板（页签条右侧的 ✕）。停靠着的浏览器面板随面板一起收掉，
-    /// 它的 WebView 随之释放；独立预览窗不受影响。
+    /// 关掉右侧面板（页签条右侧的 ✕ 与「功能面板」按钮的收起都走这里）。
+    /// 停靠着的浏览器面板随面板一起收掉，它的 WebView 随之释放；独立预览窗不受影响。
     pub(crate) fn close_right_dock(&mut self, cx: &mut Context<Self>) {
-        self.right_dock = None;
+        self.set_right_dock(None);
         self.close_browser(cx);
-        cx.notify();
-    }
-
-    /// 顶栏「预览」按钮：预览已停在右侧面板就收起（连面板一起），否则打开预览并把
-    /// 右侧面板切到「预览」页签。预览偏好是独立窗口时开在独立窗里，右侧面板保持原样。
-    pub(crate) fn toggle_preview_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.preview_dock_active() {
-            self.close_preview_state(cx);
-            return;
-        }
-        let previous = self.right_dock;
-        self.right_dock = Some(RightDockTab::Preview);
-        self.open_preview(window, cx);
-        // 没开成停靠面板（开到了独立窗，或本地预览服务起不来）：别留一个空页签。
-        if self.browser.is_none() {
-            self.right_dock = previous;
-        }
         cx.notify();
     }
 
@@ -389,7 +366,7 @@ impl App {
         if let Some(panel) = self.browser.clone() {
             panel.update(cx, |panel, cx| panel.open_or_focus_tab(spec, window, cx));
             // 面板本来就在停靠栏里：可能正停在「终端 / 文件」页签，切回预览。
-            self.right_dock = Some(RightDockTab::Preview);
+            self.set_right_dock(Some(RightDockTab::Preview));
             cx.notify();
             return;
         }
@@ -432,7 +409,7 @@ impl App {
         self._subscriptions.push(sub);
         self.browser = Some(panel);
         // 面板停靠在右侧栏里，就把右侧面板切到「预览」页签。
-        self.right_dock = Some(RightDockTab::Preview);
+        self.set_right_dock(Some(RightDockTab::Preview));
     }
 
     /// 独立窗偏好下打开一个标签：已开着独立窗就往里加，没有就按偏好再开一个。
@@ -517,7 +494,7 @@ impl App {
         // 互斥：先把停靠面板丢掉（WebView 随之释放），再让独立窗建自己的面板。
         self.browser = None;
         if self.right_dock == Some(RightDockTab::Preview) {
-            self.right_dock = None;
+            self.set_right_dock(None);
         }
         self.prefs.preview_detached = true;
         let _ = prefs::save_prefs(&self.prefs);
@@ -589,7 +566,6 @@ impl App {
                 // 独立窗开。
                 self.close_detached_preview(cx);
                 self.dev_tab = DevTab::Workbench;
-                self.activity = Activity::Chat;
                 self.focus_main_window(cx);
             }
             PreviewWindowEvent::ElementPicked(element) => {
@@ -630,6 +606,24 @@ impl App {
         self.prefs.preview_window_w = w;
         self.prefs.preview_window_h = h;
         let _ = prefs::save_prefs(&self.prefs);
+    }
+
+    /// 文件浏览里点一个文件名：把它开进预览面板（停靠时就是右侧「预览」页签），
+    /// 当前页面不动 —— 右侧「文件」页签在 AI 页与代码页都在，点了不该把人带走。
+    ///
+    /// 预览服务起不来（远程工作区没有本地预览服务，`ensure_preview` 已经写了提示）
+    /// 时退回代码页的编辑器：与侧栏文件树点文件同一个落点，不让这次点击没有下文。
+    pub(crate) fn open_file_preview(
+        &mut self,
+        rel: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ensure_preview().is_none() {
+            self.open_file_in_editor(rel, window, cx);
+            return;
+        }
+        self.open_browser_doc(rel, window, cx);
     }
 
     /// Open a workspace document (PDF / Excel / CSV…) in a preview tab.

@@ -10,7 +10,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::app::{
-    Activity, App, ChatMode, ChatPicker, ChatTray, DevTab, ItemTrayAction, PermissionChoice,
+    App, ChatMode, ChatPicker, ChatTray, DevTab, ItemTrayAction, PermissionChoice,
     PermissionMenu, PermissionMode, PickerKind, RequirementConfirmation, Role, ToolTrace,
     ALLOW_CHAT, ALLOW_FOREVER, ALLOW_ONCE, DENY_CHAT, DENY_FOREVER, DENY_ONCE,
 };
@@ -136,8 +136,6 @@ const JUMP_RAIL_TOP: f32 = 12.;
 const JUMP_RAIL_RIGHT: f32 = 14.;
 const JUMP_ENTRY: f32 = 18.;
 const JUMP_ENTRY_GAP: f32 = 4.;
-const JUMP_TOP_BTN_H: f32 = 20.;
-const JUMP_TOP_BTN_MB: f32 = 2.;
 
 /// 轨道最多画多少枚符号（最近的那些）。卡片列的是**全部**用户消息，所以它跟符号
 /// 对得上的那一段就是这么多行。
@@ -169,13 +167,9 @@ const JUMP_CARD_ROWS_OFFSET: f32 = JUMP_CARD_BORDER
 const JUMP_CARD_LIST_MAX_H: f32 = JUMP_RAIL_SLOTS as f32 * JUMP_PITCH - JUMP_ENTRY_GAP;
 
 /// Wrapper-relative top of the jump entry at `slot` (0-based, counted from the
-/// first entry actually drawn, i.e. after the rail's "top" button).
+/// first entry actually drawn — the rail starts at the top-most symbol now).
 fn jump_entry_top(slot: usize) -> f32 {
-    JUMP_RAIL_TOP
-        + JUMP_TOP_BTN_H
-        + JUMP_TOP_BTN_MB
-        + JUMP_ENTRY_GAP
-        + slot as f32 * JUMP_PITCH
+    JUMP_RAIL_TOP + slot as f32 * JUMP_PITCH
 }
 
 /// 卡片列表锚到第 `row` 行（与第一枚符号对得上的那一行）之后应有的滚动偏移。
@@ -807,8 +801,20 @@ pub fn render_messages(
                     );
                     body = body.child(
                         h_flex()
+                            .flex_wrap()
                             .gap(px(4.))
                             .items_center()
+                            // 只提交不推送：远端暂时推不上去（或者只想在本地留个提交）时
+                            // 也能把这次修改落到分支上。
+                            .child(
+                                ui::btn_soft("ai-commit", crate::ui::i18n::tr("提交", "Commit"))
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .child(ui::icon(IconName::Check, 11., theme::BRAND_600))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.ai_commit_and_push(false, window, cx);
+                                    })),
+                            )
                             .child(
                                 ui::btn_soft("ai-commit-push", crate::ui::i18n::tr("提交并推送", "Commit & push"))
                                     .h(px(28.))
@@ -1052,8 +1058,7 @@ pub fn render_messages(
         // of wheel-only.
         .child(crate::chat::live::render_scrollbar(&scroll, &scroll_key));
 
-    // 右侧快捷跳转：每个条目对应一条用户消息（悬停显示消息名称，点击滚动到该条），
-    // 另有“顶部/最新”按钮快速滚动。
+    // 右侧快捷跳转：每个条目对应一条用户消息（悬停显示消息名称，点击滚动到该条）。
     if !compact && !user_positions.is_empty() {
         let mut rail = v_flex()
             .absolute()
@@ -1061,35 +1066,6 @@ pub fn render_messages(
             .right(px(JUMP_RAIL_RIGHT))
             .gap(px(JUMP_ENTRY_GAP))
             .items_center();
-        let to_top = scroll.clone();
-        let top_key = scroll_key.clone();
-        rail = rail.child(
-            div()
-                .id("chat-jump-top")
-                .mb(px(JUMP_TOP_BTN_MB))
-                .h(px(JUMP_TOP_BTN_H))
-                .px(px(6.))
-                .rounded(px(10.))
-                .bg(c(theme::SURFACE_SOFT))
-                .border_1()
-                .border_color(c(theme::LINE))
-                .flex()
-                .items_center()
-                .gap(px(3.))
-                .cursor_pointer()
-                .hover(|s| s.bg(c(theme::LINE_SOFT)))
-                .child(ui::icon(IconName::ArrowUp, 10., theme::INK_3))
-                .child(ui::t(
-                    crate::ui::i18n::tr("顶部", "Top"),
-                    9.5,
-                    theme::INK_3,
-                ))
-                .on_click(cx.listener(move |_this, _, _, cx| {
-                    crate::chat::live::release_scroll(&top_key);
-                    to_top.scroll_to_item(0);
-                    cx.notify();
-                })),
-        );
         let start = user_positions.len().saturating_sub(JUMP_RAIL_SLOTS);
         for (ordinal, child_index) in user_positions.iter().enumerate().skip(start) {
             let handle = scroll.clone();
@@ -1129,35 +1105,6 @@ pub fn render_messages(
                     })),
             );
         }
-        let latest = scroll.clone();
-        let latest_key = scroll_key.clone();
-        rail = rail.child(
-            div()
-                .id("chat-jump-latest")
-                .mt(px(2.))
-                .h(px(20.))
-                .px(px(6.))
-                .rounded(px(10.))
-                .bg(c(theme::BRAND_50))
-                .border_1()
-                .border_color(c(theme::BRAND_600))
-                .flex()
-                .items_center()
-                .gap(px(3.))
-                .cursor_pointer()
-                .hover(|s| s.bg(c(theme::BRAND)))
-                .child(ui::icon(IconName::ArrowDown, 10., theme::BRAND_600))
-                .child(ui::t(
-                    crate::ui::i18n::tr("最新", "Latest"),
-                    9.5,
-                    theme::BRAND_600,
-                ))
-                .on_click(cx.listener(move |_this, _, _, cx| {
-                    crate::chat::live::pin_scroll(&latest_key);
-                    latest.scroll_to_bottom();
-                    cx.notify();
-                })),
-        );
         wrapper = wrapper.child(rail);
 
         // 「我发过的消息」卡片：鼠标停在轨道任意一条符号上就弹出，列出这条对话里我发
@@ -2544,6 +2491,8 @@ fn render_status_panel(app: &App, compact: bool, cx: &mut Context<App>) -> AnyEl
     let body: AnyElement = match active {
         StatusTab::Patches => {
             let msg = &conv.messages[patch_index.unwrap_or_default()];
+            // 这一轮的改动还在工作区里：逐行的「撤销」只在这时给。
+            let applied = msg.applied;
             // 右侧预览面板打开时，高亮它正在显示的那个文件；点任意一行就在右侧
             // 面板预览这个文件（不再整页跳到源代码管理）。
             let preview_rel = if crate::views::git_panel::diff_preview_open() {
@@ -2556,7 +2505,26 @@ fn render_status_panel(app: &App, compact: bool, cx: &mut Context<App>) -> AnyEl
                 .gap(px(2.))
                 .children(msg.patches.iter().enumerate().map(|(index, patch)| {
                     let rel = patch.rel.clone();
+                    let revert_rel = patch.rel.clone();
                     let is_active = preview_rel.as_deref() == Some(patch.rel.as_str());
+                    // 逐行的「撤销」：只把这一个文件恢复成这条对话动手之前的样子，同一轮
+                    // 改过的别的文件不动。改动已经不在工作区（没 applied）时不给。
+                    let revert: Option<AnyElement> = applied.then(|| {
+                        div()
+                            .id(("chat-patch-revert", index))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .text_color(c(theme::INK_4))
+                            .hover(|s| s.text_color(c(theme::RED_INK)))
+                            .child(crate::ui::i18n::tr("撤销", "Revert"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                // 行本身点了是预览这个文件：撤销不能顺手把预览也打开。
+                                cx.stop_propagation();
+                                this.revert_ai_file(&revert_rel, window, cx);
+                            }))
+                            .into_any_element()
+                    });
                     h_flex()
                         .id(("chat-patch-row", index))
                         // 状态面板内容区是滚动容器：行必须 flex_shrink_0，否则改动
@@ -2596,6 +2564,7 @@ fn render_status_panel(app: &App, compact: bool, cx: &mut Context<App>) -> AnyEl
                             11.5,
                             theme::RED_INK,
                         ))
+                        .when_some(revert, |s, revert| s.child(revert))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             crate::views::git_panel::show_diff_preview(this, &rel, window, cx);
                         }))
@@ -2867,7 +2836,6 @@ pub fn render_bottom(
     cx: &mut Context<App>,
     compact: bool,
 ) -> AnyElement {
-    let _ = window;
     // 输入框高度拖动结束（松手）：GPUI 把 active_drag 清掉之后，把手记录的行数写回 prefs。
     if app.composer_drag_y.is_some() && !cx.has_active_drag() {
         app.finish_composer_drag();
@@ -2902,12 +2870,11 @@ pub fn render_bottom(
     // Computed once per frame: it rebuilds the request messages to estimate
     // the context split, so the row, the warning and the stats panel share it.
     let usage = context_usage_stats(app);
-    // 统计面板开在圆圈「上面」：圈子在下面那行的最右边，面板右对齐排在它上方。
+    // 统计面板开在圆圈「上面」：圆圈在输入框里的右下角，面板右对齐排在它上方。
     // 外部 CLI 对话窗口未知时（usage.total = 0）没有圆圈可按，面板也不画。
     if app.chat_stats_open && usage.total > 0 {
         col = col.child(render_stats_panel(app, &usage, compact, cx));
     }
-    col = col.child(render_context_row(app, &usage, compact, cx));
     if let Some(warning) = render_context_warning(app, &usage, compact, cx) {
         col = col.child(warning);
     }
@@ -2922,7 +2889,7 @@ pub fn render_bottom(
     if let Some(picker) = render_picker(app, compact, cx) {
         col = col.child(picker);
     }
-    col = col.child(render_composer_row(app, compact, cx));
+    col = col.child(render_composer_row(app, window, &usage, compact, cx));
     col.into_any_element()
 }
 
@@ -3278,6 +3245,7 @@ fn render_context_row(
     app: &App,
     usage: &ContextUsage,
     compact: bool,
+    leading: Option<AnyElement>,
     cx: &mut Context<App>,
 ) -> AnyElement {
     // 外部 CLI 智能体：用量报回来了、窗口也知道时，和内置模型同一行（缓存命中 /
@@ -3327,15 +3295,20 @@ fn render_context_row(
                     None => crate::trf!("缓存命中 —", "Cache hit —"),
                 };
                 return h_flex()
-                    .w_full()
-                    .pb(px(6.))
                     .gap(px(6.))
                     .items_center()
-                    .child(div().flex_1().min_w_0().overflow_hidden().child(ui::t(
-                        cache_label,
-                        if compact { 10. } else { 10.5 },
-                        theme::INK_3,
-                    )))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(ui::t(
+                                cache_label,
+                                if compact { 10. } else { 10.5 },
+                                theme::INK_3,
+                            )),
+                    )
+                    .when_some(leading, |s, leading| s.child(leading))
                     .child(model_chip)
                     .child(context_ring_button(app, usage, compact, cx))
                     .into_any_element();
@@ -3354,15 +3327,20 @@ fn render_context_row(
                 )
             };
             return h_flex()
-                .w_full()
-                .pb(px(6.))
                 .gap(px(6.))
                 .items_center()
-                .child(div().flex_1().min_w_0().overflow_hidden().child(ui::t(
-                    text,
-                    if compact { 10. } else { 10.5 },
-                    theme::INK_3,
-                )))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(ui::t(
+                            text,
+                            if compact { 10. } else { 10.5 },
+                            theme::INK_3,
+                        )),
+                )
+                .when_some(leading, |s, leading| s.child(leading))
                 .child(model_chip)
                 .into_any_element();
         }
@@ -3375,21 +3353,23 @@ fn render_context_row(
         ),
         None => crate::trf!("缓存命中 —", "Cache hit —"),
     };
-    // 这一行只说缓存命中率：用掉多少、还剩多少挪进统计面板（点圆圈展开）。
-    // 一行：左边缓存命中率（挤了先截断），右边依次是模型下拉与占比圆圈——圆圈
-    // 贴着最右边，统计面板就在它上面右对齐展开。
+    // 这组元素摆在输入框里的右下角（见 `render_composer_row`）：缓存命中率（挤了
+    // 先截断）→ 模型下拉 → 占比圆圈。统计面板点圆圈展开，开在输入框上方。
     h_flex()
-        .w_full()
-        .pb(px(6.))
         .gap(px(6.))
         .items_center()
         .child(
-            div().flex_1().min_w_0().overflow_hidden().child(ui::t(
-                cache_label,
-                if compact { 10. } else { 10.5 },
-                theme::INK_3,
-            )),
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(ui::t(
+                    cache_label,
+                    if compact { 10. } else { 10.5 },
+                    theme::INK_3,
+                )),
         )
+        .when_some(leading, |s, leading| s.child(leading))
         .child(model_picker_chip(app, compact, cx))
         .child(context_ring_button(app, usage, compact, cx))
         .into_any_element()
@@ -3397,7 +3377,7 @@ fn render_context_row(
 
 /// 大模型下拉的触发按钮：显示这条对话用的模型配置名（如「腾讯云」）与模型名，
 /// 点一下展开模型下拉（选模型 + 调上下文大小 / 思考强度）。
-fn model_picker_chip(app: &App, compact: bool, cx: &mut Context<App>) -> AnyElement {
+pub(crate) fn model_picker_chip(app: &App, compact: bool, cx: &mut Context<App>) -> AnyElement {
     let open = app.chat_tray == Some(ChatTray::Model);
     let active = app
         .chat
@@ -5397,7 +5377,7 @@ fn render_cli_model_tray(
         .into_any_element()
 }
 
-fn render_tray(app: &App, compact: bool, cx: &mut Context<App>) -> Option<AnyElement> {
+pub(crate) fn render_tray(app: &App, compact: bool, cx: &mut Context<App>) -> Option<AnyElement> {
     let tray = app.chat_tray?;
     // 外部 CLI 智能体的模型下拉单独一套：模型清单由 CLI 自己给，没有内置模型那套
     // 配置分组 / 上下文大小 / 思考强度。
@@ -5890,23 +5870,48 @@ fn render_tray(app: &App, compact: bool, cx: &mut Context<App>) -> Option<AnyEle
                         })),
                 );
             }
-            card = card.child(ui::hline(theme::LINE_SOFT)).child(
-                div().px(px(7.)).pt(px(4.)).child(ui::t(
+            card = card
+                .child(ui::hline(theme::LINE_SOFT))
+                // 「管理智能体」：跳到设置 → 智能体（新增 / 编辑档案、配外部 CLI）。
+                .child(
+                    ui::h_flex()
+                        .id("tray-agent-settings")
+                        .w_full()
+                        .px(px(7.))
+                        .py(px(6.))
+                        .gap(px(7.))
+                        .items_center()
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .hover(|h| h.bg(c(theme::SURFACE)))
+                        .child(ui::icon(IconName::Settings2, 12., theme::BRAND_600))
+                        .child(ui::tb(
+                            crate::ui::i18n::tr("管理智能体", "Manage agents"),
+                            if compact { 11. } else { 11.5 },
+                            theme::BRAND_600,
+                            ui::ui_medium(),
+                        ))
+                        .child(div().flex_1())
+                        .child(ui::icon(IconName::ChevronRight, 11., theme::INK_4))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_agent_settings(cx);
+                        })),
+                )
+                .child(div().px(px(7.)).pt(px(4.)).child(ui::t(
                     if app.chat_responding.contains(&conversation_id) {
                         crate::ui::i18n::tr(
-                            "切换对下一条消息生效；正在回复的这一轮仍由当前智能体跑完。管理智能体在 设置 → 智能体。",
-                            "The switch applies to the next message; the running turn still finishes with the current agent. Manage agents in Settings → Agents.",
+                            "切换对下一条消息生效；正在回复的这一轮仍由当前智能体跑完。",
+                            "The switch applies to the next message; the running turn still finishes with the current agent.",
                         )
                     } else {
                         crate::ui::i18n::tr(
-                            "切换对下一条消息生效。管理智能体在 设置 → 智能体。",
-                            "The switch applies to the next message. Manage agents in Settings → Agents.",
+                            "切换对下一条消息生效。",
+                            "The switch applies to the next message.",
                         )
                     },
                     if compact { 10. } else { 10.5 },
                     theme::INK_4,
-                )),
-            );
+                )));
         }
         ChatTray::Model => {
             let conversation_id = app.chat.active_conversation.clone().unwrap_or_default();
@@ -7405,7 +7410,60 @@ fn render_picked_items(app: &App, compact: bool, cx: &mut Context<App>) -> Optio
     Some(row.into_any_element())
 }
 
-fn render_composer_row(app: &App, compact: bool, cx: &mut Context<App>) -> AnyElement {
+/// 输入框正上方居中的「最新」按钮：点一下把消息列表钉回底部并继续跟随新内容。
+/// 只在这条对话已经发过消息（有东西可回）时出现。
+fn jump_latest_chip(app: &App, compact: bool, cx: &mut Context<App>) -> Option<AnyElement> {
+    let has_user_message = app
+        .active_conversation()
+        .is_some_and(|conv| conv.messages.iter().any(|m| m.role == Role::User));
+    if !has_user_message {
+        return None;
+    }
+    let conv_id = app.chat.active_conversation.clone().unwrap_or_default();
+    let scroll_key = format!("{conv_id}:{}", if compact { "compact" } else { "page" });
+    let scroll = crate::chat::live::scroll_handle(&scroll_key);
+    Some(
+        h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .justify_center()
+            .child(
+                div()
+                    .id("chat-jump-latest")
+                    .h(px(20.))
+                    .px(px(8.))
+                    .rounded(px(10.))
+                    .bg(c(theme::BRAND_50))
+                    .border_1()
+                    .border_color(c(theme::BRAND_600))
+                    .flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(theme::BRAND)))
+                    .child(ui::icon(IconName::ArrowDown, 10., theme::BRAND_600))
+                    .child(ui::t(
+                        crate::ui::i18n::tr("最新", "Latest"),
+                        9.5,
+                        theme::BRAND_600,
+                    ))
+                    .on_click(cx.listener(move |_this, _, _, cx| {
+                        crate::chat::live::pin_scroll(&scroll_key);
+                        scroll.scroll_to_bottom();
+                        cx.notify();
+                    })),
+            )
+            .into_any_element(),
+    )
+}
+
+fn render_composer_row(
+    app: &App,
+    window: &Window,
+    usage: &ContextUsage,
+    compact: bool,
+    cx: &mut Context<App>,
+) -> AnyElement {
     let active_id = app.chat.active_conversation.clone().unwrap_or_default();
     let responding = app.chat_responding.contains(&active_id);
     // Sending stays available while a reply streams: a new request interrupts
@@ -7472,6 +7530,20 @@ fn render_composer_row(app: &App, compact: bool, cx: &mut Context<App>) -> AnyEl
         .hover(|s| s.bg(c(theme::BRAND_50)))
         .child(div().w(px(38.)).h(px(4.)).rounded(px(2.)).bg(c(theme::LINE)))
         .on_drag(ComposerGrip, |_, _, _, cx| cx.new(|_| ComposerGripGhost));
+    // 输入框里右下角那一组：缓存命中率（挤了先截断）+ 选择元素（调试模式才有）
+    // + 模型下拉 + 上下文占比圆圈。
+    let select_element = if app.prefs.debug_mode {
+        let picking = app.app_element_picking(window, cx);
+        Some(crate::views::dev::select_element_button(picking, cx))
+    } else {
+        None
+    };
+    let meta_row = h_flex()
+        .w_full()
+        .gap(px(6.))
+        .items_center()
+        .justify_end()
+        .child(render_context_row(app, usage, compact, select_element, cx));
     v_flex()
         .id("chat-composer-col")
         .w_full()
@@ -7484,14 +7556,14 @@ fn render_composer_row(app: &App, compact: bool, cx: &mut Context<App>) -> AnyEl
             },
         ))
         .child(grip)
+        .when_some(jump_latest_chip(app, compact, cx), |s, chip| s.child(chip))
         .child(
-            h_flex()
+            v_flex()
                 .id("chat-composer-box")
                 .w_full()
                 .p(px(6.))
-                .gap(px(6.))
+                .gap(px(4.))
                 .flex_shrink_0()
-                .items_end()
                 .rounded(px(10.))
                 .border_1()
                 .border_color(c(theme::LINE))
@@ -7544,21 +7616,28 @@ fn render_composer_row(app: &App, compact: bool, cx: &mut Context<App>) -> AnyEl
                     this.picker_backspace(window, cx);
                 }))
                 .child(
-                    div().flex_1().min_w_0().child(
-                        // Height follows the content (`auto_grow(1, 10)` on the
-                        // state): one row when empty, up to 10 rows, then it
-                        // scrolls. No fixed `.h()` here — that would pin the box
-                        // to one height and defeat the auto-grow.
-                        Textarea::new(&app.ws.ai_input)
-                            .appearance(false)
-                            .bordered(false)
-                            .w_full()
-                            .px(px(6.))
-                            .text_size(px(if compact { 12. } else { 12.5 }))
-                            .text_color(c(theme::INK)),
-                    ),
+                    h_flex()
+                        .w_full()
+                        .gap(px(6.))
+                        .items_end()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                // Height follows the content (`auto_grow(1, 10)` on the
+                                // state): one row when empty, up to 10 rows, then it
+                                // scrolls. No fixed `.h()` here — that would pin the box
+                                // to one height and defeat the auto-grow.
+                                Textarea::new(&app.ws.ai_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .w_full()
+                                    .px(px(6.))
+                                    .text_size(px(if compact { 12. } else { 12.5 }))
+                                    .text_color(c(theme::INK)),
+                            ),
+                        )
+                        .child(actions),
                 )
-                .child(actions),
+                .child(meta_row),
         )
         .child(ui::t(
             if responding {

@@ -1770,6 +1770,76 @@ pub fn generate_commit_message(config: &ModelConfig, context: &str) -> Result<St
     }
 }
 
+/// 用模型为一次合并写「标题 + 正文」的提交信息。
+///
+/// `context` 是这次合并带进来的改动摘要（[`crate::app::git::merge_message_context`]）。
+/// 返回的文本是多行的：第一行标题，空一行后是正文（模型只给了标题时就是那一行）。
+/// 没有可用改动 / 模型不可用 / 回答里没有可用的信息时返回 `Err`。
+pub fn generate_merge_commit_message(config: &ModelConfig, context: &str) -> Result<String, String> {
+    let excerpt: String = context.trim().chars().take(6000).collect();
+    if excerpt.is_empty() {
+        return Err(crate::ui::i18n::tr(
+            "没有可用的改动内容",
+            "No changes to summarize",
+        )
+        .to_string());
+    }
+    let messages = vec![
+        json!({
+            "role": "system",
+            "content": crate::ui::i18n::tr(
+                "你负责为一次 git 合并写提交信息。根据给出的这次合并带进来的提交与改动，写两段：第一段是一行标题（conventional commit 风格，例如 feat: … / fix: … / chore: …，不超过 60 个字符）；空一行后是正文，用 2-4 条短句说明这次合并带进来了哪些改动。与改动内容同语言。只输出提交信息本身，不要引号、代码块、编号或任何解释。",
+                "You write git merge commit messages. From the commits and diffs this merge brought in, write two parts: a one-line subject (conventional commit style, e.g. feat: … / fix: … / chore: …, at most 60 characters), then a blank line, then a body of 2-4 short sentences saying what the merge brought in. Same language as the changes. Output the commit message only — no quotes, code fences, numbering or explanation."
+            ),
+        }),
+        json!({ "role": "user", "content": excerpt }),
+    ];
+    let reply = api::chat_completion(config, &messages, None)?;
+    let message = sanitize_merge_message(&reply.content);
+    if message.is_empty() {
+        Err(crate::ui::i18n::tr(
+            "模型没有返回可用的提交信息",
+            "The model returned no usable commit message",
+        )
+        .to_string())
+    } else {
+        Ok(message)
+    }
+}
+
+/// 合并提交信息的清洗：第一行是标题（走 [`sanitize_commit_subject`]，限长 72），
+/// 空行之后是正文（去掉代码块围栏，最多 10 行）。只有标题时正文为空。
+pub(crate) fn sanitize_merge_message(raw: &str) -> String {
+    let subject = sanitize_commit_subject(raw);
+    if subject.is_empty() {
+        return String::new();
+    }
+    // 标题那一行（第一条非空、非代码块围栏的行）之后都算正文。
+    let mut lines = raw
+        .lines()
+        .skip_while(|line| line.trim().is_empty() || line.trim_start().starts_with("```"))
+        .skip(1)
+        .map(str::trim_end)
+        .filter(|line| !line.trim_start().starts_with("```"))
+        .collect::<Vec<_>>();
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    while lines.first().is_some_and(|line| line.trim().is_empty()) {
+        lines.remove(0);
+    }
+    let body = lines.join("\n");
+    let body = body.trim();
+    // 模型偶尔会多写：正文只要前 10 行。
+    let body: String = body.lines().take(10).collect::<Vec<_>>().join("\n");
+    let body = body.trim();
+    if body.is_empty() {
+        subject
+    } else {
+        format!("{subject}\n\n{body}")
+    }
+}
+
 pub fn run(
     config: &ModelConfig,
     target: &WorkspaceTarget,
@@ -3850,6 +3920,30 @@ mod commit_subject_tests {
         assert_eq!(sanitize_commit_subject("- 1. feat: 自动暂存"), "feat: 自动暂存");
         assert_eq!(sanitize_commit_subject("   \n"), "");
         assert!(sanitize_commit_subject(&"长".repeat(100)).chars().count() <= 72);
+    }
+
+    #[test]
+    fn merge_message_keeps_the_subject_and_the_body() {
+        use super::sanitize_merge_message;
+
+        // 标题一行，空行之后是正文。
+        assert_eq!(
+            sanitize_merge_message("chore: 合并 dev 分支\n\n带进来 2 个提交\n调整了登录页"),
+            "chore: 合并 dev 分支\n\n带进来 2 个提交\n调整了登录页"
+        );
+        // 代码块围栏去掉；只给了标题时不留空行。
+        assert_eq!(
+            sanitize_merge_message("```\nfix: 合并修复\n```"),
+            "fix: 合并修复"
+        );
+        // 正文最多 10 行。
+        let long = format!(
+            "feat: 合并\n\n{}",
+            (1..=20).map(|n| format!("第 {n} 行\n")).collect::<String>()
+        );
+        assert_eq!(sanitize_merge_message(&long).lines().count(), 12);
+        // 什么都没有：空串（调用方当失败处理）。
+        assert_eq!(sanitize_merge_message("   \n"), "");
     }
 }
 

@@ -14,8 +14,8 @@ use std::sync::Mutex;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::state::{Activity, App, DevTab, OpenTab, Screen};
-use crate::core::prefs::{self, CodeView, UiMode};
+use super::state::{App, DevTab, OpenTab, Screen};
+use crate::core::prefs::{self, UiMode};
 use crate::ui::i18n::tr;
 use crate::workspace;
 
@@ -113,7 +113,7 @@ impl App {
         }
     }
 
-    /// 打开一个路径：文件夹 → 切成当前工作区；文件 → 代码页 IDE 的编辑器标签。
+    /// 打开一个路径：文件夹 → 切成当前工作区；文件 → 代码页的编辑器标签。
     ///
     /// 工作区**里面**的文件按相对路径开（文件树与 Git 状态才对得上）；工作区**外面**的
     /// 按绝对路径开成带「外部」标记的标签，不改当前项目。
@@ -314,22 +314,16 @@ impl App {
         self.normal_notice = Some(message);
     }
 
-    /// 把界面切到代码页的 IDE 视图：打开文件后落在这里（AI 页与 SOLO 都换过来）。
+    /// 把界面切到代码页的工作台：打开文件后落在这里（AI 页与 AI 团队页都换过来）。
     ///
     /// 从 AI 页 / AI 团队页过来时走 [`App::set_mode`]，和用户自己点「CODE↗」是同一条路
-    /// （模式偏好一起写回）；已经在代码页就只把视图与页签拨到 IDE 工作台。
-    fn enter_code_ide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// （模式偏好一起写回，切换过渡也一起播）；已经在代码页就只把页签拨到工作台。
+    pub(crate) fn enter_code_ide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.screen != Screen::Developer {
             self.set_mode(UiMode::Developer, window, cx);
         }
         self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Code;
         self.more_menu_open = false;
-        if self.prefs.code_view != CodeView::Ide {
-            self.prefs.code_view = CodeView::Ide;
-            let _ = prefs::save_prefs(&self.prefs);
-            self.menus_dirty = true;
-        }
         cx.notify();
     }
 }

@@ -34,5 +34,5 @@ ARCHITECTURE.md
 ci/
 
 # Web UI dependencies/build output (rebuilt inside the image)
-crates/vue/frontend/node_modules/
-crates/vue/frontend/dist/
+crates/server/web/frontend/node_modules/
+crates/server/web/frontend/dist/

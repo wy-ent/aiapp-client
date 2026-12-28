@@ -16,7 +16,7 @@ use crate::workspace;
 use super::git::patches_from_status_for;
 use super::shell::{set_input, window_title};
 use super::state::{
-    Activity, App, DevTab, LineKind, OpenTab, PatchItem, RemoteMainTab, RemoteScreen, TermLine,
+    App, DevTab, LineKind, OpenTab, PatchItem, RemoteMainTab, RemoteScreen, TermLine,
 };
 use super::workspace::WorkspaceRefresh;
 
@@ -630,7 +630,6 @@ impl App {
         };
         self.switch_remote_workspace(remote, window, cx);
         self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Chat;
         self.focus_chat_input(window, cx);
     }
 

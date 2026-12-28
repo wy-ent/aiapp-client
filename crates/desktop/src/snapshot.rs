@@ -15,8 +15,8 @@ use gpui_kit::*;
 use gpui_kit::{AppContext as _, HeadlessAppContext, Task};
 
 use crate::app::{
-    Activity, AiMessage, App, ChatTray, DevTab, LiveOutput, NormalNav, NormalSettingsTab,
-    RightDockTab, ToolTrace,
+    AiMessage, App, AppsTab, ChatTray, DevTab, LiveOutput, MarketSync, Modal, NormalNav,
+    NormalSettingsTab, RightDockTab, TeamReach, ToolTrace,
 };
 use crate::chat::{AgentRound, CapabilityKind, CaptureNotice, CaptureStatus, ToolKind};
 use crate::core::prefs::{LaunchOptions, Prefs, UiMode};
@@ -116,27 +116,22 @@ pub fn run() {
                 }
                 "git" => {
                     state.dev_tab = DevTab::Git;
-                    state.activity = Activity::Git;
                     state.refresh_git_sync(window, cx);
                 }
                 "sidebar-files" => {
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Code;
                     cx.notify();
                 }
                 "sidebar-git" => {
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     state.refresh_git_sync(window, cx);
                 }
                 "sidebar-browser" => {
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     state.refresh_browser_lists(cx);
                 }
                 "remote" => {
                     state.dev_tab = DevTab::Remote;
-                    state.activity = Activity::Remote;
                     cx.notify();
                 }
                 "settings" => {
@@ -160,13 +155,11 @@ pub fn run() {
                 }
                 "chat" => {
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     cx.notify();
                 }
                 // 对话页头「更多」展开：「Git」项就夹在文件浏览与产物之间。
                 "chat-more-menu" => {
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     state.chat_more_menu_open = true;
                     state.refresh_git_sync(window, cx);
                     cx.notify();
@@ -174,16 +167,14 @@ pub fn run() {
                 // 右侧面板「Git」页签：更改列表（没有工作区时是「不是 Git 仓库」那一句）。
                 "chat-git-dock" => {
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
-                    state.right_dock = Some(RightDockTab::Git);
+                    state.set_right_dock(Some(RightDockTab::Git));
                     state.refresh_git_sync(window, cx);
                     cx.notify();
                 }
                 // 右侧面板「Git」页签：提交框右侧的「▼」下拉展开（拉取 / 推送 / 常用）。
                 "chat-git-dock-menu" => {
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
-                    state.right_dock = Some(RightDockTab::Git);
+                    state.set_right_dock(Some(RightDockTab::Git));
                     state.refresh_git_sync(window, cx);
                     state.git_menu_open = Some(state.git_repo_key());
                     cx.notify();
@@ -191,8 +182,7 @@ pub fn run() {
                 // 右侧面板「Git」页签停在某个文件的差异视图上（「更改」回列表）。
                 "chat-git-dock-diff" => {
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
-                    state.right_dock = Some(RightDockTab::Git);
+                    state.set_right_dock(Some(RightDockTab::Git));
                     state.refresh_git_sync(window, cx);
                     state.git.selected = Some(("src/app.js".to_string(), false));
                     state.git.dock_diff = true;
@@ -201,21 +191,23 @@ pub fn run() {
                 }
                 "chat-confirm" => {
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     state.send_ai_message(crate::ui::i18n::tr("给客户列表加一个导出按钮，并按成交金额排序", "Add an export button to the customer list and sort by deal amount"), window, cx);
                     cx.notify();
                 }
                 "chat-mode-tray" => {
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     state.chat_tray = Some(ChatTray::Mode);
+                    cx.notify();
+                }
+                // AI 页的「新对话」首页：开一条还没聊过的新对话（首页才显示）。
+                "normal-home" => {
+                    state.new_unbound_conversation(window, cx);
                     cx.notify();
                 }
                 "normal-team-pick" => {
                     // 普通模式: the user names one or two members for this chat
                     // (省 token / 防限流) — nobody runs unless named.
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     state.ensure_active_conversation(window, cx);
                     if let Some(conversation_id) = state.chat.active_conversation.clone() {
                         state.toggle_team_member(&conversation_id, "fe", cx);
@@ -229,7 +221,6 @@ pub fn run() {
                     // 几位员工各自的执行计划同时列在输入框上方，左侧列表里这条群聊
                     // 带「协作」与「N 人」标记，右侧是群信息面板。
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     state.ensure_active_conversation(window, cx);
                     let path = state.active_project.clone();
                     let roster: Vec<String> = state
@@ -296,7 +287,6 @@ pub fn run() {
                     // 模型生成的聊天名，左侧带「协作」+「N 人」标记；聊天区只显示
                     // 最终输出，成员发言带头像与姓名，两位员工的计划同时列出来。
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     state.ensure_active_conversation(window, cx);
                     if let Some(conv_id) = state.chat.active_conversation.clone() {
                         state.toggle_team_member(&conv_id, "fe", cx);
@@ -328,7 +318,6 @@ pub fn run() {
                     // composer (never scrolled away with the transcript)
                     // and the high-risk keyword inside it is painted red.
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     state.ensure_active_conversation(window, cx);
                     if let Some(conv_id) = state.chat.active_conversation.clone() {
                         if let Some(conv) = state.chat.conversation_mut(&conv_id) {
@@ -378,7 +367,6 @@ pub fn run() {
                     // thinking / tool panels, streamed answer text and the
                     // user-message jump rail, without any network call.
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     state.ensure_active_conversation(window, cx);
                     if let Some(conv_id) = state.chat.active_conversation.clone() {
                         if let Some(conv) = state.chat.conversation_mut(&conv_id) {
@@ -467,7 +455,6 @@ pub fn run() {
                     // Plan mode: the execution plan list sits above the
                     // composer with its per-step progress.
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     state.ensure_active_conversation(window, cx);
                     if let Some(conv_id) = state.chat.active_conversation.clone() {
                         if let Some(conv) = state.chat.conversation_mut(&conv_id) {
@@ -511,7 +498,6 @@ pub fn run() {
                 "chat-jump-hover" => {
                     // TEMP: reproduce the quick-jump hover label.
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     state.ensure_active_conversation(window, cx);
                     if let Some(conv_id) = state.chat.active_conversation.clone() {
                         if let Some(conv) = state.chat.conversation_mut(&conv_id) {
@@ -531,7 +517,6 @@ pub fn run() {
                     // 回复下方的沉淀提示条：待确认卡片要把「要存的内容」先摊开给人看，
                     // 第 2 条已展开全文（点「查看」后的形态），第 3 条是已落盘可撤销的条。
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     state.ensure_active_conversation(window, cx);
                     if let Some(conv_id) = state.chat.active_conversation.clone() {
                         if let Some(conv) = state.chat.conversation_mut(&conv_id) {
@@ -574,14 +559,12 @@ pub fn run() {
                 }
                 "open-dir" => {
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     state.open_dir_modal(window, cx);
                 }
                 "project-menu" => {
                     // Sidebar project dropdown (project details / browse files / terminal /
                     // artifacts / delete).
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     state.project_menu = Some(state.active_project.clone());
                     cx.notify();
                 }
@@ -589,7 +572,6 @@ pub fn run() {
                     // 项目名称菜单里的「已归档」区展开着：侧栏的对话列表不再
                     // 显示已归档的对话，它们只在菜单这一区里列出。
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     let path = state.active_project.clone();
                     let previous = state.chat.active_conversation.clone();
                     if let Some(index) = state.chat.project_index(&path) {
@@ -650,12 +632,124 @@ pub fn run() {
                 }
                 "project-delete" => {
                     state.dev_tab = DevTab::Workbench;
-                    state.activity = Activity::Chat;
                     state.project_delete_confirm = Some(state.active_project.clone());
+                    cx.notify();
+                }
+                // 团队登录模式：设置 › 团队版 的几种状态，以及顶栏的登录入口 / 登录弹窗。
+                scenario if scenario.starts_with("normal-team-") => {
+                    state.normal_nav = NormalNav::Settings;
+                    state.normal_settings_tab = NormalSettingsTab::Team;
+                    match scenario {
+                        "normal-team-personal" => {}
+                        "normal-team-unreachable" => {
+                            state.team_login.reach = TeamReach::Unreachable("连接超时".into());
+                        }
+                        "normal-team-login" => {
+                            state.team_login.reach = TeamReach::Reachable;
+                            state.team_login.license = Some(snapshot_license());
+                        }
+                        "normal-team-signed-in" => {
+                            state.team_login.reach = TeamReach::Reachable;
+                            state.team_login.license = Some(snapshot_license());
+                            state.team_login.user = Some(snapshot_user());
+                        }
+                        "normal-team-modal" => {
+                            state.normal_nav = NormalNav::Generate;
+                            state.team_login.reach = TeamReach::Reachable;
+                            state.team_login.license = Some(snapshot_license());
+                            state.team_login.login_error =
+                                Some("账号或密码错误，请重试。".into());
+                            state.modal = Modal::TeamLogin;
+                        }
+                        "normal-team-topbar" => {
+                            state.normal_nav = NormalNav::Generate;
+                            state.team_login.reach = TeamReach::Reachable;
+                            state.team_login.license = Some(snapshot_license());
+                        }
+                        // 应用与市场合并页：团队版（我的应用 / 团队市场）与个人版（应用市场）。
+                        "normal-team-apps" => {
+                            state.signed_in_team();
+                            state.normal_nav = NormalNav::Apps;
+                            state.normal_apps_tab = AppsTab::Mine;
+                        }
+                        "normal-team-apps-menu" => {
+                            state.signed_in_team();
+                            state.normal_nav = NormalNav::Apps;
+                            state.normal_apps_tab = AppsTab::Mine;
+                            state.apps_menu = Some("客户跟进系统".to_string());
+                        }
+                        "normal-team-market" => {
+                            state.signed_in_team();
+                            state.normal_nav = NormalNav::Apps;
+                            state.normal_apps_tab = AppsTab::Market;
+                            state.team_login.market.sync = MarketSync::Ready;
+                            state.team_login.market.apps = snapshot_market();
+                            state.team_login.market.synced_at = Some(crate::chat::now_ms());
+                        }
+                        "normal-team-market-empty" => {
+                            state.signed_in_team();
+                            state.normal_nav = NormalNav::Apps;
+                            state.normal_apps_tab = AppsTab::Market;
+                            state.team_login.market.sync = MarketSync::Ready;
+                        }
+                        "normal-team-market-failed" => {
+                            state.signed_in_team();
+                            state.normal_nav = NormalNav::Apps;
+                            state.normal_apps_tab = AppsTab::Market;
+                            state.team_login.market.sync =
+                                MarketSync::Failed("连接超时".to_string());
+                            state.team_login.market.apps = snapshot_market();
+                            state.team_login.market.synced_at = Some(crate::chat::now_ms());
+                        }
+                        // 个人版（切回个人空间）：第二个标签页是「应用市场」。
+                        "normal-team-personal-market" => {
+                            state.signed_in_team();
+                            if let Some(user) = state.team_login.user.as_mut() {
+                                user.ctx = String::new();
+                            }
+                            state.normal_nav = NormalNav::Apps;
+                            state.normal_apps_tab = AppsTab::Market;
+                        }
+                        // 顶栏版本切换菜单。
+                        "normal-team-switcher" => {
+                            state.signed_in_team();
+                            state.normal_nav = NormalNav::Apps;
+                            state.normal_apps_tab = AppsTab::Mine;
+                            state.team_menu_open = true;
+                        }
+                        // 显示范围：指定账号（带可选的账号）。
+                        "normal-team-scope-picked" => {
+                            state.signed_in_team();
+                            state.team_login.market.sync = MarketSync::Ready;
+                            state.team_login.market.apps = snapshot_market();
+                            state.prefs.team_chat_scope =
+                                crate::core::prefs::TeamScope::Picked;
+                            state.prefs.team_chat_accounts =
+                                vec!["u_3".to_string(), "u_9".to_string()];
+                            state.prefs.team_app_scope = crate::core::prefs::TeamScope::Picked;
+                            state.prefs.team_app_accounts = vec!["u_3".to_string()];
+                        }
+                        // 对话列表：项目名后面的团队 tag（团队版有，个人版没有）。
+                        "normal-team-chat" => {
+                            state.signed_in_team();
+                            state.normal_nav = NormalNav::Generate;
+                        }
+                        "normal-team-chat-personal" => {
+                            state.signed_in_team();
+                            if let Some(user) = state.team_login.user.as_mut() {
+                                user.ctx = String::new();
+                            }
+                            state.normal_nav = NormalNav::Generate;
+                        }
+                        _ => {}
+                    }
                     cx.notify();
                 }
                 _ => {}
             }
+            // 切模式的过渡（旧页面退场 → 落定 → 新页面进场）：快照不等动画播完，
+            // 直接把待落定的那次切换兑现，截的就是目标页面。
+            state.finish_view_transition(window, cx);
         });
         window.render_frame(app);
     })
@@ -702,5 +796,89 @@ pub fn run() {
         let path = format!("{out_dir}/{scenario}-hovered.png");
         image.save(&path).expect("save png");
         eprintln!("saved {path} ({}x{})", image.width(), image.height());
+    }
+}
+
+impl App {
+    /// 快照用：已登录 + 当前空间是组织（团队版）。
+    fn signed_in_team(&mut self) {
+        self.team_login.reach = TeamReach::Reachable;
+        self.team_login.license = Some(snapshot_license());
+        self.team_login.user = Some(snapshot_user());
+        self.team_login.context = Some(snapshot_context());
+    }
+}
+
+/// 快照里的示例空间列表（`GET /api/context` 的结构）。
+fn snapshot_context() -> crate::core::team::TeamContext {
+    crate::core::team::TeamContext {
+        active: "acme-ai".into(),
+        orgs: vec![
+            crate::core::team::TeamOrg {
+                id: "acme-ai".into(),
+                name: "acme-ai".into(),
+                role: "owner".into(),
+            },
+            crate::core::team::TeamOrg {
+                id: "org_lab".into(),
+                name: "acme-lab".into(),
+                role: "member".into(),
+            },
+        ],
+    }
+}
+
+/// 快照里的示例团队市场（`GET /api/market` 的结构）。
+fn snapshot_market() -> Vec<crate::core::team::TeamMarketApp> {
+    [
+        ("app_1", "客户跟进表", "销售线索与回访记录，支持导入导出。", "1.4.0", "u_7", "org", 132),
+        ("app_2", "周报汇总", "按人汇总本周进展，一键生成汇报。", "1.2.0", "u_3", "org", 87),
+        ("app_3", "报销单", "差旅与日常报销填报，自动算总额。", "2.0.0", "u_7", "org", 54),
+        ("app_4", "设备巡检", "巡检路线与打卡记录，异常自动上报。", "1.0.3", "u_9", "org", 41),
+        ("app_5", "客户回访看板", "回访完成率与满意度趋势。", "1.0.0", "official", "public", 320),
+    ]
+    .into_iter()
+    .map(|(id, name, desc, version, owner, share, launches)| {
+        crate::core::team::TeamMarketApp {
+            id: id.into(),
+            name: name.into(),
+            description: desc.into(),
+            version: version.into(),
+            owner: owner.into(),
+            share: share.into(),
+            status: "published".into(),
+            launches,
+            org: "acme-ai".into(),
+        }
+    })
+    .collect()
+}
+
+/// 快照里的示例授权（`GET /api/license` 的结构）。
+fn snapshot_license() -> crate::core::team::TeamLicense {
+    crate::core::team::TeamLicense {
+        valid: true,
+        state: "active".into(),
+        days_left: 128,
+        expire_at: 1_798_675_200,
+        seats: 5,
+        company: "Acme".into(),
+        sku: "team".into(),
+        read_only: false,
+        features: vec![
+            "团队市场".into(),
+            "云端应用".into(),
+            "共享数据".into(),
+        ],
+    }
+}
+
+/// 快照里的示例账号（`GET /api/auth/me` 的结构）。
+fn snapshot_user() -> crate::core::team::TeamUser {
+    crate::core::team::TeamUser {
+        id: "u_7".into(),
+        name: "陈晓".into(),
+        role: "admin".into(),
+        ctx: "acme-ai".into(),
     }
 }

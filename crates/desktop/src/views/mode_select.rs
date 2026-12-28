@@ -28,8 +28,8 @@ pub fn render(app: &mut App, _window: &mut Window, cx: &mut Context<App>) -> Any
         "mode-select-developer",
         IconName::Code,
         crate::ui::i18n::tr("代码页", "Code page"),
-        crate::ui::i18n::tr("左上角切 SOLO 或 IDE；右上角 AI↗ 回 AI 页。", "Switch SOLO / IDE at the top left; AI↗ at the top right goes back to the AI page."),
-        &[crate::ui::i18n::tr("SOLO：聊天列表 + 对话界面", "SOLO: chat list + chat"), crate::ui::i18n::tr("IDE：文件树、代码编辑与右侧对话列", "IDE: file tree, editor and right chat column"), crate::ui::i18n::tr("分支切换与语言服务在代码区底部", "Branch switch and language service at the bottom of the editor")],
+        crate::ui::i18n::tr("右上角 AI↗ 回 AI 页。", "AI↗ at the top right goes back to the AI page."),
+        &[crate::ui::i18n::tr("文件树、代码编辑与右侧对话列", "File tree, editor and right chat column"), crate::ui::i18n::tr("右上角「对话」开关右侧对话列", "The 对话 button at the top right toggles the chat column"), crate::ui::i18n::tr("分支切换与语言服务在代码区底部", "Branch switch and language service at the bottom of the editor")],
         true,
     )
     .on_click(cx.listener(|this, _, window, cx| {

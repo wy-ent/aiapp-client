@@ -31,14 +31,6 @@ fn status_letter(letter: char, size: f32) -> Div {
         .child(letter.to_string())
 }
 
-fn file_icon(name: &str) -> IconName {
-    if name.ends_with(".js") || name.ends_with(".html") || name.ends_with(".css") {
-        IconName::FileCode
-    } else {
-        IconName::File
-    }
-}
-
 /// 15px checkbox in the change list. Its state mirrors the git index:
 /// ticked = staged (will be committed), unticked = still only in the worktree.
 fn file_checkbox(checked: bool) -> Div {
@@ -575,7 +567,7 @@ fn repo_changes(
                     })),
             )
             .child(status_letter(letter, 11.))
-            .child(ui::icon(file_icon(&name), 12., theme::INK_4))
+            .child(crate::ui::file_icon::element(&name, 12.))
             .child(
                 div()
                     .flex_1()
@@ -675,7 +667,7 @@ fn repo_changes(
                     })),
             )
             .child(status_letter(letter, 11.))
-            .child(ui::icon(file_icon(&name), 12., theme::INK_4))
+            .child(crate::ui::file_icon::element(&name, 12.))
             .child(
                 div()
                     .flex_1()
@@ -878,7 +870,7 @@ fn side_diff(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEl
                 })),
         )
         .when_some(letter, |s, letter| s.child(status_letter(letter, 11.)))
-        .child(ui::icon(file_icon(&name), 12., theme::INK_4))
+        .child(crate::ui::file_icon::element(&name, 12.))
         .child(
             div()
                 .flex_1()
@@ -977,7 +969,7 @@ pub fn diff_area(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> A
             .when(is_active, |s| s.bg(c(theme::SURFACE)))
             .when(!is_active, |s| s.hover(|h| h.bg(c(theme::SURFACE))))
             .child(status_letter(status, 10.))
-            .child(ui::icon(file_icon(&name), 12., theme::INK_4))
+            .child(crate::ui::file_icon::element(&name, 12.))
             .child(ui::t(
                 path.clone(),
                 12.,
@@ -1833,7 +1825,7 @@ pub fn diff_preview_panel(app: &mut App, cx: &mut Context<App>) -> AnyElement {
     }
     let file_row = file_row
         .child(div().flex_1())
-        .child(ui::icon(file_icon(&name), 11., theme::INK_4))
+        .child(crate::ui::file_icon::element(&name, 11.))
         .child(
             div()
                 .min_w_0()
@@ -2180,6 +2172,8 @@ fn preview_editor_view(app: &App) -> AnyElement {
 /// 里，菜单贴着按钮右下方展开（`deferred` 延后绘制，否则下面的更改列表会盖住它）。
 fn commit_menu_button(app: &mut App, rel: &str, id: usize, cx: &mut Context<App>) -> AnyElement {
     let open = app.git_menu_open.as_deref() == Some(rel);
+    // 这个仓库的动作还在后台跑：菜单里的每一项都是 Git 动作，先收起、别让展开。
+    let busy = app.git.repo_ui.get(rel).is_some_and(|ui| ui.busy);
     let rel_for_click = rel.to_string();
     let trigger = h_flex()
         .id(("commit-menu", id))
@@ -2192,14 +2186,23 @@ fn commit_menu_button(app: &mut App, rel: &str, id: usize, cx: &mut Context<App>
         .bg(c(if open { theme::BRAND_50 } else { theme::SURFACE }))
         .items_center()
         .justify_center()
-        .cursor_pointer()
-        .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
+        .when(!busy, |s| {
+            s.cursor_pointer().hover(|s| s.bg(c(theme::SURFACE_SOFT)))
+        })
         .child(ui::icon(
             IconName::ChevronDown,
             12.,
-            if open { theme::BRAND_600 } else { theme::INK_3 },
+            if open {
+                theme::BRAND_600
+            } else if busy {
+                theme::INK_4
+            } else {
+                theme::INK_3
+            },
         ))
-        .on_click(cx.listener(move |this, _, _, cx| this.toggle_git_menu(&rel_for_click, cx)));
+        .when(!busy, |s| {
+            s.on_click(cx.listener(move |this, _, _, cx| this.toggle_git_menu(&rel_for_click, cx)))
+        });
     div()
         .relative()
         .flex_shrink_0()
@@ -2462,6 +2465,8 @@ fn commit_box(
         .get(rel)
         .map(|ui| ui.auto_stage)
         .unwrap_or(true);
+    // 这个仓库有一个 Git 动作在后台跑：主按钮换成转圈图标、点不动，生成按钮也一样。
+    let busy = app.git.repo_ui.get(rel).map(|ui| ui.busy).unwrap_or(false);
     let last_result = app.git.repo_ui.get(rel).and_then(|ui| ui.result.clone());
     let secret_blocked = app.git.repo_ui.get(rel).and_then(|ui| ui.secret_blocked);
 
@@ -2516,6 +2521,8 @@ fn commit_box(
             true,
         )
     };
+    // 动作还在后台跑（按钮上转着圈）：样式照旧，但点不动。
+    let primary_clickable = primary_enabled && !busy;
 
     let header = h_flex()
         .h(px(28.))
@@ -2539,7 +2546,7 @@ fn commit_box(
 
     // 生成按钮只在有改动时可用：面板不自动生成提交信息，点它才向模型要一条；
     // 请求在路上时显示「生成中…」并点不动。
-    let can_generate = changed_count > 0 && !message_pending;
+    let can_generate = changed_count > 0 && !message_pending && !busy;
     let rel_for_regen = rel.to_string();
     let rel_for_primary = rel.to_string();
     let rel_for_force = rel.to_string();
@@ -2578,8 +2585,10 @@ fn commit_box(
                 })
                 .child(div().flex_1())
                 .child(
-                    div()
+                    h_flex()
                         .id(("commit-regenerate", box_id))
+                        .gap(px(4.))
+                        .items_center()
                         .text_size(px(10.5))
                         .when(can_generate, |s| {
                             s.cursor_pointer()
@@ -2588,6 +2597,9 @@ fn commit_box(
                         })
                         // 没有改动：没东西可生成，按钮置灰。
                         .when(!can_generate, |s| s.text_color(c(theme::INK_4)))
+                        .when(message_pending, |s| {
+                            s.child(ui::spinning_icon(IconName::LoaderCircle, 10., theme::INK_4))
+                        })
                         .child(if message_pending {
                             crate::ui::i18n::tr("生成中…", "Drafting…")
                         } else if message_text.trim().is_empty() {
@@ -2619,30 +2631,45 @@ fn commit_box(
                         .text_size(px(12.))
                         .font_weight(ui::ui_semibold())
                         .when(primary_enabled, |s| {
-                            s.bg(c(theme::BRAND))
-                                .text_color(c(theme::SURFACE))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(c(theme::BRAND_600)))
+                            s.bg(c(theme::BRAND)).text_color(c(theme::SURFACE))
                         })
                         // 提交信息为空：按钮置灰，点不动。
                         .when(!primary_enabled, |s| {
                             s.bg(c(theme::LINE)).text_color(c(theme::INK_4))
                         })
-                        .child(ui::icon(
-                            if primary_sync {
-                                IconName::RefreshCw
-                            } else {
-                                IconName::GitMerge
-                            },
-                            12.,
-                            if primary_enabled {
-                                theme::SURFACE
-                            } else {
-                                theme::INK_4
-                            },
-                        ))
+                        // 动作还在后台跑：按钮样式照旧，但点不动（图标转圈）。
+                        .when(primary_clickable, |s| {
+                            s.cursor_pointer().hover(|s| s.bg(c(theme::BRAND_600)))
+                        })
+                        .child(if busy {
+                            ui::spinning_icon(
+                                IconName::LoaderCircle,
+                                12.,
+                                if primary_enabled {
+                                    theme::SURFACE
+                                } else {
+                                    theme::INK_4
+                                },
+                            )
+                            .into_any_element()
+                        } else {
+                            ui::icon(
+                                if primary_sync {
+                                    IconName::RefreshCw
+                                } else {
+                                    IconName::GitMerge
+                                },
+                                12.,
+                                if primary_enabled {
+                                    theme::SURFACE
+                                } else {
+                                    theme::INK_4
+                                },
+                            )
+                            .into_any_element()
+                        })
                         .child(primary_label)
-                        .when(primary_enabled, |s| {
+                        .when(primary_clickable, |s| {
                             s.on_click(cx.listener(move |this, _, window, cx| {
                                 this.git_menu_open = None;
                                 this.git_focus_repo(&rel_for_primary);

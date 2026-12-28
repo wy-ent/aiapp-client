@@ -25,6 +25,7 @@
 //! * `shell`：构造 / 渲染 / 退出等外壳与窗口动作
 //! * `state`：`App` 与配套状态类型（界面路由、运行时状态、常量）
 //! * `team`：团队协作与群聊
+//! * `team_login`：团队登录模式：组织服务连通检测、登录 / 退出与账号授权状态
 //! * `turn`：模型回合生命周期：启动、进度、收尾、自动重试
 //! * `workspace`：工作区、文件树、标签页、终端与打开目录弹窗
 
@@ -49,6 +50,7 @@ mod settings;
 mod shell;
 mod state;
 mod team;
+mod team_login;
 mod turn;
 mod workspace;
 #[cfg(test)]
@@ -76,5 +78,6 @@ pub(crate) use self::settings::*;
 pub(crate) use self::shell::*;
 pub(crate) use self::state::*;
 pub(crate) use self::team::*;
+pub(crate) use self::team_login::*;
 pub(crate) use self::turn::*;
 pub(crate) use self::workspace::*;

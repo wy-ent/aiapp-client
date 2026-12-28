@@ -23,13 +23,16 @@ pub(crate) use crate::chat::{
     ToolKind, ToolTrace,
 };
 use crate::workspace::git::{self, DiffStats, GitCommit, GitStatus};
-use crate::core::prefs::{self, AuthMethod, HostConfig, LaunchOptions, ModelConfig, Prefs, ThemeMode};
+use crate::core::prefs::{
+    self, AuthMethod, HostConfig, LaunchOptions, ModelConfig, Prefs, ThemeMode, UiMode,
+};
 use crate::preview::{self, BrowserPanel};
 use crate::remote::ssh::{self, ForwardProcess, RemoteEntry, TestReport};
 use crate::run::RunTarget;
 use crate::workspace::target::{RemoteTarget, WorkspaceTarget};
 use crate::workspace::{self, TreeNode};
 use super::run::RunHandle;
+use super::team_login::TeamLoginState;
 use super::turn::{LiveView, RetryState};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,16 +46,29 @@ pub(crate) enum Screen {
 pub(crate) enum Modal {
     None,
     ConfirmDeveloper,
+    /// 团队版登录弹窗（账号 / 密码）。
+    TeamLogin,
+    /// 退出团队版登录的确认弹窗。
+    TeamLogoutConfirm,
 }
 
-/// 切换模式 / 页面时的过渡遮罩（居中一张模式徽标卡）：切换那一刻种下，遮罩按
-/// `started` 算出的进度淡出，[`crate::app::App::VIEW_TRANSITION_MS`] 毫秒后自己消失。
+/// 切换模式 / 页面时的一次过渡（旧页面退场 + 新页面进场，中间一张模式徽标卡）：
+/// 点下去那一刻种下，遮罩按 `started` 算出的进度播，[`crate::app::App::VIEW_TRANSITION_MS`]
+/// 毫秒后自己消失。
+///
+/// 切到哪一页不在这里定了算：`pending` 里记着这次切换的目标，旧页面退场播完
+/// （[`crate::views::mode_switch::SWAP_AT`]）才真正落定，见
+/// [`crate::app::App::flush_view_transition`]。
 #[derive(Clone, Debug)]
 pub(crate) struct ViewTransition {
     pub icon: gpui_kit::assets::IconName,
     pub title: String,
     pub detail: String,
     pub started: Instant,
+    /// 切回上一页（代码页 → AI 页）时扫光反向：从左往右去，回来是从右往左。
+    pub reverse: bool,
+    /// 还没落定的那次切换；`None` = 已经切过去了，现在播的是新页面进场。
+    pub pending: Option<UiMode>,
 }
 
 /// 建群弹窗的草稿：把哪些员工拉进一个群聊。弹窗关掉（创建 / 取消）就丢。
@@ -78,11 +94,18 @@ pub(crate) struct TeamMemberDraft {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum NormalNav {
     Generate,
+    /// 应用：我的应用与市场合在这一页，页内两个标签页（[`AppsTab`]）。
     Apps,
     Team,
-    Market,
     Settings,
     Help,
+}
+
+/// 「应用」页里的两个标签页：我的应用 / 市场（团队版下是团队市场）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AppsTab {
+    Mine,
+    Market,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,6 +120,8 @@ pub(crate) enum NormalSettingsTab {
     Connectors,
     /// 智能体：内置的通用助手 + 自定义档案 / 外部 CLI（AI 页的设置里的入口）。
     Agents,
+    /// 团队版：组织服务连通状态、登录 / 退出与账号授权详情。
+    Team,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -250,14 +275,6 @@ impl RunTargetsState {
     pub(crate) fn is_scanning(&self) -> bool {
         matches!(self, RunTargetsState::Scanning { .. })
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Activity {
-    Chat,
-    Code,
-    Git,
-    Remote,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -824,9 +841,17 @@ pub(crate) struct GitRepo {
 pub(crate) struct RepoUi {
     pub message: Entity<TextareaState>,
     pub message_ai: bool,
+    /// 提交框里那条「只有一个文件改动时自动填的」信息（见
+    /// [`crate::app::git::auto_commit_message`]）。记着它才知道框里的字是自动填的、
+    /// 还是用户自己打的：自动填的可以跟着改动数收回或改写，手写的不动。
+    pub message_auto: Option<String>,
     /// 正在向模型要提交信息（`regenerate_commit_message` 的后台请求还没回来）：
     /// 面板据此把生成按钮显示成「生成中…」并挡住重复点击。
     pub message_pending: bool,
+    /// 正在跑一个 Git 动作（提交 / 同步 / 拉取 / 推送 / 暂存…，都在后台线程上跑）：
+    /// 面板据此把按钮换成转圈图标并挡住重复点击，[`App::spinner_running`] 也跟着
+    /// 它保持窗口重绘 —— 转圈图标的角度取自时钟，不重绘就转不起来。
+    pub busy: bool,
     /// True until the user ticks a file checkbox by hand. While true a commit
     /// with an empty staged list stages the whole worktree first (the
     /// "edit code → click commit" path). Any manual check / uncheck turns it
@@ -891,12 +916,24 @@ pub(crate) struct App {
     pub launch: LaunchOptions,
     pub screen: Screen,
     pub modal: Modal,
+    /// 团队登录模式：组织服务连通状态、登录的账号与授权信息（见
+    /// `crate::app::team_login`）。
+    pub team_login: TeamLoginState,
+    /// 登录弹窗里的账号 / 密码输入框（密码框按掩码显示）。
+    pub team_login_user: Entity<InputState>,
+    pub team_login_password: Entity<InputState>,
 
     /// Focus handle for the mode-switch confirm dialog (default: stay normal).
     pub dialog_focus: FocusHandle,
     /// Focus handle of the close-confirmation dialog ("还有对话正在执行").
     pub quit_confirm_focus: FocusHandle,
     pub normal_nav: NormalNav,
+    /// 「应用」页当前停在哪个标签页（我的应用 / 市场）。
+    pub normal_apps_tab: AppsTab,
+    /// 「我的应用」卡片上「⋯ 更多」菜单展开着的那张卡片（卡片 id）；`None` = 都收起。
+    pub apps_menu: Option<String>,
+    /// AI 页顶栏的版本切换菜单（团队版 ▾ / 个人版 ▾）是否展开。
+    pub team_menu_open: bool,
     pub normal_settings_tab: NormalSettingsTab,
     pub normal_search: Entity<InputState>,
     pub normal_prompt: Entity<InputState>,
@@ -919,11 +956,10 @@ pub(crate) struct App {
     pub workbench_split: Entity<ResizableState>,
     pub browser_split: Entity<ResizableState>,
     pub preview_split: Entity<ResizableState>,
-    pub activity: Activity,
     pub more_menu_open: bool,
-    /// IDE 视图右侧对话列的对话列表是否展开（收起来只剩一条「对话列表」窄条）。
+    /// 右侧对话列的对话列表是否展开（收起来只剩一条「对话列表」窄条）。
     pub ide_chat_list_open: bool,
-    /// IDE 视图右侧对话列是否显示；顶栏「对话」按钮开关它。
+    /// 右侧对话列是否显示；顶栏「对话」按钮开关它。
     pub ide_chat_col_open: bool,
     /// 底部状态栏的分支下拉菜单（切换分支）是否展开。
     pub branch_menu_open: bool,
@@ -944,6 +980,9 @@ pub(crate) struct App {
     /// 右侧停靠面板当前显示的页签；`None` = 面板收起。预览停靠在面板里时是
     /// `Some(Preview)`：关掉预览、把预览搬到独立窗都会把它一起清掉。
     pub right_dock: Option<RightDockTab>,
+    /// 上次显示在右侧停靠面板里的页签：面板收起后再点「功能面板」按钮回到这一页。
+    /// 面板收起时不清它，只有换页签（[`App::set_right_dock`]）才更新。
+    pub right_dock_last: RightDockTab,
     pub dev_notice: Option<String>,
 
     /// Project-grouped conversation records for developer mode.

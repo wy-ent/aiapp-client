@@ -4,7 +4,7 @@ import WebKit
 
 /// Injects `window.__aiapp_bridge` into the app WebView and serves it with **native** capabilities.
 ///
-/// This is the mobile counterpart of `crates/vue/frontend/src/shared/bridge.ts` and of the Rust
+/// This is the mobile counterpart of `crates/server/web/frontend/src/shared/bridge.ts` and of the Rust
 /// `HostApi` trait: same method names, same semantics, so an app page cannot tell which platform
 /// shell it is running in.
 ///

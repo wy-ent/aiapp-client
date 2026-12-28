@@ -10,23 +10,31 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::chat;
-use crate::core::prefs::{self, CodeView, Language, ThemeMode, UiMode};
+use crate::core::prefs::{self, Language, ThemeMode, UiMode};
 use super::shell::{open_folder, window_title};
-use super::state::{Activity, App, DevTab, Modal, NormalNav, Screen, SplitWidth, ViewTransition};
+use super::state::{App, DevTab, Modal, NormalNav, Screen, SplitWidth, ViewTransition};
 
-/// 切换模式 / 页面时过渡遮罩的总时长（毫秒）。
-pub(crate) const VIEW_TRANSITION_MS: f32 = 320.;
-/// 过渡遮罩的重绘间隔（毫秒）：进度条与淡出都靠它重绘。
+/// 切换模式（AI 页 ↔ 代码页）时过渡的总时长（毫秒）：旧页面退场 + 新页面进场。
+pub(crate) const VIEW_TRANSITION_MS: f32 = 700.;
+/// 过渡的重绘间隔（毫秒）：进度条与淡出都靠它重绘。
 pub(crate) const TRANSITION_TICK_MS: u64 = 16;
 
 /// 开发者设置里「调试」那一项的导航下标（`views::settings::render` 的 `settings_selected`）。
 pub(crate) const SETTINGS_DEBUG: usize = 11;
 
-/// SOLO / IDE 各自的图标（开关与过渡徽标共用）。
-pub(crate) fn code_view_icon(view: CodeView) -> IconName {
-    match view {
-        CodeView::Solo => IconName::MessageSquare,
-        CodeView::Ide => IconName::Code,
+/// 过渡徽标卡上的三样东西：图标、标题、一句话说明。
+fn mode_badge(mode: UiMode) -> (IconName, String, String) {
+    match mode {
+        UiMode::Developer => (
+            IconName::Code,
+            "CODE".to_string(),
+            UiMode::Developer.tagline().to_string(),
+        ),
+        UiMode::Normal | UiMode::Team => (
+            IconName::Sparkles,
+            "AI".to_string(),
+            UiMode::Normal.tagline().to_string(),
+        ),
     }
 }
 
@@ -219,12 +227,97 @@ impl App {
         true
     }
 
+    /// 切到 AI 页 / 代码页。
+    ///
+    /// 这里不立刻换界面：先起一次过渡（旧页面退场 → 落定切换 → 新页面进场），旧页面
+    /// 退场播完才落定这次切换（[`Self::flush_view_transition`]）。正在输出回复时不播
+    /// 过渡，直接切过去。
     pub(crate) fn set_mode(&mut self, mode: UiMode, window: &mut Window, cx: &mut Context<Self>) {
+        // 上一次切换还在退场：这次又点了。
+        if let Some(pending) = self.view_transition.as_ref().and_then(|t| t.pending) {
+            if pending == mode {
+                // 同一个目标点了两下：不再起一次过渡。
+                return;
+            }
+            if self.prefs.mode == mode && self.screen != Screen::ModeSelect {
+                // 点回还停在屏幕上的那一页：这次过渡直接撤掉，界面本来就是它。
+                self.view_transition = None;
+                cx.notify();
+                return;
+            }
+            // 别处：先把上一次落定，再给这次起过渡。
+            self.finish_view_transition(window, cx);
+        }
         if self.prefs.mode == mode && self.screen != Screen::ModeSelect {
             self.modal = Modal::None;
             cx.notify();
             return;
         }
+        // 有对话正在跑：不播过渡。那张徽标铺满整个窗口，会挡在正在输出的回复前面，
+        // 看着就像对话被切断了。
+        if self.has_running_chat_turn() {
+            self.view_transition = None;
+            self.apply_mode(mode, window, cx);
+            return;
+        }
+        // 回 AI 页默认落在首页：这里就拨好，调用方（「设置…」菜单）随后还能把它改成
+        // 设置页 —— 落定是几百毫秒之后的事，那时再改就会把调用方拨的那一页抹掉。
+        if !matches!(mode, UiMode::Developer) {
+            self.normal_nav = NormalNav::Generate;
+        }
+        let (icon, title, detail) = mode_badge(mode);
+        self.view_transition = Some(ViewTransition {
+            icon,
+            title,
+            detail,
+            started: Instant::now(),
+            reverse: matches!(mode, UiMode::Normal | UiMode::Team),
+            pending: Some(mode),
+        });
+        self.modal = Modal::None;
+        self.more_menu_open = false;
+        self.branch_menu_open = false;
+        self.ensure_transition_ticker(cx);
+        cx.notify();
+    }
+
+    /// 过渡播到旧页面退完（[`crate::views::mode_switch::SWAP_AT`]）时，把待落定的那次
+    /// 切换兑现：换屏幕、换内容、改窗口标题。
+    ///
+    /// 渲染里调：换工作区与改窗口标题都要 `&mut Window`，而渲染是唯一稳定拿得到它的
+    /// 地方（和 `flush_pending_open` 那几个一样）。
+    pub(crate) fn flush_view_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(started), Some(pending)) = (
+            self.view_transition.as_ref().map(|t| t.started),
+            self.view_transition.as_ref().and_then(|t| t.pending),
+        ) else {
+            return;
+        };
+        let elapsed = started.elapsed().as_secs_f32() * 1000.;
+        if elapsed / VIEW_TRANSITION_MS < crate::views::mode_switch::SWAP_AT {
+            return;
+        }
+        if let Some(transition) = self.view_transition.as_mut() {
+            transition.pending = None;
+        }
+        self.apply_mode(pending, window, cx);
+    }
+
+    /// 立刻落定过渡里待切换的目标并收掉遮罩（不等动画播完）。
+    pub(crate) fn finish_view_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.view_transition.as_ref().and_then(|t| t.pending) else {
+            return;
+        };
+        self.view_transition = None;
+        self.apply_mode(pending, window, cx);
+    }
+
+    /// 真的把界面切到 `mode`：写偏好、换屏幕、对齐两边各自的页面状态。
+    ///
+    /// 由 [`Self::flush_view_transition`]（过渡播到旧页面退完）或 [`Self::set_mode`]
+    /// （不播过渡时）调用。落定之后过渡还接着播新页面进场，所以这里不动
+    /// `view_transition`。
+    fn apply_mode(&mut self, mode: UiMode, window: &mut Window, cx: &mut Context<Self>) {
         self.prefs.mode = mode;
         let _ = prefs::save_prefs(&self.prefs);
         self.modal = Modal::None;
@@ -235,7 +328,6 @@ impl App {
         match mode {
             UiMode::Normal | UiMode::Team => {
                 self.screen = Screen::Normal;
-                self.normal_nav = NormalNav::Generate;
                 self.close_preview_state(cx);
                 if mode.forces_team_collab() {
                     // Team mode only pays off once a member is enabled: point at
@@ -253,54 +345,15 @@ impl App {
                         ).to_string());
                     }
                 }
-                self.start_view_transition(
-                    IconName::Sparkles,
-                    "AI",
-                    crate::ui::i18n::tr("我的应用 · AI 团队 · 应用市场", "My apps · AI team · Marketplace"),
-                    cx,
-                );
             }
             UiMode::Developer => {
                 self.screen = Screen::Developer;
                 self.dev_tab = DevTab::Workbench;
-                // 进代码页回到对话：SOLO 是聊天列表 + 对话，IDE 是右侧对话列。
-                self.activity = Activity::Chat;
-                let view = self.prefs.code_view;
-                self.start_view_transition(
-                    code_view_icon(view),
-                    crate::trf!("CODE · {}", "CODE · {}", view.label()),
-                    view.tagline(),
-                    cx,
-                );
                 self.refresh_workspace(window, cx);
             }
         }
         let title = window_title(self);
         window.set_window_title(&title);
-        cx.notify();
-    }
-
-    /// 代码页左上角的 SOLO / IDE 开关：只换代码页的内部布局，工作区与对话不动。
-    pub(crate) fn set_code_view(&mut self, view: CodeView, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.prefs.code_view == view {
-            return;
-        }
-        self.prefs.code_view = view;
-        let _ = prefs::save_prefs(&self.prefs);
-        self.dev_tab = DevTab::Workbench;
-        self.activity = match view {
-            CodeView::Solo => Activity::Chat,
-            CodeView::Ide => Activity::Code,
-        };
-        self.branch_menu_open = false;
-        self.dev_notice = None;
-        self.start_view_transition(code_view_icon(view), view.label(), view.tagline(), cx);
-        // 切换视图只换布局，不碰工作区与对话：整份工作区刷新会跑 git、重载编辑器
-        // 里没改过的标签页，还会把这一轮的改动摘重新写回回复 —— 正在输出的那条回复
-        // 会被这些副作用打断。IDE 侧栏要的文件树只做一次纯目录重扫（`refresh_tree`）。
-        if view == CodeView::Ide {
-            self.refresh_tree();
-        }
         cx.notify();
     }
 
@@ -311,29 +364,6 @@ impl App {
 
     pub(crate) fn go_ai_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_mode(UiMode::Normal, window, cx);
-    }
-
-    /// 种下一次过渡遮罩（居中模式徽标卡），并确保重绘 ticker 在跑。
-    pub(crate) fn start_view_transition(
-        &mut self,
-        icon: IconName,
-        title: impl Into<String>,
-        detail: impl Into<String>,
-        cx: &mut Context<Self>,
-    ) {
-        // 有对话正在跑：不盖过渡遮罩。那张徽标铺满整个窗口，会挡在正在输出的回复
-        // 前面，看着就像对话被切断了；开关与布局照旧立刻换过去。
-        if self.has_running_chat_turn() {
-            self.view_transition = None;
-            return;
-        }
-        self.view_transition = Some(ViewTransition {
-            icon,
-            title: title.into(),
-            detail: detail.into(),
-            started: Instant::now(),
-        });
-        self.ensure_transition_ticker(cx);
     }
 
     /// 过渡遮罩的重绘 ticker：每 [`TRANSITION_TICK_MS`] 重绘一次，直到遮罩
@@ -412,10 +442,10 @@ impl App {
         cx.notify();
     }
 
-    /// 设置 → 「进入 IDE 时自动启动语言服务」。
+    /// 设置 → 「进入代码页时自动启动语言服务」。
     ///
     /// 关掉时正在跑的服务不打断：把它们记成「这次手动要求过」（`manual`），本会话继续
-    /// 跑，下次进 IDE 才不自动起。打开时立刻对齐目标——该起的就起。
+    /// 跑，下次进代码页才不自动起。打开时立刻对齐目标——该起的就起。
     pub(crate) fn toggle_lsp_auto_start(&mut self, cx: &mut Context<Self>) {
         self.prefs.lsp_auto_start = !self.prefs.lsp_auto_start;
         let _ = prefs::save_prefs(&self.prefs);

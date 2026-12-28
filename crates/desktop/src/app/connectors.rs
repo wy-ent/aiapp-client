@@ -6,7 +6,7 @@
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::state::{App, NormalNav, NormalSettingsTab, Screen};
+use super::state::{App, DevTab, NormalNav, NormalSettingsTab, Screen};
 use crate::chat;
 use crate::core::prefs;
 
@@ -23,7 +23,10 @@ impl App {
     ) {
         // 开发者界面走开发者设置页，普通 / AI 团队界面走普通设置页：两边都有「连接器」。
         match self.screen {
-            Screen::Developer => self.settings_selected = SETTINGS_CONNECTORS,
+            Screen::Developer => {
+                self.dev_tab = DevTab::Settings;
+                self.settings_selected = SETTINGS_CONNECTORS;
+            }
             Screen::Normal | Screen::ModeSelect => {
                 self.normal_nav = NormalNav::Settings;
                 self.normal_settings_tab = NormalSettingsTab::Connectors;

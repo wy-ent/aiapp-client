@@ -12,7 +12,7 @@
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::app::{Activity, App, DevTab};
+use crate::app::{App, DevTab};
 
 /// 选中的那个界面元素。位置是编译期记下的 `Location::caller()`，所以一定指得到
 /// 调用处那一行——`ui::` 里的共享原语都标了 `#[track_caller]`，不会被记成原语内部。
@@ -94,7 +94,6 @@ impl App {
         };
         crate::views::git_panel::append_composer_snippet(self, &element.note(), window, cx);
         self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Chat;
         cx.notify();
     }
 }
@@ -108,9 +107,9 @@ mod live {
 
     use super::*;
 
-    /// 上一次看过的元素：`(签名, 元素)`。渲染器每帧都会被叫到，签名没变就不必重读
-    /// 源码文件、也不必再往对话里塞一次。
-    static SEEN: Mutex<Option<(String, AppElement)>> = Mutex::new(None);
+    /// 一次拾取（鼠标扫过 → 点下）的判定状态。渲染器每帧都会被叫到，签名没变就不必
+    /// 重读源码文件，也不必再往对话里塞一次。
+    static STATE: Mutex<PickState> = Mutex::new(PickState::new());
 
     /// 面板渲染器：`gpui-fast` 每帧调它一次。
     ///
@@ -125,38 +124,87 @@ mod live {
         let picking = inspector.is_picking();
         let active = inspector.active_element_id().cloned();
 
-        let element = match active {
+        let mut state = STATE.lock().unwrap();
+        let element = match active.as_ref() {
             Some(id) => {
-                let (element, fresh) = cached_element(&signature(&id), &id);
-                if fresh && !picking {
-                    send_to_chat(element.clone(), window, cx);
-                }
-                Some(element)
+                let signature = signature(id);
+                Some(state.show(&signature, || element_from(id)))
             }
             None => {
-                // 面板刚打开 / 关过再开：下一次选中同一个元素也要能再发一次。
-                *SEEN.lock().unwrap() = None;
+                state.clear();
                 None
             }
         };
+        let send = state.take_sent(picking);
+        drop(state);
+
+        if let Some(element) = send {
+            send_to_chat(element, window, cx);
+        }
 
         panel(element.as_ref()).into_any_element()
     }
 
-    /// 这次渲染要不要重新读一遍源码：签名 = `位置 + 祖先链`。
-    fn cached_element(signature: &str, id: &InspectorElementId) -> (AppElement, bool) {
-        let cached = {
-            let seen = SEEN.lock().unwrap();
-            seen.as_ref()
-                .filter(|(sig, _)| sig == signature)
-                .map(|(_, element)| element.clone())
-        };
-        if let Some(element) = cached {
-            return (element, false);
+    /// 一眼拾取的状态机：面板显示谁、什么时候发。
+    ///
+    /// 悬停时元素就先被缓存下来了（那一帧还在拾取，不发）；点下去那一帧 `picking`
+    /// 才变 false。所以「发」不能看元素是不是刚换的，要看「拾取刚结束、这个元素还
+    /// 没发过」——否则鼠标扫过时缓存过一次，点下去就永远发不出去了。
+    pub(super) struct PickState {
+        seen: Option<Seen>,
+    }
+
+    struct Seen {
+        /// `位置 | 祖先链`：签名不变就沿用缓存，不重读源码文件。
+        signature: String,
+        element: AppElement,
+        /// 已经交给对话了 —— 一次拾取只交一次。
+        sent: bool,
+    }
+
+    impl PickState {
+        pub(super) const fn new() -> Self {
+            Self { seen: None }
         }
-        let element = element_from(id);
-        *SEEN.lock().unwrap() = Some((signature.to_string(), element.clone()));
-        (element, true)
+
+        /// 面板上显示的这个元素：换了元素才调 `make` 去读源码，同一个沿用缓存。
+        pub(super) fn show(
+            &mut self,
+            signature: &str,
+            make: impl FnOnce() -> AppElement,
+        ) -> AppElement {
+            if self
+                .seen
+                .as_ref()
+                .is_none_or(|seen| seen.signature != signature)
+            {
+                self.seen = Some(Seen {
+                    signature: signature.to_string(),
+                    element: make(),
+                    sent: false,
+                });
+            }
+            self.seen
+                .as_ref()
+                .expect("上面刚把元素填进去")
+                .element
+                .clone()
+        }
+
+        /// 拾取结束（点下去了）：把这个元素交出去一次，之后同一元素再调返回 `None`。
+        pub(super) fn take_sent(&mut self, picking: bool) -> Option<AppElement> {
+            let seen = self.seen.as_mut()?;
+            if picking || seen.sent {
+                return None;
+            }
+            seen.sent = true;
+            Some(seen.element.clone())
+        }
+
+        /// 面板上没有元素了（刚打开 / 关过再开）：清掉，下一次选中同一个元素也能再发。
+        pub(super) fn clear(&mut self) {
+            self.seen = None;
+        }
     }
 
     fn signature(id: &InspectorElementId) -> String {
@@ -309,7 +357,7 @@ use live::render;
 
 #[cfg(test)]
 mod tests {
-    use super::live::shown_file;
+    use super::live::{shown_file, PickState};
     use super::AppElement;
 
     #[test]
@@ -341,5 +389,62 @@ mod tests {
         assert_eq!(shown_file("C:\\work\\aiapp\\src\\views\\chat.rs"), "src\\views\\chat.rs");
         // 没有 `src/` 那一段就原样返回，不要凭空切掉文件名。
         assert_eq!(shown_file("examples/demo.rs"), "examples/demo.rs");
+    }
+
+    fn element(location: &str) -> AppElement {
+        AppElement {
+            location: location.to_string(),
+            code: Some(".child(ui::icon_btn(\"chat-send\"))".to_string()),
+            ancestors: "app-root.normal-shell.chat-composer".to_string(),
+        }
+    }
+
+    #[test]
+    fn hovering_then_clicking_sends_the_element_exactly_once() {
+        let mut state = PickState::new();
+        let pick = || element("src/views/chat.rs:1284");
+
+        // 悬停：面板先显示出来，那一帧还在拾取，不能发。
+        assert_eq!(state.show("sig", pick).location, "src/views/chat.rs:1284");
+        assert!(state.take_sent(true).is_none());
+
+        // 点下去：拾取结束，这一个发一次。
+        let sent = state.take_sent(false).expect("点下去要发给对话");
+        assert_eq!(sent.location, "src/views/chat.rs:1284");
+
+        // 面板收起前的下一帧：同一个元素不再发第二遍。
+        assert!(state.take_sent(false).is_none());
+    }
+
+    #[test]
+    fn the_same_element_reuses_the_cached_source_line() {
+        let mut state = PickState::new();
+        let reads = std::cell::Cell::new(0);
+        let pick = || {
+            reads.set(reads.get() + 1);
+            element("src/views/chat.rs:1284")
+        };
+
+        state.show("sig", pick);
+        state.show("sig", pick);
+        assert_eq!(reads.get(), 1, "同一元素不该重读源码");
+
+        state.show("other", pick);
+        assert_eq!(reads.get(), 2, "换了元素要重新读");
+    }
+
+    #[test]
+    fn picking_the_same_element_again_sends_again() {
+        let mut state = PickState::new();
+        let pick = || element("src/views/chat.rs:1284");
+
+        state.show("sig", pick);
+        assert!(state.take_sent(false).is_some());
+
+        // 面板关掉再开（这一帧没有元素）：同一个元素要能再发一次。
+        state.clear();
+        assert!(state.take_sent(false).is_none(), "没有元素时不能发");
+        state.show("sig", pick);
+        assert!(state.take_sent(false).is_some());
     }
 }

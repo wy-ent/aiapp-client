@@ -12,7 +12,7 @@ use crate::chat::{self, Conversation};
 use crate::core::prefs::{ModelConfig, UiMode};
 use crate::workspace::target::WorkspaceTarget;
 use super::prompt::CONTEXT_ESTIMATE_CACHE;
-use super::state::{Activity, AiMessage, App, ChatMode, DevTab, TeamGroupDraft};
+use super::state::{AiMessage, App, ChatMode, DevTab, TeamGroupDraft};
 
 /// Effective 团队协作 state of one conversation: AI 团队模式 runs the whole
 /// team no matter what the chat picked, the other two interface modes only run
@@ -569,7 +569,6 @@ impl App {
         self.chat_tray = None;
         self.mark_chat_dirty(cx);
         self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Chat;
         self.focus_chat_input(window, cx);
         cx.notify();
     }

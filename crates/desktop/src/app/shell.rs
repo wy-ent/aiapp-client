@@ -24,9 +24,9 @@ use crate::views;
 use crate::workspace;
 use super::git::patches_from_status;
 use super::state::{
-    Activity, AiMessage, App, ChatMode, DevTab, FilePreview, GitRepo, GitState, ItemFilter,
+    AiMessage, App, AppsTab, ChatMode, DevTab, FilePreview, GitRepo, GitState, ItemFilter,
     LineKind, Modal, ModelField, NormalNav, NormalSettingsTab, OpenTab, PermissionMode, PreviewMode,
-    RemoteMainTab, RemoteScreen, RemoteState, RepoUi, RunTargetsState, Screen, SplitWidth,
+    RemoteMainTab, RemoteScreen, RemoteState, RepoUi, RightDockTab, RunTargetsState, Screen, SplitWidth,
     TermLine, TermSession, TermTab, WorkspaceState,
 };
 
@@ -50,10 +50,20 @@ impl Render for App {
         // `&mut Window`，所以排到渲染里消费；系统菜单栏（macOS）有变化时也在这里重推。
         self.flush_pending_open(window, cx);
         self.sync_menu_bar(cx);
-        // 语言服务：进 IDE 模式自动拉起开着的服务，退出 IDE（切 SOLO / 回 AI 页）全部
-        // 停掉。放在 render 里，是因为「在不在 IDE」由屏幕与视图决定，渲染之外的那几处
-        // 切换未必都会走到；这里每帧对齐一次，目标没变时几乎不花钱。
+        // 语言服务：进代码页自动拉起开着的服务，回 AI 页全部停掉。放在 render 里，
+        // 是因为「在不在代码页」由屏幕决定，渲染之外的那几处切换未必都会走到；这里
+        // 每帧对齐一次，目标没变时几乎不花钱。
         self.lsp_refresh(cx);
+        // 切换模式（AI 页 ↔ 代码页）的过渡：进度从 `started` 算，播到旧页面退完时
+        // 落定那次切换（换屏幕 / 换工作区要 `&mut Window`，所以在这里做），播完清掉。
+        self.ensure_transition_ticker(cx);
+        self.flush_view_transition(window, cx);
+        let transition_p = self.view_transition_progress(cx);
+        // 落定了没有：`pending` 还在 = 旧页面还在退场，已经没了 = 新页面在进场。
+        let swapped = self
+            .view_transition
+            .as_ref()
+            .is_some_and(|t| t.pending.is_none());
         let content = match self.screen {
             Screen::ModeSelect => views::mode_select::render(self, window, cx),
             Screen::Normal => views::normal::render(self, window, cx),
@@ -71,22 +81,46 @@ impl Render for App {
                 .child(content)
                 .into_any_element()
         };
-        // 切换模式 / 页面时的过渡遮罩：进度从 `started` 算，播完自己清掉。
-        self.ensure_transition_ticker(cx);
-        let transition = self
-            .view_transition_progress(cx)
-            .and_then(|progress| {
-                self.view_transition.as_ref().map(|t| {
-                    views::mode_switch::transition_overlay(
-                        t.icon,
-                        t.title.clone(),
-                        t.detail.clone(),
-                        progress,
-                    )
-                })
-            });
+        // 过渡里的内容层：旧页面淡出、往上收，落定之后新页面淡入、上浮归位。
+        let content = match transition_p {
+            Some(p) => {
+                let (opacity, dy) = views::mode_switch::content_style(p, swapped);
+                div()
+                    .relative()
+                    .top(px(dy))
+                    .size_full()
+                    .opacity(opacity)
+                    .child(content)
+                    .into_any_element()
+            }
+            None => content,
+        };
+        // 过渡层：薄纱 + 光带（切回 AI 页时反向）+ 顶部泛光 + 徽标卡。
+        let transition = transition_p.and_then(|progress| {
+            self.view_transition.as_ref().map(|t| {
+                views::mode_switch::transition_overlay(
+                    t.icon,
+                    t.title.clone(),
+                    t.detail.clone(),
+                    progress,
+                    t.reverse,
+                    window.bounds().size.width.as_f32(),
+                )
+            })
+        });
         let modal = if self.modal == Modal::ConfirmDeveloper {
             Some(views::normal::render_confirm_modal(self, window, cx))
+        } else {
+            None
+        };
+        // 团队版登录 / 退出登录确认：两种界面（AI 页与代码页）共用同一对弹窗。
+        let team_login = if self.modal == Modal::TeamLogin {
+            Some(views::team::render_login_modal(self, window, cx))
+        } else {
+            None
+        };
+        let team_logout = if self.modal == Modal::TeamLogoutConfirm {
+            Some(views::team::render_logout_modal(self, window, cx))
         } else {
             None
         };
@@ -196,6 +230,8 @@ impl Render for App {
             root = root.child(backdrop).child(panel);
         }
         root.children(modal)
+            .children(team_login)
+            .children(team_logout)
             .children(open_dir)
             .children(team_group)
             .children(team_member)
@@ -528,6 +564,15 @@ impl App {
                 .placeholder(crate::ui::i18n::tr("描述（可选）", "Description (optional)"))
         });
         let normal_search = cx.new(|cx| InputState::new(window, cx).placeholder(crate::ui::i18n::tr("搜索设置 ⌘K", "Search settings ⌘K")));
+        // 团队版登录弹窗：账号 / 密码（密码按掩码显示）。
+        let team_login_user = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::ui::i18n::tr("组织账号", "Organization account"))
+        });
+        let team_login_password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::ui::i18n::tr("密码", "Password"))
+                .masked(true)
+        });
         let normal_prompt = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::ui::i18n::tr("描述你想做的应用，例如：一个客户跟进表", "Describe the app you want, e.g. a customer follow-up table"))
         });
@@ -621,7 +666,9 @@ impl App {
             RepoUi {
                 message: commit_msg,
                 message_ai: false,
+                message_auto: None,
                 message_pending: false,
+                busy: false,
                 auto_stage: true,
                 collapsed: None,
                 result: None,
@@ -863,9 +910,15 @@ impl App {
             launch,
             screen,
             modal: Modal::None,
+            team_login: crate::app::TeamLoginState::new(),
+            team_login_user,
+            team_login_password,
             dialog_focus: cx.focus_handle(),
             quit_confirm_focus: cx.focus_handle(),
             normal_nav: NormalNav::Generate,
+            normal_apps_tab: AppsTab::Mine,
+            apps_menu: None,
+            team_menu_open: false,
             normal_settings_tab: NormalSettingsTab::About,
             normal_search,
             normal_prompt,
@@ -879,9 +932,6 @@ impl App {
             workbench_split,
             browser_split,
             preview_split,
-            // Land on the most recent chat conversation instead of the code
-            // editor: `chat.active_conversation` is already the latest record.
-            activity: Activity::Chat,
             more_menu_open: false,
             ide_chat_list_open: true,
             ide_chat_col_open: true,
@@ -891,6 +941,8 @@ impl App {
             view_transition: None,
             transition_ticking: false,
             right_dock: None,
+            // 面板第一次打开时落在「终端」页签（与面板没浏览器时的兜底页签一致）。
+            right_dock_last: RightDockTab::Terminal,
             chat_more_menu_open: false,
             chat_bind_menu_open: false,
             dev_notice: None,
@@ -1248,6 +1300,20 @@ impl App {
             app._subscriptions.push(sub);
         }
 
+        // 团队版登录弹窗：账号 / 密码里回车提交（弹窗开着时才认）。
+        for input in [&app.team_login_user, &app.team_login_password] {
+            let sub = cx.subscribe_in(
+                input,
+                window,
+                |this, _state, event: &InputEvent, _window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.submit_team_login(cx);
+                    }
+                },
+            );
+            app._subscriptions.push(sub);
+        }
+
         // 输入框「需求与待办」弹窗的行内编辑：标题回车保存；描述框开着
         // `submit_on_enter`，回车保存、Shift+Enter 换行。
         let sub = cx.subscribe_in(
@@ -1562,6 +1628,10 @@ impl App {
         if app.screen == Screen::Developer {
             app.focus_chat_input(window, cx);
         }
+
+        // 团队登录模式：`prefs.json` 里配了 `team_org_url` 就在后台探一次组织服务的
+        // 连通性（通了才显示登录入口）；没配就停在这里，按个人版用。
+        app.start_team_login(cx);
 
         // Closing the window while a conversation is still executing must be
         // confirmed first (see `request_close_confirm`): returning `false`

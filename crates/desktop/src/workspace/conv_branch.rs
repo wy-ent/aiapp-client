@@ -303,6 +303,52 @@ pub fn discard(root: &Path, conv: &str) -> Result<usize, String> {
     Ok(restored)
 }
 
+/// 把 `rel`（**工作区相对**路径）还原成这条对话第一次动手之前的样子。
+///
+/// 与 [`discard`] 的整份丢弃不同：只动这一个文件，这个对话改过的别的文件、别的
+/// 对话的改动都不碰 —— 文件变更列表里逐行的「撤销」走这里。
+///
+/// 来源与「文件预览 → 更改」一致：先试检查点的前镜像
+/// （[`super::checkpoint::restore_conversation_file`]），前镜像被清理掉了就退到
+/// 对话基线提交里的原样（[`base_pre_image`]）。返回 `Ok(false)` 表示两条路都没有
+/// 这个文件的记录（不是这条对话改的，或者既没有检查点也没有基线），调用方该退到
+/// 别的还原途径。
+pub fn restore_file(root: &Path, conv: &str, rel: &str) -> Result<bool, String> {
+    let rel = normalize_rel(rel);
+    if conv.trim().is_empty() || rel.is_empty() {
+        return Ok(false);
+    }
+    if super::checkpoint::restore_conversation_file(root, conv, &rel)? {
+        return Ok(true);
+    }
+    let Some(pre) = base_pre_image(root, conv, &rel) else {
+        return Ok(false);
+    };
+    let path = super::safe_join(root, &rel)?;
+    match pre {
+        super::checkpoint::PreImage::Absent => {
+            if path.is_file() {
+                let _lock = super::fs_guard::lock_path(&path);
+                std::fs::remove_file(&path).map_err(|e| {
+                    crate::trf!("无法删除 {}：{e}", "Unable to delete {}: {e}", rel)
+                })?;
+            }
+        }
+        super::checkpoint::PreImage::Text(text) => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    crate::trf!("无法创建目录：{e}", "Unable to create directory: {e}")
+                })?;
+            }
+            let _lock = super::fs_guard::lock_path(&path);
+            super::fs_guard::atomic_write(&path, text.as_bytes()).map_err(|e| {
+                crate::trf!("无法恢复 {}：{e}", "Unable to restore {}: {e}", rel)
+            })?;
+        }
+    }
+    Ok(true)
+}
+
 // ---------------------------------------------------------------------------
 // 内部：分支提交
 // ---------------------------------------------------------------------------

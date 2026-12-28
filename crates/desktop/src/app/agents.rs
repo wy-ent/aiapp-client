@@ -13,7 +13,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::shell::{set_input, set_textarea};
-use super::state::{App, CliModelsState};
+use super::state::{App, CliModelsState, DevTab, NormalNav, NormalSettingsTab, Screen};
 use crate::agent::cli;
 use crate::chat;
 use crate::chat::PermissionMode;
@@ -242,6 +242,25 @@ impl App {
             conv.skills_explicit = true;
         }
         self.mark_chat_dirty(cx);
+        cx.notify();
+    }
+
+    /// 对话里智能体面板底部的「管理智能体」：跳到设置里的「智能体」分区。
+    ///
+    /// 开发者界面走开发者设置页，普通 / AI 团队界面走普通设置页：两边都有「智能体」。
+    /// 智能体面板同时收起，回来时不会还挂着一张浮层。
+    pub(crate) fn open_agent_settings(&mut self, cx: &mut Context<Self>) {
+        self.chat_tray = None;
+        match self.screen {
+            Screen::Developer => {
+                self.dev_tab = DevTab::Settings;
+                self.settings_selected = SETTINGS_AGENTS;
+            }
+            Screen::Normal | Screen::ModeSelect => {
+                self.normal_nav = NormalNav::Settings;
+                self.normal_settings_tab = NormalSettingsTab::Agents;
+            }
+        }
         cx.notify();
     }
 

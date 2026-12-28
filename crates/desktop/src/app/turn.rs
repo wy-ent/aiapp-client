@@ -1510,9 +1510,16 @@ impl App {
     }
 
     /// Whether a spinner is on screen: a chat turn in flight, a failed turn
-    /// waiting for its automatic retry, or a remote connection being tested.
+    /// waiting for its automatic retry, a remote connection being tested, or a
+    /// Git panel action / AI commit message still on its way.
     pub(crate) fn spinner_running(&self) -> bool {
-        self.has_running_chat_turn() || self.remote.testing
+        self.has_running_chat_turn()
+            || self.remote.testing
+            || self
+                .git
+                .repo_ui
+                .values()
+                .any(|ui| ui.busy || ui.message_pending)
     }
 
     /// Keep the window repainting while a spinner is on screen.

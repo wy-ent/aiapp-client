@@ -22,7 +22,7 @@ use super::remote::{
 };
 use super::shell::{set_input, window_title};
 use super::state::{
-    Activity, App, DevTab, GitRepo, LineKind, OpenTab, PatchItem, TermLine, TermSession, TermTab,
+    App, DevTab, GitRepo, LineKind, OpenTab, PatchItem, TermLine, TermSession, TermTab,
     MAX_TERM_SESSIONS,
 };
 
@@ -315,6 +315,12 @@ impl App {
                 editor.set_value(content, window, cx);
             });
         }
+        // 老版本把整份仓库的改动错算到这条对话头上并跟着对话存了盘：每次刷新都按
+        // 对话自己的改动记录收回一遍，纯问答的对话不会一直挂着「文件变更 65」。
+        let active = self.chat.active_conversation.clone();
+        if self.prune_unrecorded_patches(active.as_deref()) {
+            self.mark_chat_dirty(cx);
+        }
         if !snapshot.patches.is_empty() {
             match attach_patches_for {
                 Some(conversation_id) => {
@@ -429,7 +435,7 @@ impl App {
                 .or_else(|| self.git.status.staged.first().map(|f| (f.path.clone(), true)));
         }
         self.refresh_diff();
-        self.update_ai_patches();
+        self.update_ai_patches(cx);
         self.sync_repo_ui(window, cx);
         cx.notify();
     }
@@ -455,10 +461,9 @@ impl App {
     }
 
     /// Opens a file picked in the sidebar file browser: the editor only lives
-    /// in the code activity, so switch there before loading the tab.
+    /// on the code page, so switch there before loading the tab.
     pub(crate) fn open_file_in_editor(&mut self, rel: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Code;
+        self.enter_code_ide(window, cx);
         self.open_file(rel, window, cx);
         cx.notify();
     }
@@ -1103,7 +1108,6 @@ impl App {
         self.open_dir_open = false;
         self.open_dir_error = None;
         self.dev_tab = DevTab::Workbench;
-        self.activity = Activity::Chat;
         self.dev_notice = Some(crate::trf!(
             "已打开远程工作目录：{}",
             "Opened remote working directory: {}",
@@ -1129,7 +1133,6 @@ impl App {
                 self.open_dir_open = false;
                 self.open_dir_error = None;
                 self.dev_tab = DevTab::Workbench;
-                self.activity = Activity::Chat;
                 self.focus_chat_input(window, cx);
             }
             return;
@@ -1141,7 +1144,6 @@ impl App {
                 self.open_dir_open = false;
                 self.open_dir_error = None;
                 self.dev_tab = DevTab::Workbench;
-                self.activity = Activity::Chat;
                 self.dev_notice = Some(crate::trf!("已打开工作目录：{}", "Opened working directory: {}", self.ws.target().display_root()));
                 self.focus_chat_input(window, cx);
             }

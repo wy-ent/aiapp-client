@@ -388,6 +388,23 @@ fn http_request(
     })
 }
 
+/// 一次普通的 JSON 请求（不拼 `base_url`、不重试、不带模型请求闸门）：返回
+/// `(HTTP 状态码, 响应正文)`。
+///
+/// 团队版组织服务（`crate::core::team`）用它：那些接口不是模型 API，但同样走
+/// 系统 `curl`，TLS / 代理与模型请求保持一致。`bearer` 为空时不带
+/// `Authorization` 头。
+pub(crate) fn http_json(
+    method: &str,
+    url: &str,
+    bearer: &str,
+    body: Option<&str>,
+    timeout_secs: u64,
+) -> Result<(u16, String), String> {
+    let response = http_request(method, url, bearer, body, timeout_secs, None)?;
+    Ok((response.status, response.body))
+}
+
 fn check_base(base_url: &str) -> Result<String, String> {
     let base = normalize_base_url(base_url);
     if base.is_empty() {

@@ -114,14 +114,14 @@ impl AppConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("storage"));
 
-        // Vue build output: `npm --prefix crates/vue/frontend run build` produces `dist/`.
+        // Vue build output: `npm --prefix crates/server/web/frontend run build` produces `dist/`.
         // Missing build → the legacy embedded page keeps serving the market/runner.
         let web_dir = std::env::var("WEB_DIR")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("crates/vue/frontend/dist"));
+            .unwrap_or_else(|| PathBuf::from("crates/server/web/frontend/dist"));
 
         // When DATABASE_URL is not set, default to a SQLite file inside the runtime data directory
         let database_url = std::env::var("DATABASE_URL")

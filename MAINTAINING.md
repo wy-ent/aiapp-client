@@ -4,7 +4,7 @@
 
 ## 1. 这个仓是什么
 
-开源客户端与服务端：Web 界面、HTTP API、桌面壳（Tauri）、移动端桥接骨架。
+开源客户端与服务端：Web 界面、HTTP API、桌面客户端（GPUI 原生）、移动端桥接骨架。
 
 单机版可本地运行，数据落在本地 SQLite。团队协作、托管生成与订阅管理属于订阅版能力，不在本仓实现。
 
@@ -26,7 +26,7 @@ PORT=8081 DATA_DIR=./data cargo run -p aiapp-server
 前端热更新：
 
 ```bash
-cd crates/vue/frontend
+cd crates/server/web/frontend
 npm ci
 npm run dev
 ```
@@ -34,16 +34,8 @@ npm run dev
 前端产物（由后端直接提供）：
 
 ```bash
-cd crates/vue/frontend
+cd crates/server/web/frontend
 npm run build
-```
-
-桌面端：
-
-```bash
-cd crates/vue
-npm ci
-npm run tauri dev
 ```
 
 ## 4. 目录职责
@@ -52,8 +44,7 @@ npm run tauri dev
 |---|---|
 | `crates/server` | HTTP API、认证、应用/市场/任务、静态前端 |
 | `crates/aiapp-host` | 宿主桥接 |
-| `crates/vue/frontend` | Vue 3 前端 |
-| `crates/vue/src-tauri` | Tauri 桌面壳 |
+| `crates/server/web/frontend` | Vue 3 前端 |
 | `mobile/` | Android / iOS 桥接骨架 |
 
 ## 5. 关键环境变量
@@ -83,7 +74,7 @@ npm run tauri dev
 
 ```bash
 cargo test --workspace
-cd crates/vue/frontend && npm run build
+cd crates/server/web/frontend && npm run build
 ```
 
 手动冒烟顺序：
@@ -98,12 +89,12 @@ cd crates/vue/frontend && npm run build
 
 ```bash
 cargo build --release -p aiapp-server
-cd crates/vue/frontend && npm ci && npm run build
+cd crates/server/web/frontend && npm ci && npm run build
 ```
 
 - 服务端镜像：见 `Dockerfile` 与 `docker-compose.yml`。
-- 桌面端：`cd crates/vue && npm run tauri build`。
-- 发布前确认 `crates/vue/frontend/dist` 是最新构建，后端会直接提供它。
+- 桌面端：`cd crates/desktop && cargo build --release`（打包脚本见 `scripts/package-macos.sh`）。
+- 发布前确认 `crates/server/web/frontend/dist` 是最新构建，后端会直接提供它。
 
 ## 9. 许可证审计
 
@@ -139,7 +130,7 @@ python3 scripts/check-licenses.py
 
 ## 1. What this repo is
 
-The open-source client and server: web UI, HTTP API, desktop shell (Tauri), and mobile bridge scaffolding.
+The open-source client and server: web UI, HTTP API, desktop client (native GPUI), and mobile bridge scaffolding.
 
 The standalone edition runs locally and stores data in local SQLite. Team collaboration, hosted generation, and subscription management are subscription-edition features and are not implemented in this repo.
 
@@ -161,7 +152,7 @@ PORT=8081 DATA_DIR=./data cargo run -p aiapp-server
 Frontend with HMR:
 
 ```bash
-cd crates/vue/frontend
+cd crates/server/web/frontend
 npm ci
 npm run dev
 ```
@@ -169,16 +160,8 @@ npm run dev
 Frontend build (served by the backend):
 
 ```bash
-cd crates/vue/frontend
+cd crates/server/web/frontend
 npm run build
-```
-
-Desktop:
-
-```bash
-cd crates/vue
-npm ci
-npm run tauri dev
 ```
 
 ## 4. Directory map
@@ -187,8 +170,7 @@ npm run tauri dev
 |---|---|
 | `crates/server` | HTTP API, auth, apps/market/jobs, static frontend |
 | `crates/aiapp-host` | Host bridge |
-| `crates/vue/frontend` | Vue 3 frontend |
-| `crates/vue/src-tauri` | Tauri desktop shell |
+| `crates/server/web/frontend` | Vue 3 frontend |
 | `mobile/` | Android / iOS bridge scaffolding |
 
 ## 5. Key environment variables
@@ -218,7 +200,7 @@ npm run tauri dev
 
 ```bash
 cargo test --workspace
-cd crates/vue/frontend && npm run build
+cd crates/server/web/frontend && npm run build
 ```
 
 Manual smoke:
@@ -233,12 +215,12 @@ Manual smoke:
 
 ```bash
 cargo build --release -p aiapp-server
-cd crates/vue/frontend && npm ci && npm run build
+cd crates/server/web/frontend && npm ci && npm run build
 ```
 
 - Server image: see `Dockerfile` and `docker-compose.yml`.
-- Desktop: `cd crates/vue && npm run tauri build`.
-- Make sure `crates/vue/frontend/dist` is fresh; the backend serves it directly.
+- Desktop: `cd crates/desktop && cargo build --release` (packaging: see `scripts/package-macos.sh`).
+- Make sure `crates/server/web/frontend/dist` is fresh; the backend serves it directly.
 
 ## 9. License gate
 
