@@ -48,8 +48,9 @@ services:
       AUTH_SECRET: ${AUTH_SECRET:-}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      # All mutable state (SQLite database / artifact storage / build projects) lives here
+      DATA_DIR: /data
       STORAGE_BACKEND: local
-      STORAGE_LOCAL_ROOT: /data/storage
       STATIC_DIR: /app/templates
       # Tencent Cloud COS (enabled when STORAGE_BACKEND=cos, credentials from deploy.env):
       # object storage supports URL presigning (/api/storage/presign and wasm direct links).

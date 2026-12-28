@@ -32,13 +32,120 @@
 | 宿主 | crates/aiapp-host | 桌面/命令行宿主容器：`info`/`validate`/`run`/`capabilities`，可选 Wasmtime 真实执行 |
 | 移动桥 | crates/aiapp-host-bridge | 移动端宿主桥接层（C-ABI）：iOS(Swift) / Android(Kotlin+JNI) 复用 Rust 运行时 |
 | 打包 | crates/aiapp-pack | 独立 App 打包器：`.aiapp` → Capacitor（移动）壳工程 + 品牌定制 |
-| 服务 | crates/aiapp-web | Web 后端（axum）：市场 / 生成 / 后台 / 浏览器内运行 / 鉴权 / 分享 / 审核 / 遥测 |
+| 服务 | crates/server | Web 后端（axum）：市场 / 生成 / 后台 / 浏览器内运行 / 鉴权 / 分享 / 审核 / 遥测 |
 
-## aiapp-web 后端架构
+## 客户端分层（crates/server/web + mobile + crates/server）
+
+PC/Web 是一套 Vue 代码，移动端是原生实现；两边共用同一个后端接口与同一份 HostApi 契约：
+
+```
+crates/server/web/frontend/           Web：Vue 3 + Vite + Element Plus
+  ├── src/shared/bridge.ts     HostApi 桥（与 aiapp-render::host_api 1:1）
+  │     Web 适配：localStorage / Notification / geolocation / fetch
+  ├── src/shared/api.ts        统一后端接口客户端（唯一的路由定义处）
+  ├── src/stores/app.ts        Pinia：设置 / 已安装 / 商店 / 运行态
+  ├── src/i18n.ts              vue-i18n（en / zh）
+  └── src/layouts/MainLayout.vue      侧栏导航 + 卡片网格 + 全屏运行对话框
+
+platform/macos/                macOS 原生壳：SwiftUI（商店 / 我的应用 / 设置）+ 内嵌渲染区 + Rust 引擎（C-ABI）
+platform/windows/              Windows 原生壳：WinUI 3 + 内嵌渲染区 + Rust 引擎（C-ABI）
+
+mobile/ios/AiappClient/        iOS 原生：SwiftUI（RootView / AppsView / StoreView / SettingsView）
+  ├── Model/ClientStore.swift  状态与本地持久化（与 PC 端 Pinia 一一对应）
+  ├── Model/AiappApi.swift     统一后端接口客户端（URLSession）
+  └── Bridge/WebAppBridge.swift WKWebView 注入原生能力（storage / notification / log）
+mobile/android/app/src/main/   Android 原生：Jetpack Compose（MainActivity / ui）
+  ├── data/ClientStore.kt      状态与本地持久化（SharedPreferences）
+  ├── data/AiappApi.kt         统一后端接口客户端（HttpURLConnection + org.json）
+  └── bridge/WebAppBridge.kt   WebView 注入原生能力（@JavascriptInterface）
+```
+
+- **Web 一套代码**：Vue 3 + Element Plus 跑在浏览器；桌面是原生壳（SwiftUI / WinUI 3），
+  只在内嵌的“小程序运行区”复用同一套渲染引擎。
+- **移动端原生**：SwiftUI / Jetpack Compose 原生外壳 + 原生宿主能力；应用内容由 WKWebView / WebView
+  承载同一份渲染器，需要离线跑本地 `.aiapp` 包时走 `aiapp-host-bridge`（C-ABI / JNI）。
+- **契约一致**：`bridge.ts`、`WebAppBridge.swift`、`WebAppBridge.kt` 与 Rust `HostApi` 方法名一一对应，
+  应用页面无法感知自己落在哪个平台。
+- **运行时复用**：应用本体由 `crates/server` 内嵌的 Web 前端渲染（`?app=<id>`），三端同一个渲染器。
+- **数据外置**：`DATA_DIR`（默认 `./data`）统一存放 SQLite、WASM 产物与构建工程，代码目录只读。
+
+## 渲染路线决策（A 现在 / B 留给 aiapp-os）
+
+- **A（当前）**：UI 进包 —— `pages/*.wxml` + `*.wxss` + `main.wasm`（`init` / `on-action` 状态机），
+  由通用基础库在**一层 WebView** 中渲染；等价于微信小程序的默认模式，样式支持完整 CSS 子集。
+- **B（未来 aiapp-os）**：自绘渲染 —— 同一份 WXML/WXSS 交给自研引擎（CSS 子集 + flex 布局 + 原生控件 /
+  脏矩形重绘）；只替换渲染后端，不改视图语言、不改包格式。
+
+为什么现在选 A：
+
+| 维度 | A（WXML/WXSS + 基础库） | B（自绘） |
+|---|---|---|
+| iOS 合规 | WebKit 执行下发脚本有明确豁免 | 自研执行引擎属“下载代码”灰区 |
+| 样式能力 | 完整 CSS 子集 | 子集（无 float / grid / 复杂选择器） |
+| 落地成本 | 基础库 + 生成器改造 | 布局引擎 + 文本排版 + 三端组件 |
+| 性能 | 长列表 / 多页面 / 高频动画弱于 B | 长列表、动画、内存占优 |
+
+B 的收益集中在长列表（500+ 项）、多页面内存与高频动画；而当前更大的性能问题是“双层 WebView”
+（Web 壳内 iframe 套应用；桌面壳再嵌一层 WebView），A 落地即可消除，先拿大头收益。
+
+为了让 B 将来只换后端、不返工，现在必须守住四条约束：
+
+1. UI 必须在包里（`pages/*.wxml|wxss`），宿主不内置业务页面（`renderAppBody` 是过渡态，最终删除）。
+2. 视图语言与渲染后端解耦：`host_sdk_version` + `capabilities` 做版本/能力协商；`NativeRenderer` 语义改为
+   “aiapp-view 渲染器”。
+3. WASM 只暴露 `init` / `on-action`（state 进、state 出），不允许直接操作视图。
+4. 生成器只用组件白名单 + 受限表达式 + 样式子集；富媒体 / 绘图走 `<native-webview>` 逃生口。
+
+B 的试水顺序：先在桌面做自绘预览器（`aiapp-host --renderer native`，独立窗口 + 自绘），吃**同一份**
+WXML/WXSS 跑通 3 个模板与 1000 项长列表，再接到 macOS 客户端的应用运行区；移动端与 aiapp-os 复用同一引擎。
+
+## 宿主能力契约与车机分层
+
+### 三类接口
+
+| 类型 | 例子 | 谁实现 | 不支持时 |
+|---|---|---|---|
+| 通用 `HostApi` | storage / notification / log / network / location / camera | 每端必须实现 | 返回 Unsupported / null |
+| 域能力组 | `VehicleHost`（status / charge / climate）、`MediaHost`、`VoiceHost` | 具备该能力的宿主 | 整组返回 null（`host.vehicle()`） |
+| 内部适配 | `VehicleSdkAdapter`（车厂 AIDL / SDK） | 单一实现，留在实现 module | 不涉及 |
+
+规则：
+
+- 按**能力域**定义 trait，不按平台；契约里不出现平台名（禁止 `android_*` / `car_only_*`）。
+- 一次定义同时划出四条边界：能力组 = 权限前缀（`vehicle.*`）= 下发过滤（`capabilities`）=
+  依赖隔离（module）。
+- 通用接口加方法 = 全端编译 + `WIT_VERSION` 升版；域能力组可独立演进（`vehicle/1`、`media/1`）。
+- 页面只做能力判断（`host.vehicle() == null` / `capabilities` 缺项）并降级，禁止 `if (isCar)` 散落各处。
+
+### Android 分层（手机与车机共用 core）
+
+```
+mobile/android/
+├── core/         数据层 + 渲染绑定 + 基础库宿主 + HostApi/VehicleHost 契约（无车厂依赖）
+├── app/          手机壳（Compose Material3 + 底部导航）
+└── app-auto/     车机壳（宽扁屏 / D-pad 焦点 / 驾驶限制 / 车辆信号），车厂 SDK 只在这里
+```
+
+车机壳只负责三件事：HMI 适配（宽扁屏、分屏、夜间、字体下限）、驾驶限制（挡位/车速联动、行车禁用视频与
+复杂输入）、输入与系统集成（旋钮/方向盘按键焦点、媒体焦点、语音、车辆信号）。
+
+### 车机权限与 SDK
+
+- 车厂 SDK / AIDL 仅允许出现在 `app-auto` 的实现 module；`core` 与渲染层不得 import。
+- `app-auto` 独立包名、独立签名、独立灰度；手机包不声明车机权限。
+- SDK 初始化失败 → 能力降级（`capabilities` 缺项），UI 自动隐藏入口，不得崩溃。
+- `manifest.permissions` 增加 `vehicle.*` / `media.*` / `voice.*`；`aiapp-format::validate` 校验声明与能力一致。
+- 服务端按 `capabilities` 过滤可安装应用（例如车机不下发依赖摄像头的应用）。
+
+### 测试
+
+用 fake host 覆盖三种能力组合（phone / car / no-vehicle）跑同一份 golden 语料，回归 UI 降级行为。
+
+## aiapp-server 后端架构
 
 ```
                 ┌──────────────────────────────────────────────────────┐
-   浏览器前端 ─▶ │ aiapp-web (axum on HOST:PORT)                        │
+   浏览器前端 ─▶ │ aiapp-server (axum on HOST:PORT)                        │
                 │  • 应用市场 / 生成 / 后台 / 浏览器内 WASM 运行         │
                 │  • 路由鉴权：AuthUser / AdminUser 提取器              │
                 │  • 内存热缓存（Arc<Mutex<Vec<AppUser>>> / apps）       │
@@ -53,13 +160,13 @@
                 └──────────────────────────────────────────────────────┘
 ```
 
-### 模块划分（crates/aiapp-web/src）
+### 模块划分（crates/server/src）
 
 | 文件 | 职责 |
 |---|---|
 | `main.rs` | HTTP 路由、各接口实现、`AppState`、`AppUser`、`ensure_admin`、开发模式注入单管理员 |
 | `config.rs` | `AppConfig`：从环境变量 + `.env` 加载（HOST/PORT/DATABASE_URL/REQUIRE_DB/存储/鉴权） |
-| `db.rs` | 元数据持久层（`users`/`apps`/`prompts`），统一 `sqlx::Any` 驱动；`DATABASE_URL` 按前缀选 **PostgreSQL** 或 **SQLite**，未配默认本地 SQLite（`sqlite://./data/aiapp.db`） |
+| `db.rs` | 元数据持久层（`users`/`apps`/`prompts`），统一 `sqlx::Any` 驱动；`DATABASE_URL` 按前缀选 **PostgreSQL** 或 **SQLite**，未配默认本地 SQLite（`sqlite://<DATA_DIR>/aiapp.db`） |
 | `auth.rs` | 鉴权：`bcrypt` 密码哈希 + `jsonwebtoken`（HS256）签发/校验；`AuthUser`/`AdminUser` 提取器；`extract_token`（Bearer 或 `aiapp_token` Cookie） |
 | `storage.rs` | 统一产物存储抽象（local / 腾讯云 COS / 阿里云 OSS） |
 | `index.html` | 内嵌前端（市场、生成、登录/注册 modal、浏览器内 WASM 运行） |
@@ -109,9 +216,22 @@
 - **我的应用**（`/api/my-apps`）：返回「我创建 + 我启动过」的应用，附 `mine` 布尔标记。前端据此渲染：自己创建的显示更新/发布/分享/删除；仅启动过的显示「🗑 卸载」。
 - **卸载**（`POST /api/uninstall`，需登录）：从当前用户的 `installed` 移除该应用并落库（不在「我的应用」中则报错）。前端卸载成功后同步清理本机数据——浏览器 SQLite 中该 `app_id` 的全部记录、IndexedDB 键 `tv_<id>`（影音片单）、localStorage `mem_best`（记忆翻牌纪录）；确认弹窗明确提示数据不可恢复、可先备份。
 
-### 遥测上报（为 Pro 分成 / 计费预留）
+### 遥测上报
 
-开源侧（企业部署）只负责**产生匿名使用事件**并上报闭源 Pro 服务（`telemetry.rs`，`POST {PRO}/v1/telemetry`），不接触企业隐私数据；字段用 versioned schema（`docs/telemetry.schema.v1.md`）约定。上报失败静默，不影响主流程。
+企业部署侧只负责**产生匿名使用事件**并在配置后上报订阅服务（`telemetry.rs`，`POST {PRO_URL}/v1/telemetry`），不接触企业隐私数据；字段用 versioned schema（`docs/telemetry.schema.v1.md`）约定。上报失败静默，不影响主流程。
+
+### 应用数据模型（默认 JSON，后期投影）
+
+应用数据不按应用建物理表。统一存一张明细表，按 `(user_id, app_id, ctx)` 隔离；团队版 PostgreSQL 用 `JSONB`，单机版 SQLite 用 `TEXT`。
+
+- **源数据**：`app_data_ctx` 存 JSON 明细，所有应用共用一张表。
+- **元数据（规划）**：`app_collections` 记录每个应用的字段、类型、必填和索引声明，作为后期物化的依据。
+- **报表**：常用统计字段用生成列 + B-tree 索引；重报表走汇总表或物化视图，不实时扫明细。
+- **演进**：字段稳定、数据量变大后，把某个 `app_id` 投影成独立 schema 的物理表；源 JSON 保留，双写校验后切读，前端不改。
+- **写入约束**：应用只走统一数据 API，不直接拼 SQL，保证后期可以双写、迁移和审计。
+- **模式开关（规划）**：`storage_mode = json | materialized`，按应用切换，不按全局切换。
+
+迁移步骤：读 `app_collections` 生成 DDL → 回填 JSON → 双写 → 切读 → 保留源数据可回滚。全过程不停机，数据不丢。
 
 ## aiapp-format / aiapp-engine / aiapp-host / aiapp-host-bridge（Phase 2 开源部分）
 
@@ -168,7 +288,7 @@
 
 产物（wasm 等）通过 `Storage` trait 统一读写，由 `STORAGE_BACKEND` 切换：
 
-- `local`：写入 `STORAGE_LOCAL_ROOT`（默认 `./storage`，已被 `.gitignore` 忽略）。
+- `local`：写入 `STORAGE_LOCAL_ROOT`（默认 `<DATA_DIR>/storage`，已被 `.gitignore` 忽略）。
 - `cos`：腾讯云对象存储（已接入）。走 COS XML API 的 V5 查询签名（HMAC-SHA1），`put`/`get_bytes` 上传下载；支持 **URL 预签名**（`presigned_url` 方法）——`/api/storage/presign` 返回带 `q-signature` 的临时直链，`/api/app/:id/wasm` 在 COS 后端自动 302 重定向到该直链。凭证来自 `COS_SECRET_ID`/`COS_SECRET_KEY`/`COS_BUCKET`/`COS_REGION`，缺失则启动告警并回退 local。
 - `oss`：阿里云 OSS（预留接口，缺凭证时返回明确报错）。
 
@@ -180,7 +300,7 @@ key 约定：`apps/{id}/main.wasm` 等。
 
 多阶段 `Dockerfile`：
 
-- **builder**（`rust:1.83-bookworm`）：安装 `moon` 工具链并预热 `wasm-gc`；`cargo build --release -p aiapp-web`。
+- **builder**（`rust:1.83-bookworm`）：安装 `moon` 工具链并预热 `wasm-gc`；`cargo build --release -p aiapp-server`。
 - **runtime**（`debian:bookworm-slim`）：复制二进制、`/app/templates` 静态资源、`/root/.moon` 工具链；`/data` 为持久卷（storage 产物 + moon 缓存）。
 
 `docker-compose.yml`：
@@ -189,13 +309,14 @@ key 约定：`apps/{id}/main.wasm` 等。
 - `app`：依赖 `db` healthy 后启动；环境变量通过 `deploy.env`（`--env-file`）注入；数据卷 `appdata` 挂载 `/data`；`REQUIRE_DB=true` 确保连库失败即退出。
 
 ```
-宿主机 :8080 ──▶ app 容器 (aiapp-web) ──┬─▶ PostgreSQL 容器 (pgdata 卷)
+宿主机 :8080 ──▶ app 容器 (aiapp-server) ──┬─▶ PostgreSQL 容器 (pgdata 卷)
                                         └─▶ /data 卷 (storage + moon)
 ```
 
 ### 宿主机
 
-`cargo build --release -p aiapp-web` 后直接运行，环境变量驱动（`HOST`/`PORT`/`DATABASE_URL`/`AUTH_SECRET` 等），建议用 systemd / nohup 托管，并放在 Nginx/Caddy 之后终止 TLS。
+`cargo build --release -p aiapp-server` 后直接运行，环境变量驱动（`HOST`/`PORT`/`DATA_DIR`/`DATABASE_URL`/`AUTH_SECRET` 等），建议用 systemd / nohup 托管，并放在 Nginx/Caddy 之后终止 TLS。
+`DATA_DIR` 是唯一的运行时数据目录（SQLite / WASM 产物 / 构建工程），生产环境指向挂载卷即可，代码目录保持只读。
 
 ## 配置项速查
 
@@ -203,9 +324,9 @@ key 约定：`apps/{id}/main.wasm` 等。
 
 ## 后续演进
 
-- 真实 OpenAI 兼容后端接入（`AIAPP_BACKEND=openai` 预留，需打通 aiapp-gen 的 openai 路径到 web 生成流；当前真实生成走闭源 Pro `aiapp-gen-pro` + `aiapp-pro-server`）。
+- 真实 OpenAI 兼容后端接入（`AIAPP_BACKEND=openai` 预留，需打通 aiapp-gen 的 openai 路径到 web 生成流；当前托管生成走订阅服务）。
 - 阿里云 OSS 存储后端接入（COS 已完成）。
 - 宿主 App（iOS/Android）：`aiapp-host-bridge`（C-ABI）已就绪，复用本后端 API 拉取 `.aiapp` 包，在端侧实现同一套 WIT 宿主能力（`aiapp-host` 桌面版为参考实现）；待端侧工程（Swift / Kotlin 脚手架）接入。
-- 独立 App 生成（Phase 3）：`aiapp pack` 已落地 Capacitor（移动）壳工程生成 + 品牌定制；后续可直接跑 `npx cap build android` 产出安装包。桌面端打包框架选型待定。
+- 独立 App 生成（Phase 3）：`aiapp pack` 已落地 Capacitor（移动）壳工程生成 + 品牌定制；后续可直接跑 `npx cap build android` 产出安装包。桌面客户端为原生工程（Xcode / WinUI 3 项目，由 `aiapp pack` 生成）自行签名发布。
 - 数据可迁移：网页版（IndexedDB）与宿主 App（SQLite）/桌面端（文件）通过 WIT `save-data`/`load-data` 实现跨端数据迁移。
 - 100+ 应用生态：扩充模板与生成技能，丰富市场。

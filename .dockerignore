@@ -3,7 +3,9 @@ target/
 **/target/
 Cargo.lock.bak
 
-# Local artifact storage (runtime data, mounted via volumes, keep out of the image)
+# Runtime data directories (database / artifacts / build projects; mounted via volumes, keep out of the image)
+data/
+**/data/
 storage/
 **/storage/
 
@@ -30,3 +32,7 @@ ARCHITECTURE.md
 # CI / other
 .github/
 ci/
+
+# Web UI dependencies/build output (rebuilt inside the image)
+crates/server/web/frontend/node_modules/
+crates/server/web/frontend/dist/

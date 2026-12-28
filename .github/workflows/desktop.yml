@@ -1,0 +1,191 @@
+name: desktop
+
+# 桌面客户端（crates/desktop，GPUI 原生外壳）在 macOS + Windows 上的自动编译。
+#
+#   - pull_request / 手动触发：只编译 + 打包，产物存在 Actions 的 artifact 里
+#   - 推 v* 标签：编译完自动创建 GitHub Release 并附上各平台的 zip
+#
+# macOS 默认做 ad-hoc 签名（本机构建默认就是这样，够内部使用）；配了 Apple 证书
+# 相关 Secrets 之后自动换成 Developer ID 签名 + 公证（对外分发的用户双击能开）：
+#   APPLE_CERT_P12         Developer ID Application 证书（.p12 的 base64）
+#   APPLE_CERT_PASSWORD    证书密码
+#   APPLE_ID               开发者账号邮箱
+#   APPLE_TEAM_ID          团队 ID
+#   APPLE_APP_PASSWORD     该账号的 app-specific password
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "crates/desktop/**"
+      - "scripts/package-macos.sh"
+      - ".github/workflows/desktop.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macos-latest = Apple Silicon（arm64）
+          - runner: macos-latest
+            artifact: aiapp-macos-arm64
+          # macos-13 = Intel（x86_64）
+          - runner: macos-13
+            artifact: aiapp-macos-x64
+    runs-on: ${{ matrix.runner }}
+    env:
+      APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+      APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # 版本由 crates/desktop/rust-toolchain.toml 钉住，CI 不另指定。
+      - name: 安装工具链
+        working-directory: crates/desktop
+        run: rustup show
+
+      # 依赖树 954 个 crate（gpui 那一套占大头），冷编译十几分钟，命中缓存后只剩本
+      # crate 自己重编。key 由 Rust 工具链版本 + Cargo 依赖哈希算出，每个平台 / 架构
+      # 各存一份，PR 分支没缓存时回落到默认分支那份。
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/desktop
+          # 编译失败也把已经编好的依赖存下来，重试时不用从头编。
+          cache-on-failure: true
+          # 只在默认分支和 tag 上写缓存：每个 PR 分支各存一份会很快挤满仓库 10 GB 的
+          # 缓存上限，而 PR 读默认分支那份已经够（依赖没改就全命中）。
+          save-if: "${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/v') }}"
+
+      # CI 有网络，不用 --offline（本地开发用 --offline）。
+      # 不加 --locked：crates/desktop/Cargo.lock 目前被 .gitignore 忽略、不在版本库里，
+      # 提交它之后可以改回 `cargo build --release --locked` 锁定依赖版本。
+      - name: 构建 release
+        working-directory: crates/desktop
+        run: cargo build --release
+
+      - name: 组装 aiapp.app
+        run: ./scripts/package-macos.sh
+
+      - name: 导入签名证书
+        if: env.APPLE_CERT_P12 != ''
+        env:
+          KEYCHAIN_PASSWORD: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          echo "$APPLE_CERT_P12" | openssl base64 -d -out "$RUNNER_TEMP/cert.p12"
+          KEYCHAIN="$RUNNER_TEMP/apple-signing.keychain-db"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" \
+            -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" \
+            $(security list-keychains -d user | tr -d '"')
+
+      - name: 签名 + 公证
+        if: env.APPLE_CERT_P12 != ''
+        run: |
+          set -euo pipefail
+          APP="crates/desktop/target/release/aiapp.app"
+          KEYCHAIN="$RUNNER_TEMP/apple-signing.keychain-db"
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" \
+            | sed -n 's/.*"\(Developer ID Application.*\)"/\1/p' | head -1)"
+          if [[ -z "$IDENTITY" ]]; then
+            echo "keychain 里没有 Developer ID Application 身份" >&2
+            exit 1
+          fi
+          # 先签可执行文件再签整个包；--options runtime 是公证的硬要求。
+          codesign --force --timestamp --options runtime --sign "$IDENTITY" \
+            "$APP/Contents/MacOS/aiapp-desktop"
+          codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --wait
+          # 公证结果必须 staple 到包里，否则离线首次打开仍会被 Gatekeeper 拦。
+          xcrun stapler staple "$APP"
+          xcrun stapler validate "$APP"
+
+      - name: 打包 zip
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ditto -c -k --keepParent \
+            crates/desktop/target/release/aiapp.app \
+            "dist/${{ matrix.artifact }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.zip
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装工具链
+        working-directory: crates/desktop
+        run: rustup show
+
+      # 依赖树 954 个 crate（gpui 那一套占大头），冷编译十几分钟，命中缓存后只剩本
+      # crate 自己重编。key 由 Rust 工具链版本 + Cargo 依赖哈希算出，每个平台 / 架构
+      # 各存一份，PR 分支没缓存时回落到默认分支那份。
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/desktop
+          # 编译失败也把已经编好的依赖存下来，重试时不用从头编。
+          cache-on-failure: true
+          # 只在默认分支和 tag 上写缓存：每个 PR 分支各存一份会很快挤满仓库 10 GB 的
+          # 缓存上限，而 PR 读默认分支那份已经够（依赖没改就全命中）。
+          save-if: "${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/v') }}"
+
+      - name: 构建 release
+        working-directory: crates/desktop
+        run: cargo build --release
+
+      - name: 打包 zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/aiapp-windows-x64 | Out-Null
+          Copy-Item crates/desktop/target/release/aiapp-desktop.exe dist/aiapp-windows-x64/
+          Compress-Archive -Path dist/aiapp-windows-x64/* `
+            -DestinationPath dist/aiapp-windows-x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aiapp-windows-x64
+          path: dist/aiapp-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true
