@@ -9,8 +9,10 @@
 //! * [`project_gate`]：同一项目里多对话的协调（验证命令互斥、失败归因、编辑租约）
 //! * [`checkpoint`]：每轮写前保存文件前镜像，随时回到某一轮之前
 //! * [`conv_branch`]：对话级影子分支：本次对话的改动独立成一条分支，可导出补丁 / 接受 / 丢弃
+//! * [`app_edits`]：本应用自己改过哪些文件（内存登记，自动暂存用，本地 / 远程都记）
 //! * [`text_diff`]：纯文本统一差异（「文件预览 → 更改」只显示这条对话动过的部分）
 
+pub mod app_edits;
 pub mod checkpoint;
 pub mod conv_branch;
 pub mod fs_guard;
@@ -25,7 +27,12 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::core::prefs::home_dir;
 
-const MAX_ENTRIES: usize = 600;
+/// 文件树一次最多列出多少行（只算看得见的行：没展开的目录不占名额）。
+///
+/// 600 那会儿一个中等仓库（本仓库 800+ 条目）展开第一个目录就把名额吃光，后面的
+/// 同级目录、文件整片消失且界面上毫无提示 —— 现在放宽到 2000，真截断时由
+/// [`TreeScan::truncated`] 告诉界面在树底给一句说明。
+pub const TREE_ENTRY_LIMIT: usize = 2000;
 const MAX_DEPTH: usize = 7;
 const MAX_TEXT_BYTES: u64 = 1024 * 1024;
 const IGNORED_DIRS: &[&str] = &[".git", "node_modules", "target", ".DS_Store", "dist", "_build"];
@@ -39,6 +46,17 @@ pub struct TreeNode {
     pub depth: usize,
     /// Git status letter shown on the right of the row (M / A / D).
     pub status: Option<char>,
+}
+
+/// 一次文件树扫描的结果：拍平好的行，外加「有没有因为条目上限 / 深度上限被砍掉」。
+///
+/// 截断必须能被界面看见：以前行数悄悄停在 600 上，用户只会看到「有的文件不显示」，
+/// 界面上没有任何解释。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TreeScan {
+    pub nodes: Vec<TreeNode>,
+    /// 有条目因为 [`TREE_ENTRY_LIMIT`] / [`MAX_DEPTH`] 没被列出来。
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,10 +102,14 @@ pub fn scan_tree(
     root: &Path,
     expanded: &HashSet<String>,
     statuses: &HashMap<String, char>,
-) -> Vec<TreeNode> {
+) -> TreeScan {
     let mut out = Vec::new();
-    scan_dir(root, root, 0, expanded, statuses, &mut out);
-    out
+    let mut truncated = false;
+    scan_dir(root, root, 0, expanded, statuses, &mut out, &mut truncated);
+    TreeScan {
+        nodes: out,
+        truncated,
+    }
 }
 
 fn scan_dir(
@@ -97,8 +119,14 @@ fn scan_dir(
     expanded: &HashSet<String>,
     statuses: &HashMap<String, char>,
     out: &mut Vec<TreeNode>,
+    truncated: &mut bool,
 ) {
-    if depth > MAX_DEPTH || out.len() >= MAX_ENTRIES {
+    if depth > MAX_DEPTH {
+        *truncated = true;
+        return;
+    }
+    if out.len() >= TREE_ENTRY_LIMIT {
+        *truncated = true;
         return;
     }
     let Ok(read_dir) = fs::read_dir(dir) else {
@@ -113,7 +141,8 @@ fn scan_dir(
     });
 
     for entry in entries {
-        if out.len() >= MAX_ENTRIES {
+        if out.len() >= TREE_ENTRY_LIMIT {
+            *truncated = true;
             return;
         }
         let name = entry.file_name().to_string_lossy().to_string();
@@ -139,7 +168,7 @@ fn scan_dir(
             status,
         });
         if is_dir && expanded.contains(&rel) {
-            scan_dir(root, &path, depth + 1, expanded, statuses, out);
+            scan_dir(root, &path, depth + 1, expanded, statuses, out, truncated);
         }
     }
 }
@@ -270,14 +299,28 @@ fn collect_files(root: &Path, dir: &Path, depth: usize, max_files: usize, out: &
 
 pub fn read_text_file(root: &Path, rel: &str) -> Result<FileText, String> {
     let path = safe_join(root, rel)?;
-    let meta = fs::metadata(&path).map_err(|e| crate::trf!("无法读取 {rel}：{e}", "Unable to read {rel}: {e}"))?;
+    read_text_at(&path, rel)
+}
+
+/// 读一个**工作区之外**的文件（菜单打开 / 拖进窗口 / 最近打开）：只有用户显式给出的
+/// 绝对路径能走这里，大小与二进制两条检查与工作区内文件完全一致。
+///
+/// 不走 [`safe_join`]：那条守卫是挡「工作区里的相对路径往外逃」的（工具、文件树都靠它），
+/// 外部文件本来就是用户点名的绝对路径，这里只认绝对路径。
+pub fn read_external_file(path: &str) -> Result<FileText, String> {
+    let path = absolute_path(path)?;
+    read_text_at(&path, &path.to_string_lossy())
+}
+
+fn read_text_at(path: &Path, rel: &str) -> Result<FileText, String> {
+    let meta = fs::metadata(path).map_err(|e| crate::trf!("无法读取 {rel}：{e}", "Unable to read {rel}: {e}"))?;
     if meta.is_dir() {
         return Err(crate::trf!("{rel} 是目录", "{rel} is a directory"));
     }
     if meta.len() > MAX_TEXT_BYTES {
         return Err(crate::trf!("{rel} 超过 1 MB，暂不支持在编辑器中打开", "{rel} exceeds 1 MB and cannot be opened in the editor yet"));
     }
-    let bytes = fs::read(&path).map_err(|e| crate::trf!("无法读取 {rel}：{e}", "Unable to read {rel}: {e}"))?;
+    let bytes = fs::read(path).map_err(|e| crate::trf!("无法读取 {rel}：{e}", "Unable to read {rel}: {e}"))?;
     if bytes.iter().take(4096).any(|b| *b == 0) {
         return Err(crate::trf!("{rel} 看起来是二进制文件", "{rel} looks like a binary file"));
     }
@@ -291,14 +334,33 @@ pub fn read_text_file(root: &Path, rel: &str) -> Result<FileText, String> {
 
 pub fn write_text_file(root: &Path, rel: &str, content: &str) -> Result<(), String> {
     let path = safe_join(root, rel)?;
+    write_text_at(&path, rel, content)
+}
+
+/// 把编辑器里改过的内容写回一个工作区之外的文件（原路径覆盖）。
+pub fn write_external_file(path: &str, content: &str) -> Result<(), String> {
+    let path = absolute_path(path)?;
+    write_text_at(&path, &path.to_string_lossy(), content)
+}
+
+fn write_text_at(path: &Path, rel: &str, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| crate::trf!("无法创建目录：{e}", "Unable to create directory: {e}"))?;
     }
     // Atomic write (unique temp file + rename): a concurrent conversation
     // reading the file never sees a half-written state, and two writers cannot
     // interleave inside the same file.
-    crate::workspace::fs_guard::atomic_write(&path, content.as_bytes())
+    crate::workspace::fs_guard::atomic_write(path, content.as_bytes())
         .map_err(|e| crate::trf!("无法保存 {rel}：{e}", "Unable to save {rel}: {e}"))
+}
+
+/// 外部文件只接受绝对路径：相对路径的含义取决于进程当前目录，不可信。
+fn absolute_path(path: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err(crate::ui::i18n::tr("只能打开绝对路径的文件", "Only absolute file paths can be opened").into());
+    }
+    Ok(path)
 }
 
 /// Display name for a workspace: `app.json` name if present, otherwise folder name.
@@ -332,7 +394,7 @@ pub fn first_openable_file(root: &Path) -> Option<String> {
         }
     }
     let tree = scan_tree(root, &HashSet::new(), &HashMap::new());
-    tree.into_iter().find(|n| !n.is_dir).map(|n| n.rel)
+    tree.nodes.into_iter().find(|n| !n.is_dir).map(|n| n.rel)
 }
 
 /// Create the starter workspace with sample files and a git repository.
@@ -658,6 +720,28 @@ mod tests {
     }
 
     #[test]
+    fn external_files_are_read_and_written_by_absolute_path() {
+        let dir = temp_dir("external");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("报价单.md");
+        fs::write(&file, "# 报价单").unwrap();
+
+        let abs = file.to_string_lossy().to_string();
+        let read = read_external_file(&abs).unwrap();
+        assert_eq!(read.content, "# 报价单");
+        assert_eq!(read.rel, abs);
+
+        write_external_file(&abs, "# 报价单 v2").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "# 报价单 v2");
+
+        // 工作区守卫照旧挡绝对路径；外部读只认绝对路径。
+        assert!(safe_join(Path::new("/tmp/root"), &abs).is_err());
+        assert!(read_external_file("relative.md").is_err());
+        assert!(read_external_file(&dir.to_string_lossy()).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn safe_join_rejects_escape() {
         let root = Path::new("/tmp/root");
         assert!(safe_join(root, "../etc/passwd").is_err());
@@ -676,14 +760,49 @@ mod tests {
         let mut statuses = HashMap::new();
         statuses.insert("index.html".to_string(), 'M');
         let collapsed = scan_tree(&root, &HashSet::new(), &statuses);
-        assert!(collapsed.iter().any(|n| n.rel == "index.html" && n.status == Some('M')));
-        assert!(collapsed.iter().all(|n| n.name != ".hidden"));
-        assert!(!collapsed.iter().any(|n| n.rel == "src/app.js"));
+        assert!(collapsed
+            .nodes
+            .iter()
+            .any(|n| n.rel == "index.html" && n.status == Some('M')));
+        assert!(collapsed.nodes.iter().all(|n| n.name != ".hidden"));
+        assert!(!collapsed.nodes.iter().any(|n| n.rel == "src/app.js"));
+        assert!(!collapsed.truncated);
 
         let mut expanded = HashSet::new();
         expanded.insert("src".to_string());
         let open = scan_tree(&root, &expanded, &statuses);
-        assert!(open.iter().any(|n| n.rel == "src/app.js" && n.depth == 1));
+        assert!(open
+            .nodes
+            .iter()
+            .any(|n| n.rel == "src/app.js" && n.depth == 1));
+        // 子项紧跟父目录，不能被挪到列表最底下（后面的兄弟项得留在子项后面）。
+        let src_index = open.nodes.iter().position(|n| n.rel == "src").unwrap();
+        assert_eq!(open.nodes[src_index + 1].rel, "src/app.js");
+        assert_eq!(open.nodes.last().unwrap().rel, "index.html");
+        assert!(!open.truncated);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 展开一个目录把一个同级目录顶掉（旧上限 600 的毛病）不该再发生：截断时行数
+    /// 停在上限上，并且 `truncated` 为真，界面才有话可说。
+    #[test]
+    fn scan_tree_reports_truncation() {
+        let root = temp_dir("big-tree");
+        let dir = root.join("many");
+        fs::create_dir_all(&dir).unwrap();
+        for index in 0..(TREE_ENTRY_LIMIT + 10) {
+            fs::write(dir.join(format!("f{index:05}.txt")), "x").unwrap();
+        }
+
+        let collapsed = scan_tree(&root, &HashSet::new(), &HashMap::new());
+        assert_eq!(collapsed.nodes.len(), 1);
+        assert!(!collapsed.truncated);
+
+        let mut expanded = HashSet::new();
+        expanded.insert("many".to_string());
+        let open = scan_tree(&root, &expanded, &HashMap::new());
+        assert_eq!(open.nodes.len(), TREE_ENTRY_LIMIT);
+        assert!(open.truncated);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -704,8 +823,8 @@ mod tests {
         assert_eq!(workspace_title(&root), "客户跟进系统");
         assert_eq!(first_openable_file(&root).as_deref(), Some("index.html"));
         let tree = scan_tree(&root, &HashSet::new(), &HashMap::new());
-        assert!(tree.iter().any(|n| n.name == "src" && n.is_dir));
-        assert!(tree.iter().any(|n| n.name == "index.html"));
+        assert!(tree.nodes.iter().any(|n| n.name == "src" && n.is_dir));
+        assert!(tree.nodes.iter().any(|n| n.name == "index.html"));
         let _ = fs::remove_dir_all(root);
     }
 }

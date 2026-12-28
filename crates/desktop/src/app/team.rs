@@ -52,7 +52,7 @@ pub(crate) fn team_roster_of(project: &chat::Project) -> Vec<crate::agent::team:
 ///
 /// `lead` 是这一轮协作的组长（[`collab_lead`]）：成员的汇报并入之后由它声明
 /// 发言人，状态行的每一句进度都带上它的头像与名字（`姓名 · 角色`），不是一句
-/// 没有署名的「正在调用模型（第 18 轮）…」。没有协作成员时是 `None`。
+/// 没有署名的「正在调用模型（第 18 轮 · deepseek-chat）…」。没有协作成员时是 `None`。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_turn_with_team(
     scope: &str,

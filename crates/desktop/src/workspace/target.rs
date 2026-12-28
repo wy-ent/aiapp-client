@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use crate::workspace::git::{self, DiffStats, GitCommit, GitStatus};
 use crate::core::prefs::{HostConfig, Prefs};
 use crate::remote::ssh;
-use crate::workspace::{self, FileText, TreeNode};
+use crate::workspace::{self, FileText, TreeScan, TreeNode};
 
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
@@ -124,7 +124,7 @@ impl WorkspaceTarget {
         &self,
         expanded: &HashSet<String>,
         statuses: &HashMap<String, char>,
-    ) -> Result<Vec<TreeNode>, String> {
+    ) -> Result<TreeScan, String> {
         match self {
             WorkspaceTarget::Local(root) => Ok(workspace::scan_tree(root, expanded, statuses)),
             WorkspaceTarget::Remote(r) => remote_scan_tree(r, expanded, statuses),
@@ -647,11 +647,13 @@ fn remote_scan_tree(
     r: &RemoteTarget,
     expanded: &HashSet<String>,
     statuses: &HashMap<String, char>,
-) -> Result<Vec<TreeNode>, String> {
+) -> Result<TreeScan, String> {
     let entries = remote_entries(r)?;
     let mut out = Vec::new();
+    let mut truncated = false;
     for entry in entries {
-        if out.len() >= 600 {
+        if out.len() >= workspace::TREE_ENTRY_LIMIT {
+            truncated = true;
             break;
         }
         // Skip dotfiles / build dirs so remote trees match local scan_tree.
@@ -691,7 +693,10 @@ fn remote_scan_tree(
             status,
         });
     }
-    Ok(out)
+    Ok(TreeScan {
+        nodes: out,
+        truncated,
+    })
 }
 
 fn remote_read_text_file(r: &RemoteTarget, rel: &str) -> Result<FileText, String> {

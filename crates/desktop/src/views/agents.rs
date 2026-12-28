@@ -1,9 +1,10 @@
-//! 设置 → 智能体：智能体档案的列表与编辑器。
+//! 设置 → 智能体：常用外部智能体预设、智能体档案的列表与编辑器。
 //!
-//! 左边是全部智能体（内置的通用助手 + 自定义档案 / 外部 CLI 档案），右边是选中的
-//! 那一份的字段：运行方式（内置模型 / 外部 CLI）、名称与标识色、模型型档案的模型 /
-//! 系统提示 / 可用工具 / 默认权限 / 技能，或外部 CLI 的可执行文件 / 参数 / 工作目录 /
-//! 环境变量 / 超时 / 多轮会话 / 附加说明。
+//! 顶部是「常用外部智能体」预设区（Codex、Claude Code…，一键添加，见
+//! [`preset_panel`]）；下面左边是全部智能体（内置的通用助手 + 自定义档案 / 外部 CLI
+//! 档案），右边是选中的那一份的字段：运行方式（内置模型 / 外部 CLI）、名称与标识色、
+//! 模型型档案的模型 / 系统提示 / 可用工具 / 默认权限 / 技能，或外部 CLI 的可执行文件 /
+//! 参数 / 工作目录 / 环境变量 / 超时 / 多轮会话 / 附加说明。
 //!
 //! 这里只读状态、把动作交回 `app/agents.rs`：输入框的值在「保存」时才读。
 
@@ -122,6 +123,7 @@ pub fn agents_page(app: &mut App, cx: &mut Context<App>) -> AnyElement {
                 .flex_1()
                 .min_w_0()
                 .child(header)
+                .child(preset_panel(app, cx))
                 .child(
                     h_flex()
                         .w_full()
@@ -131,6 +133,154 @@ pub fn agents_page(app: &mut App, cx: &mut Context<App>) -> AnyElement {
                         .child(agent_editor(app, cx)),
                 ),
         )
+        .into_any_element()
+}
+
+/// 预设卡片上的「添加」按钮：每个预设一个 id，所以不用 `ui::btn_outline`。
+fn preset_add_button(index: usize, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(("agent-preset-add", index))
+        .h(px(26.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c(theme::BRAND_50))
+        .bg(c(theme::BRAND_50))
+        .cursor_pointer()
+        .text_size(px(11.5))
+        .line_height(relative(1.))
+        .text_color(c(theme::BRAND_600))
+        .hover(|s| s.border_color(c(theme::BRAND)))
+        .child(label)
+}
+
+/// 「常用外部智能体」预设区：一键把 Codex、Claude Code 这类外部 CLI 加进列表。
+///
+/// 每张卡显示可执行文件在不在本机（找不到时给出安装命令），点「添加」由
+/// `App::add_agent_from_preset` 写一份填好参数的档案并选中它。
+fn preset_panel(app: &App, cx: &mut Context<App>) -> AnyElement {
+    let mut grid = h_flex()
+        .w_full()
+        .flex_wrap()
+        .items_start()
+        .gap(px(8.))
+        .pt(px(11.));
+    for (index, preset) in prefs::AGENT_PRESETS.iter().enumerate() {
+        let preset = *preset;
+        let added = app
+            .prefs
+            .agents
+            .iter()
+            .any(|agent| preset.matches(agent));
+        let located = crate::agent::cli::locate(preset.program);
+        let name_row = h_flex()
+            .gap(px(6.))
+            .items_center()
+            .child(ui::tb(preset.name, 12., theme::INK, ui::ui_semibold()))
+            .child(if located.is_some() {
+                ui::pill(
+                    crate::ui::i18n::tr("已安装", "Installed"),
+                    theme::GREEN_50,
+                    theme::GREEN_INK,
+                )
+            } else {
+                ui::pill(
+                    crate::ui::i18n::tr("未检测到", "Not found"),
+                    theme::AMBER_50,
+                    theme::AMBER_INK,
+                )
+            });
+        let foot = match &located {
+            Some(path) => path.display().to_string(),
+            None => format!(
+                "{} {}",
+                crate::ui::i18n::tr("安装：", "Install:"),
+                preset.install_hint()
+            ),
+        };
+        let action = if added {
+            h_flex()
+                .flex_shrink_0()
+                .pt(px(4.))
+                .child(ui::t(
+                    crate::ui::i18n::tr("✓ 已添加", "✓ Added"),
+                    10.5,
+                    theme::BRAND_600,
+                ))
+                .into_any_element()
+        } else {
+            preset_add_button(index, crate::ui::i18n::tr("添加", "Add"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.add_agent_from_preset(preset, window, cx)
+                }))
+                .into_any_element()
+        };
+        let glyph: String = preset
+            .name
+            .chars()
+            .find(|ch| !ch.is_whitespace())
+            .map(|ch| ch.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        grid = grid.child(
+            h_flex()
+                .w(px(248.))
+                .items_start()
+                .gap(px(9.))
+                .p(px(9.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(c(if added { theme::BRAND } else { theme::LINE }))
+                .bg(c(if added { theme::BRAND_50 } else { theme::SURFACE_SOFT }))
+                .child(ui::avatar(
+                    SharedString::from(glyph),
+                    30.,
+                    preset.hue,
+                    theme::SURFACE,
+                ))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(4.))
+                        .child(name_row)
+                        .child(ui::mono(
+                            format!("{} {}", preset.program, preset.args),
+                            10.5,
+                            theme::INK_2,
+                        ))
+                        .child(ui::t(foot, 10., theme::INK_4)),
+                )
+                .child(action),
+        );
+    }
+    ui::card()
+        .w_full()
+        .p(px(12.))
+        .mb(px(14.))
+        .child(
+            h_flex()
+                .w_full()
+                .gap(px(8.))
+                .items_center()
+                .child(ui::tb(
+                    crate::ui::i18n::tr("常用外部智能体", "Common external agents"),
+                    12.,
+                    theme::INK,
+                    ui::ui_semibold(),
+                ))
+                .child(ui::t(
+                    crate::ui::i18n::tr(
+                        "点「添加」把预填好参数的智能体加进列表，之后可按需微调",
+                        "Click Add to put a pre-filled agent into the list; tweak it afterwards",
+                    ),
+                    10.5,
+                    theme::INK_4,
+                )),
+        )
+        .child(grid)
         .into_any_element()
 }
 
@@ -230,6 +380,29 @@ fn agent_list(app: &App, cx: &mut Context<App>) -> AnyElement {
         list = list.child(row.on_click(cx.listener(move |this, _, window, cx| {
             this.select_agent_for_edit(id.as_deref(), window, cx);
         })));
+    }
+
+    // 还没有任何外部 CLI 档案时给一句引导（分组标题也在这儿补上，因为上面那一轮
+    // 循环里没有 CLI 档案就不会渲染这个分组）。
+    if !app
+        .prefs
+        .agents
+        .iter()
+        .any(|agent| agent.kind == AgentKind::Cli)
+    {
+        list = list
+            .child(div().px(px(8.)).pt(px(10.)).pb(px(5.)).child(ui::eyebrow(
+                crate::ui::i18n::tr("外部 CLI", "External CLI"),
+                theme::INK_4,
+            )))
+            .child(div().px(px(8.)).pb(px(10.)).child(ui::t(
+                crate::ui::i18n::tr(
+                    "还没有外部 CLI 智能体。从上面的预设点「添加」，或「＋ 新建智能体」自己填。",
+                    "No external CLI agent yet. Add one from the presets above, or fill in your own with ＋ New agent.",
+                ),
+                10.5,
+                theme::INK_4,
+            )));
     }
 
     div()
@@ -414,6 +587,20 @@ fn agent_editor(app: &mut App, cx: &mut Context<App>) -> AnyElement {
         );
 
     let mut body = v_flex().w_full().px(px(16.)).pb(px(12.));
+    if let Some(notice) = app.settings_agent_notice.clone() {
+        body = body.child(
+            h_flex()
+                .w_full()
+                .gap(px(8.))
+                .items_center()
+                .mt(px(10.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(c(theme::BRAND_50))
+                .child(ui::t(notice, 11.5, theme::BRAND_600)),
+        );
+    }
 
     // ---- 基础 ----
     body = body.child(ui::hline(theme::LINE_SOFT)).child(section(
@@ -741,7 +928,7 @@ fn model_sections(
 
     // ---- 技能 ----
     body = body.child(section(crate::ui::i18n::tr("技能", "Skills")));
-    let catalog = crate::skill::catalog(app.local_project_root().as_deref());
+    let catalog = crate::skill::catalog(app.skill_project_key().as_deref());
     let mut skill_chips = h_flex().gap(px(5.)).flex_wrap().items_center();
     if catalog.skills.is_empty() {
         skill_chips = skill_chips.child(ui::t(

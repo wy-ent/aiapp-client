@@ -1,7 +1,12 @@
-//! 语言服务的状态：当前语言对应的 server、就绪与否、已打开的文档与诊断。
+//! 语言服务的状态：每门 server 一份运行状态，加上整个工作区的注册表。
 //!
 //! 这里不碰 GPUI：拉起进程在后台线程里做（[`StartOutcome`] 送回 UI 线程），
 //! 什么时候该起、该停、什么时候把诊断画到编辑器上，都是 `app::lsp` 的事。
+//!
+//! 一个工作区里可以同时跑多个 server（Rust 的 rust-analyzer、TS 的
+//! typescript-language-server……），所以状态按 server 分开存（[`ServerRuntime`]），
+//! 注册表（[`LanguageService`]）只管：当前工作区、列表里哪几门被关掉了、日志、
+//! 以及编辑器上装载的 provider / 诊断（这两样只有一份，跟着当前文件走）。
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -12,18 +17,18 @@ use serde_json::{json, Value};
 
 use super::client::{LspClient, Reply};
 use super::install::InstallRun;
-use super::servers::ServerSpec;
+use super::servers::{ServerSpec, SERVERS};
 
 /// 状态栏日志留多少行。
 const MAX_LOG_LINES: usize = 120;
 
-/// 语言服务现在是什么状态：界面的圆点颜色与文案都按它来。
+/// 一门语言服务现在是什么状态：界面上的圆点颜色与文案都按它来。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LspPhase {
-    /// 开关被关掉了。
+    /// 没在跑，也不打算起：不在 IDE 模式、没绑定工作区，或者被「全部停止」按下了。
+    Stopped,
+    /// 用户在列表里把这门服务关掉了。
     Disabled,
-    /// 当前文件的语言没有可用的语言服务。
-    Unsupported,
     /// 有服务，但本机（或远端）没装它的二进制。
     NotInstalled,
     /// 正在起进程、等 `initialize` 回来。
@@ -32,6 +37,19 @@ pub(crate) enum LspPhase {
     Ready,
     /// 起不来，或者中途退出了，里面是一句话原因。
     Failed(String),
+}
+
+impl LspPhase {
+    /// 这门服务在跑（有进程，或者马上就有）。
+    pub(crate) fn is_live(&self) -> bool {
+        matches!(self, LspPhase::Starting | LspPhase::Ready)
+    }
+}
+
+/// 这一门服务现在该不该跑：设置里的开关开着，并且「开了自动启动」或者「用户这次
+/// 手动要求过它跑」。轻量模式不看这里——`lsp_refresh` 直接把工作区目标清掉。
+pub(crate) fn server_wanted(enabled: bool, auto_start: bool, manual: bool) -> bool {
+    enabled && (auto_start || manual)
 }
 
 /// 语言服务所在的工作区：本地目录，或远端主机上的目录。
@@ -43,7 +61,7 @@ pub(crate) struct ServiceRoot {
 }
 
 impl ServiceRoot {
-    /// 信息卡片上「位置」那一行。
+    /// 详情面板上「位置」那一行。
     pub(crate) fn display(&self) -> String {
         match &self.remote_host {
             Some(host) => format!("远程 · {host} · {}", self.dir.display()),
@@ -76,16 +94,11 @@ pub(crate) enum StartOutcome {
     Failed(String),
 }
 
-/// 工作区的语言服务状态。
-pub(crate) struct LanguageService {
+/// 一门 server 的运行状态（一个 server 一份，互不干扰）。
+pub(crate) struct ServerRuntime {
+    pub spec: &'static ServerSpec,
     pub phase: LspPhase,
-    /// 当前激活文件的语言（`ui::highlight::language_for_path` 的返回值）。
-    pub language: String,
-    /// 这门语言对应的服务规格（没有可用服务时为 `None`）。
-    pub server: Option<&'static ServerSpec>,
-    /// 服务所在的工作区；`None` = 还没绑定工作区。
-    pub root: Option<ServiceRoot>,
-    /// 当前激活文件的相对路径（文档同步与诊断都按它）。
+    /// 这门 server 正在跟的文档（它负责的语言的当前文件）：文档同步与诊断都按它。
     pub active_rel: Option<String>,
     /// 每个文档最近一次 `publishDiagnostics` 的结果：rel → 诊断。
     pub diagnostics: HashMap<String, Vec<lsp_types::Diagnostic>>,
@@ -93,14 +106,21 @@ pub(crate) struct LanguageService {
     pub install: Option<InstallRun>,
     /// server 进程的常驻内存（MB），每 2 秒刷一次。
     pub mem_mb: Option<u64>,
+    pub started_at: Option<Instant>,
     /// 文档有改动，等 ticker 合并后发 `didChange`。
     pub pending_sync: bool,
     /// 代数：停止 / 换目标后加一，旧的后台结果按它丢弃。
     pub generation: u64,
-    /// 编辑器上已装载的 provider 身份（文档 URI）。`None` = 没装载。
-    pub providers: Option<String>,
-    pub started_at: Option<Instant>,
-    pub log: VecDeque<String>,
+    /// 这个目标已经试过起服务：试过还不行就停在「未安装 / 失败」，不每帧重试。
+    /// 换工作区、开关重开、装上服务、手动重启时清掉。
+    pub tried: bool,
+    /// 这次 IDE 会话里用户手动要求它跑（关掉「进入 IDE 时自动启动语言服务」后点
+    /// 开关 / 「全部重启」/ 点「安装」时置上）。退出 IDE、换工作区、开关重开、
+    /// 「全部停止」时清掉。
+    pub manual: bool,
+    /// 第一次发现进程没了是什么时候。用来给 stderr 读线程留一点时间，把
+    /// 那句真正的报错（`Unknown binary …` 这类）读出来再定性。
+    pub exit_seen_at: Option<Instant>,
     client: Option<Arc<LspClient>>,
     init: Option<mpsc::Receiver<Reply>>,
     /// 已 `didOpen` 的文档版本号：rel → version。
@@ -109,44 +129,29 @@ pub(crate) struct LanguageService {
     start_rx: Option<mpsc::Receiver<StartOutcome>>,
     /// server 进程的内存占用，由监控线程写、ticker 读。
     mem: Arc<Mutex<Option<u64>>>,
-    /// 编辑器上一次画上去的诊断（按 rel 记）：没变就不必重画。
-    pub applied_diagnostics: Option<String>,
-    /// 这个目标已经试过起服务：试过还不行就停在「未安装 / 失败」，不每帧重试。
-    /// 换目标、开关重开、装上服务、手动重试时清掉。
-    pub tried: bool,
 }
 
-impl LanguageService {
-    pub(crate) fn new() -> Self {
+impl ServerRuntime {
+    fn new(spec: &'static ServerSpec) -> Self {
         Self {
-            phase: LspPhase::Unsupported,
-            language: String::new(),
-            server: None,
-            root: None,
+            spec,
+            phase: LspPhase::Stopped,
             active_rel: None,
             diagnostics: HashMap::new(),
             install: None,
             mem_mb: None,
+            started_at: None,
             pending_sync: false,
             generation: 0,
-            providers: None,
-            started_at: None,
-            log: VecDeque::new(),
+            tried: false,
+            manual: false,
+            exit_seen_at: None,
             client: None,
             init: None,
             docs: HashMap::new(),
             start_rx: None,
             mem: Arc::new(Mutex::new(None)),
-            applied_diagnostics: None,
-            tried: false,
         }
-    }
-
-    pub(crate) fn push_log(&mut self, line: impl Into<String>) {
-        if self.log.len() >= MAX_LOG_LINES {
-            self.log.pop_front();
-        }
-        self.log.push_back(line.into());
     }
 
     pub(crate) fn is_ready(&self) -> bool {
@@ -157,15 +162,18 @@ impl LanguageService {
         self.client.as_ref()
     }
 
-    /// 有没有后台状态需要 ticker 每 200ms 看一眼：启动中、就绪（收通知 + 同步文档），
-    /// 或者有安装 / 起进程在跑。
-    pub(crate) fn needs_tick(&self) -> bool {
-        matches!(self.phase, LspPhase::Starting | LspPhase::Ready)
-            || self.install.is_some()
-            || self.start_rx.is_some()
+    /// 有进程在（启动中或已就绪）。
+    pub(crate) fn has_process(&self) -> bool {
+        self.client.is_some() || self.start_rx.is_some() || self.install.is_some()
     }
 
-    /// 换目标（换文件语言 / 换工作区 / 关开关）：停掉现有进程，状态由调用方重设。
+    /// 有没有后台状态需要 ticker 每 160ms 看一眼：启动中、就绪（收通知 + 同步文档），
+    /// 或者有安装 / 起进程在跑。
+    pub(crate) fn needs_tick(&self) -> bool {
+        self.phase.is_live() || self.install.is_some() || self.start_rx.is_some()
+    }
+
+    /// 停掉这门服务：杀进程、清文档与诊断，状态由调用方重设。
     pub(crate) fn stop(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if let Some(client) = self.client.take() {
@@ -175,18 +183,26 @@ impl LanguageService {
         self.start_rx = None;
         self.docs.clear();
         self.diagnostics.clear();
-        self.providers = None;
+        self.active_rel = None;
         self.pending_sync = false;
         self.mem_mb = None;
-        self.applied_diagnostics = None;
         self.started_at = None;
+        self.exit_seen_at = None;
         *self.mem.lock().unwrap_or_else(|err| err.into_inner()) = None;
+    }
+
+    /// 换工作区 / 退出 IDE：停掉，并把「试过了」也清掉（下次进 IDE 还会再起）。
+    pub(crate) fn reset(&mut self) {
+        self.stop();
+        self.tried = false;
+        self.manual = false;
     }
 
     /// 装好之后接上 service：`initialize` 回执留到 ticker 里取。
     pub(crate) fn adopt(&mut self, client: Arc<LspClient>, init: mpsc::Receiver<Reply>) {
         self.init = Some(init);
         self.started_at = Some(Instant::now());
+        self.exit_seen_at = None;
         self.spawn_mem_monitor(client.clone());
         self.client = Some(client);
     }
@@ -318,6 +334,76 @@ impl LanguageService {
     }
 }
 
+/// 工作区级的语言服务注册表：当前工作区、每门 server 的运行状态、日志，以及
+/// 编辑器上那一份 provider / 诊断。
+pub(crate) struct LanguageService {
+    /// 服务所在的工作区；`None` = 不在 IDE 模式 / 还没绑定工作区（不跑任何服务）。
+    pub root: Option<ServiceRoot>,
+    /// 每门 server 的运行状态，顺序与 [`SERVERS`] 一致（详情面板就按这个顺序列）。
+    pub servers: Vec<ServerRuntime>,
+    /// 日志（所有 server 共用一条时间线）。
+    pub log: VecDeque<String>,
+    /// 编辑器上已装载的 provider 身份：`(server id, 文档 URI)`。`None` = 没装载。
+    pub providers: Option<(String, String)>,
+    /// 编辑器上一次画上去的诊断（按 rel 记）：没变就不必重画。
+    pub applied_diagnostics: Option<String>,
+}
+
+impl LanguageService {
+    pub(crate) fn new() -> Self {
+        Self {
+            root: None,
+            servers: SERVERS.iter().map(ServerRuntime::new).collect(),
+            log: VecDeque::new(),
+            providers: None,
+            applied_diagnostics: None,
+        }
+    }
+
+    pub(crate) fn push_log(&mut self, line: impl Into<String>) {
+        if self.log.len() >= MAX_LOG_LINES {
+            self.log.pop_front();
+        }
+        self.log.push_back(line.into());
+    }
+
+    /// 按 server id 找它的运行状态。
+    pub(crate) fn server(&self, id: &str) -> Option<&ServerRuntime> {
+        self.servers.iter().find(|runtime| runtime.spec.id == id)
+    }
+
+    pub(crate) fn server_mut(&mut self, id: &str) -> Option<&mut ServerRuntime> {
+        self.servers
+            .iter_mut()
+            .find(|runtime| runtime.spec.id == id)
+    }
+
+    /// 有任意一门在跑（或者马上就有 / 正在装）。
+    pub(crate) fn needs_tick(&self) -> bool {
+        self.servers.iter().any(ServerRuntime::needs_tick)
+    }
+
+    /// 正在跑的一键安装（同一时刻只摆一张安装卡片：取第一门在装的）。
+    pub(crate) fn installing(&self) -> Option<&ServerRuntime> {
+        self.servers
+            .iter()
+            .find(|runtime| runtime.install.is_some())
+    }
+
+    /// 停掉全部服务：杀进程、清文档与诊断，状态回到「已停止」（开关不动）。
+    ///
+    /// 编辑器上那份 provider / 诊断不在这儿卸：先卸还是先停，由 `app::lsp` 决定
+    /// （卸的时候要先看到 `providers` / `applied_diagnostics` 是不是 `Some`）。
+    pub(crate) fn stop_all(&mut self) {
+        for runtime in &mut self.servers {
+            runtime.stop();
+            if !matches!(runtime.phase, LspPhase::Disabled) {
+                runtime.phase = LspPhase::Stopped;
+            }
+        }
+    }
+}
+
 /// `ps -o rss= -p <pid>`：进程常驻内存（KB）。拿不到就返回 `None`。
 #[cfg(unix)]
 fn process_rss_kb(pid: u32) -> Option<u64> {
@@ -414,6 +500,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn server_wanted_follows_switch_auto_start_and_manual() {
+        // 默认：开关开着 + 自动启动开着 → 自动起（不用手动要求）。
+        assert!(server_wanted(true, true, false));
+        // 关掉「进入 IDE 时自动启动」：没手动要求就不起，手动要求过才起。
+        assert!(!server_wanted(true, false, false));
+        assert!(server_wanted(true, false, true));
+        // 设置里的开关关掉：自动启动开着也不起（手动要求也不管）。
+        assert!(!server_wanted(false, true, true));
+    }
+
+    #[test]
     fn uri_round_trip_keeps_spaces_and_cjk() {
         let path = PathBuf::from("/Users/peng/我的 项目/src/main.js");
         let uri = file_uri(&path);
@@ -439,15 +536,40 @@ mod tests {
     }
 
     #[test]
+    fn registry_lists_every_server_and_starts_stopped() {
+        let service = LanguageService::new();
+        assert_eq!(service.servers.len(), SERVERS.len());
+        assert!(service.servers.iter().all(|runtime| runtime.phase == LspPhase::Stopped));
+        // 详情面板按 id 找得到每一门
+        for spec in SERVERS {
+            assert!(service.server(spec.id).is_some(), "{}", spec.id);
+        }
+        assert!(!service.needs_tick());
+    }
+
+    #[test]
     fn stop_clears_documents_and_diagnostics() {
         let mut service = LanguageService::new();
-        service.diagnostics.insert("a.js".into(), Vec::new());
-        service.providers = Some("file:///a.js".into());
-        let before = service.generation;
-        service.stop();
-        assert!(service.diagnostics.is_empty());
-        assert!(service.providers.is_none());
-        assert_eq!(service.generation, before + 1);
+        let runtime = service.server_mut("rust-analyzer").expect("rust server");
+        runtime.diagnostics.insert("a.rs".into(), Vec::new());
+        runtime.active_rel = Some("a.rs".into());
+        runtime.phase = LspPhase::Ready;
+        let before = runtime.generation;
+        service.stop_all();
+        let runtime = service.server("rust-analyzer").expect("rust server");
+        assert!(runtime.diagnostics.is_empty());
+        assert!(runtime.active_rel.is_none());
+        assert_eq!(runtime.phase, LspPhase::Stopped);
+        assert_eq!(runtime.generation, before + 1);
+    }
+
+    #[test]
+    fn stop_keeps_a_disabled_server_disabled() {
+        let mut service = LanguageService::new();
+        let runtime = service.server_mut("gopls").expect("go server");
+        runtime.phase = LspPhase::Disabled;
+        service.stop_all();
+        assert_eq!(service.server("gopls").expect("go server").phase, LspPhase::Disabled);
     }
 
     #[test]

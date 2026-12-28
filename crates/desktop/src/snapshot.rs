@@ -70,8 +70,11 @@ pub fn run() {
     let launch = LaunchOptions {
         show_mode_select: scenario == "mode-select",
         forced_mode: Some(mode),
-        workspace: None,
+        // `AIAPP_SNAPSHOT_WORKSPACE` 可以指定截图用的工作目录（例如一个多仓库的临时
+        // 目录），不指定就用默认的示例工作区。
+        workspace: std::env::var_os("AIAPP_SNAPSHOT_WORKSPACE").map(std::path::PathBuf::from),
         load_credentials: false,
+        open_paths: Vec::new(),
     };
 
     let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
@@ -174,6 +177,15 @@ pub fn run() {
                     state.activity = Activity::Chat;
                     state.right_dock = Some(RightDockTab::Git);
                     state.refresh_git_sync(window, cx);
+                    cx.notify();
+                }
+                // 右侧面板「Git」页签：提交框右侧的「▼」下拉展开（拉取 / 推送 / 常用）。
+                "chat-git-dock-menu" => {
+                    state.dev_tab = DevTab::Workbench;
+                    state.activity = Activity::Chat;
+                    state.right_dock = Some(RightDockTab::Git);
+                    state.refresh_git_sync(window, cx);
+                    state.git_menu_open = Some(state.git_repo_key());
                     cx.notify();
                 }
                 // 右侧面板「Git」页签停在某个文件的差异视图上（「更改」回列表）。
@@ -346,15 +358,15 @@ pub fn run() {
                                 &[command.to_string()],
                             );
                             let mut reply = AiMessage::ai("");
+                            // 自动编辑模式的高危确认：带范围的操作栏
+                            // （允许一次 / 始终允许 ▾ / 拒绝 ▾）。
                             reply.set_pending_confirmation(
                                 crate::chat::RequirementConfirmation::permission(
                                     question,
-                                    vec![
-                                        crate::ui::i18n::tr("允许执行", "Run").to_string(),
-                                        crate::ui::i18n::tr("拒绝执行", "Deny").to_string(),
-                                    ],
+                                    Vec::new(),
                                 )
-                                .with_highlights(highlights),
+                                .with_highlights(highlights)
+                                .with_scoped_choices(),
                             );
                             conv.messages.push(reply);
                         }
@@ -411,7 +423,7 @@ pub fn run() {
                         state.chat_responding.insert(conv_id.clone());
                         state
                             .chat_status
-                            .insert(conv_id.clone(), "正在调用模型（第 2 轮）…".to_string());
+                            .insert(conv_id.clone(), "正在调用模型（第 2 轮 · deepseek-chat）…".to_string());
                         state.chat_live.insert(
                             conv_id.clone(),
                             crate::app::LiveView {

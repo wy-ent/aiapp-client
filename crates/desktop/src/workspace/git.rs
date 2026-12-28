@@ -236,11 +236,13 @@ pub fn resolve_repo(root: &Path) -> PathBuf {
         .unwrap_or_else(|| root.to_path_buf())
 }
 
-pub fn run_git_raw(root: &Path, args: &[&str]) -> Result<String, String> {
-    let repo = resolve_repo(root);
+/// Run git **inside `repo`**: no [`resolve_repo`] lookup, so the multi-repository
+/// list can ask every repository for its own status without touching the
+/// globally remembered selection.
+pub fn run_git_at(repo: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .arg("-C")
-        .arg(&repo)
+        .arg(repo)
         // Without this, `core.quotepath` (default true) prints every non-ASCII
         // path as C-style octal escapes wrapped in quotes, e.g.
         // `"src/\351\241\265\351\235\242.vue"`, which then shows up verbatim in
@@ -258,6 +260,10 @@ pub fn run_git_raw(root: &Path, args: &[&str]) -> Result<String, String> {
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         Err(if stderr.is_empty() { stdout } else { stderr })
     }
+}
+
+pub fn run_git_raw(root: &Path, args: &[&str]) -> Result<String, String> {
+    run_git_at(&resolve_repo(root), args)
 }
 
 pub fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
@@ -503,7 +509,13 @@ pub fn status(root: &Path) -> GitStatus {
             ..Default::default()
         };
     }
-    match run_git(root, &["status", "--porcelain=v1", "-b"]) {
+    status_at(&resolve_repo(root))
+}
+
+/// [`status`] of one explicit repository directory (used by the multi-repository
+/// list, which asks every repository for its own status).
+pub fn status_at(repo: &Path) -> GitStatus {
+    match run_git_at(repo, &["status", "--porcelain=v1", "-b"]) {
         Ok(text) => parse_status_output(&text),
         Err(err) => GitStatus {
             error: Some(err),
@@ -716,6 +728,75 @@ pub fn unstage_all(root: &Path) -> Result<(), String> {
     }
 }
 
+/// 撤销整份工作区的改动：工作区内容与索引一起回到上一次提交（`HEAD`）。
+///
+/// 不能只跑 `git checkout -- .` —— 索引里可能已经暂存着刚生成的内容（AI 改完自动
+/// 暂存），那条命令会拿索引覆盖工作区，等于什么也没撤销。空仓库（还没有提交）时
+/// 退回 `git checkout -- .`。
+pub fn checkout_all(root: &Path) -> Result<String, String> {
+    if has_head(root) {
+        run_git_raw(root, &["checkout", "HEAD", "--", "."])
+    } else {
+        run_git_raw(root, &["checkout", "--", "."])
+    }
+}
+
+/// `files`（**工作区相对**路径）里属于 `rel` 这个仓库（工作区相对路径，"" = 工作区
+/// 根就是仓库）的那些，去掉仓库前缀后得到的**仓库相对**路径；不属于这个仓库的丢掉。
+///
+/// 多仓库工作区里文件按路径前缀归仓库 —— 本地（[`stage_workspace_files`]）与远程
+/// （`workspace::target` 里的远程暂存）共用这一套换算，两边不会各写一份。
+pub fn repo_rel_files(rel: &str, files: &[String]) -> Vec<String> {
+    let prefix = if rel.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", rel.trim_end_matches('/'))
+    };
+    files
+        .iter()
+        .filter_map(|file| {
+            let file = file.trim_start_matches("./");
+            if prefix.is_empty() {
+                Some(file.to_string())
+            } else {
+                file.strip_prefix(&prefix).map(|rel| rel.to_string())
+            }
+        })
+        .filter(|rel| !rel.is_empty())
+        .collect()
+}
+
+/// 把 `files`（**工作区相对**路径）按所属仓库分组后 `git add`，返回交给 git 的文件数。
+///
+/// AI 改完文件后调用（见 `app::turn::spawn_end_turn_bookkeeping`）：这样改动能直接
+/// 出现在 Git 面板的「暂存的更改」里，点提交就行，不用先手动暂存。多仓库工作区里
+/// 每个文件归到路径前缀匹配的那个仓库；不属于任何仓库的路径跳过（工作区里可能有
+/// 仓库外的文件）。整批被 git 拒绝时（多半是其中某个文件被 `.gitignore` 排除，或
+/// 已经是被忽略的未跟踪文件）退回逐个暂存，单个失败不影响其余。
+pub fn stage_workspace_files(root: &Path, files: &[String]) -> usize {
+    if files.is_empty() {
+        return 0;
+    }
+    let mut staged = 0;
+    for repo in discover_repos(root) {
+        let rels = repo_rel_files(&repo.rel, files);
+        if rels.is_empty() {
+            continue;
+        }
+        match stage(&repo.path, &rels) {
+            Ok(()) => staged += rels.len(),
+            Err(_) => {
+                for rel in &rels {
+                    if stage(&repo.path, std::slice::from_ref(rel)).is_ok() {
+                        staged += 1;
+                    }
+                }
+            }
+        }
+    }
+    staged
+}
+
 /// What adding a path to `.gitignore` actually changed, so the Git panel can
 /// report it instead of a generic "done".
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -885,6 +966,11 @@ pub fn push(root: &Path) -> Result<String, String> {
 
 pub fn pull_rebase(root: &Path) -> Result<String, String> {
     run_git(root, &["pull", "--rebase"])
+}
+
+/// `git pull --no-rebase`：与 [`pull_rebase`] 相对，关掉「推送前变基」时「同步」用它。
+pub fn pull_merge(root: &Path) -> Result<String, String> {
+    run_git(root, &["pull", "--no-rebase"])
 }
 
 /// Commit and optionally pull --rebase then push.
@@ -1440,6 +1526,56 @@ mod tests {
     }
 
     #[test]
+    fn status_at_reads_each_repository_on_its_own() {
+        let root = temp_dir("status-at");
+        let init = |repo: &Path, file: &str, dirty: bool| -> bool {
+            let run = |args: &[&str]| {
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repo)
+                    .args(args)
+                    .output()
+            };
+            if run(&["init", "-q"]).is_err() {
+                return false;
+            }
+            let _ = run(&["config", "user.email", "t@example.com"]);
+            let _ = run(&["config", "user.name", "t"]);
+            std::fs::write(repo.join(file), "v1\n").unwrap();
+            let _ = run(&["add", "-A"]);
+            let _ = run(&["commit", "-q", "-m", "init"]);
+            if dirty {
+                std::fs::write(repo.join(file), "v2\n").unwrap();
+            }
+            true
+        };
+        let alpha = root.join("alpha");
+        let beta = root.join("beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        if !init(&alpha, "a.txt", true) || !init(&beta, "b.txt", false) {
+            // 没有 git 的环境：不把测试判失败。
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        set_active_repo(None);
+
+        // 两个仓库各自的状态互不干扰：alpha 有 1 个改动，beta 是干净的。
+        let alpha_status = status_at(&alpha);
+        let beta_status = status_at(&beta);
+        assert_eq!(alpha_status.changed_count(), 1);
+        assert_eq!(alpha_status.unstaged[0].path, "a.txt");
+        assert_eq!(beta_status.changed_count(), 0);
+
+        // `status_at` 不看全局选中的仓库：选中 alpha 时问 beta，答案仍是 beta 的。
+        set_active_repo(Some(alpha.as_path()));
+        assert_eq!(status_at(&beta).changed_count(), 0);
+        assert_eq!(status_at(&alpha).changed_count(), 1);
+        set_active_repo(None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn repo_root_itself_is_a_single_repository() {
         let root = temp_dir("self-repo");
         std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -1776,6 +1912,102 @@ mod tests {
         assert!(!hash.trim().is_empty());
         let clean = status(&root);
         assert_eq!(clean.changed_count(), 0, "{:?}", clean.error);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repo_rel_files_maps_workspace_paths_into_one_repository() {
+        // 工作区根就是仓库：路径原样保留（只去掉误带的 `./`）。
+        let files: Vec<String> = ["src/a.txt", "./README.md"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(repo_rel_files("", &files), vec!["src/a.txt", "README.md"]);
+
+        // 子目录仓库：去掉仓库前缀；别的仓库 / 仓库外的路径不归它。
+        let files: Vec<String> = ["app/src/a.txt", "app/b.txt", "app/../x", "lib/c.txt", "docs/d.md"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(repo_rel_files("app", &files), vec!["src/a.txt", "b.txt", "../x"]);
+        assert_eq!(repo_rel_files("lib", &files), vec!["c.txt"]);
+        // 前缀相似但不是同一个目录（`app2/` 不属于 `app`）。
+        let files: Vec<String> = ["app2/a.txt"].iter().map(|s| s.to_string()).collect();
+        assert!(repo_rel_files("app", &files).is_empty());
+    }
+
+    #[test]
+    fn stage_workspace_files_stages_only_the_given_files() {
+        // AI 改完文件后按对话记录逐个 `git add`：只有记录里的文件进暂存区，
+        // 工作区里别的改动保持未暂存。
+        let root = temp_dir("stagefiles");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+        };
+        if git(&["init", "-q"]).is_err() {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.txt"), "one\n").unwrap();
+        std::fs::write(root.join("src/b.txt"), "one\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        set_active_repo(None);
+
+        std::fs::write(root.join("src/a.txt"), "two\n").unwrap();
+        std::fs::write(root.join("src/b.txt"), "two\n").unwrap();
+        // 仓库外的路径不参与暂存，也不影响同批里的其它文件。
+        let staged = stage_workspace_files(
+            &root,
+            &["src/a.txt".to_string(), "outside/x.txt".to_string()],
+        );
+        assert_eq!(staged, 1);
+        let after = status(&root);
+        let staged: Vec<&str> = after.staged.iter().map(|f| f.path.as_str()).collect();
+        let unstaged: Vec<&str> = after.unstaged.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(staged, vec!["src/a.txt"], "{:?}", after.error);
+        assert_eq!(unstaged, vec!["src/b.txt"], "{:?}", after.error);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkout_all_also_resets_already_staged_changes() {
+        // AI 改完自动暂存之后，索引里存着新内容：撤销必须连索引一起回到 HEAD，
+        // 只 `git checkout -- .` 会拿索引覆盖工作区，等于没撤销。
+        let root = temp_dir("checkoutall");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+        };
+        if git(&["init", "-q"]).is_err() {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        set_active_repo(None);
+
+        std::fs::write(root.join("a.txt"), "two\n").unwrap();
+        stage_all(&root).unwrap();
+        assert_eq!(status(&root).staged.len(), 1);
+
+        checkout_all(&root).unwrap();
+        let after = status(&root);
+        assert_eq!(after.changed_count(), 0, "{:?}", after.error);
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 

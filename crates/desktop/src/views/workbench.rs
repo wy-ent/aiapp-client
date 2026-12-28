@@ -109,6 +109,8 @@ pub fn tree_body(
 ) -> AnyElement {
     let is_remote = app.ws.remote.is_some();
     let tree_error = app.ws.tree_error.clone();
+    // 树被条目 / 深度上限砍过：树底补一句说明，不然「有的文件不显示」全无交代。
+    let tree_truncated = app.ws.tree_truncated;
     let active_rel = app
         .ws
         .tabs
@@ -143,18 +145,22 @@ pub fn tree_body(
 
     if let Some(err) = &tree_error {
         // A failed listing (e.g. SSH error) must not look like an empty folder.
-        tree = tree.child(div().px(px(12.)).py(px(6.)).child(
-            crate::chat::live::copyable_text(
-                "workbench-tree-error-copy",
-                err.clone(),
-                11.,
-                theme::RED_INK,
-                cx,
-            ),
-        ));
+        tree = tree.child(
+            div()
+                .flex_shrink_0()
+                .px(px(12.))
+                .py(px(6.))
+                .child(crate::chat::live::copyable_text(
+                    "workbench-tree-error-copy",
+                    err.clone(),
+                    11.,
+                    theme::RED_INK,
+                    cx,
+                )),
+        );
     } else if rows.is_empty() {
         tree = tree.child(
-            div().px(px(12.)).py(px(6.)).child(ui::t(
+            div().flex_shrink_0().px(px(12.)).py(px(6.)).child(ui::t(
                 if is_remote {
                     crate::ui::i18n::tr(
                         "远程目录为空（.git / node_modules / target 等已隐藏）",
@@ -191,6 +197,10 @@ pub fn tree_body(
         let mut row = ui::h_flex()
             .id(("tree-row", index))
             .h(px(26.))
+            // 滚动容器里的行必须 flex_shrink_0：GPUI 默认 flex_shrink = 1，
+            // 一旦行数超过面板高度，行会被压扁成几像素（展开目录后「文件都看不见」
+            // 就是这个），而不是让容器滚起来。gpui 自己的滚动例子也是这么写的。
+            .flex_shrink_0()
             .w_full()
             .pl(px(10. + 14. * depth as f32))
             .pr(px(8.))
@@ -264,6 +274,24 @@ pub fn tree_body(
             .into_any_element()
         };
         tree = tree.child(row);
+    }
+
+    if tree_truncated && tree_error.is_none() {
+        tree = tree.child(
+            div()
+                .flex_shrink_0()
+                .px(px(12.))
+                .py(px(6.))
+                .child(ui::t(
+                    crate::trf!(
+                        "已达上限，只列出前 {} 项 —— 收起一些文件夹再看",
+                        "Reached the limit: only the first {} entries are listed — collapse some folders",
+                        crate::workspace::TREE_ENTRY_LIMIT
+                    ),
+                    10.5,
+                    theme::AMBER_INK,
+                )),
+        );
     }
     tree.into_any_element()
 }

@@ -633,6 +633,9 @@ pub(crate) struct WorkspaceState {
     pub folder_name: String,
     pub expanded: HashSet<String>,
     pub tree: Vec<TreeNode>,
+    /// 文件树被条目上限 / 深度上限砍过（见 `workspace::TreeScan`）：树底给一行说明，
+    /// 别让「有的文件不显示」变成一个无声的谜。
+    pub tree_truncated: bool,
     /// Last explorer listing error (remote hosts): shown instead of pretending
     /// the directory is empty.
     pub tree_error: Option<String>,

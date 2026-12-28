@@ -2227,3 +2227,94 @@ fn cli_usage_records_totals_and_the_per_request_context_size() {
     assert!(quiet.last_usage.is_zero());
     assert_eq!(quiet.model_calls, 0);
 }
+
+/// 外部 CLI（codex 的 `exec --json`）的过程和内置模型一样排在时间线上：思考进思考
+/// 面板、命令进工具卡片（跑完换成带输出的那张）、回复进正文，不是统统收进一张
+/// 「外部 CLI」卡片里。
+#[test]
+fn cli_timeline_renders_like_the_model_loop() {
+    use super::{apply_live_progress, LiveTurn};
+    use crate::agent::Progress;
+    use crate::chat::{ToolKind, ToolTrace};
+
+    let mut turn = LiveTurn::default();
+    // 第 1 轮：思考。
+    apply_live_progress(
+        &mut turn,
+        &Progress::CallingModel {
+            round: 1,
+            model: "gpt-5.4".into(),
+        },
+    );
+    apply_live_progress(
+        &mut turn,
+        &Progress::ReasoningDelta {
+            text: "先看一眼目录".into(),
+        },
+    );
+    // 第 2 轮：命令先亮出占位卡片，跑完换成带输出与退出码的那张。
+    apply_live_progress(
+        &mut turn,
+        &Progress::CallingModel {
+            round: 2,
+            model: "gpt-5.4".into(),
+        },
+    );
+    apply_live_progress(
+        &mut turn,
+        &Progress::RunningTool {
+            name: "run_command".into(),
+            detail: "ls -1 src".into(),
+            category: None,
+        },
+    );
+    assert!(turn.status.contains("ls -1 src"));
+    apply_live_progress(
+        &mut turn,
+        &Progress::ToolDone {
+            trace: ToolTrace::new("run_command", "ls -1 src")
+                .with_kind(ToolKind::Command)
+                .with_target("ls -1 src")
+                .with_preview("a.rs\n"),
+        },
+    );
+    // 第 3 轮：正文（最后一条 agent_message）流进回复正文。
+    apply_live_progress(
+        &mut turn,
+        &Progress::CallingModel {
+            round: 3,
+            model: "gpt-5.4".into(),
+        },
+    );
+    apply_live_progress(
+        &mut turn,
+        &Progress::ContentDelta {
+            text: "第一个文件是 a.rs".into(),
+        },
+    );
+
+    // 前两轮已经收尾：第 1 轮是思考，第 2 轮是那张命令卡片（占位卡片被换掉了，不是两张）。
+    assert_eq!(turn.output.rounds.len(), 2);
+    assert_eq!(turn.output.rounds[0].reasoning, "先看一眼目录");
+    assert!(turn.output.rounds[0].tools.is_empty());
+    assert_eq!(turn.output.rounds[1].tools.len(), 1);
+    let trace = &turn.output.rounds[1].tools[0];
+    assert_eq!(trace.kind, ToolKind::Command);
+    assert!(trace.preview.contains("a.rs"));
+    // 正文还在这一轮里流：和内置模型一样最后落成这条回复的正文。
+    assert_eq!(turn.output.current_content, "第一个文件是 a.rs");
+    assert!(turn.output.current_reasoning.is_empty());
+    assert!(turn.output.current_traces.is_empty());
+    // 没有「外部 CLI」那张总卡片。
+    assert!(turn
+        .output
+        .rounds
+        .iter()
+        .flat_map(|round| round.tools.iter())
+        .all(|trace| trace.name != "外部 CLI"));
+
+    let rounds = super::unwrap_live(turn.output).into_rounds();
+    assert_eq!(rounds.len(), 2);
+    assert_eq!(rounds[0].reasoning, "先看一眼目录");
+    assert_eq!(rounds[1].tools.len(), 1);
+}

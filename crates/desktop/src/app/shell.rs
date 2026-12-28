@@ -592,7 +592,7 @@ impl App {
         let statuses = WorkspaceTarget::local(&root).tree_status_map(&status);
         let mut expanded = HashSet::new();
         expanded.insert("src".to_string());
-        let tree = workspace::scan_tree(&root, &expanded, &statuses);
+        let scan = workspace::scan_tree(&root, &expanded, &statuses);
 
         let now = chat::now_ms();
         // 被删掉的项目不建回来：`None` 表示这个工作目录暂时没有项目条目。
@@ -635,7 +635,8 @@ impl App {
             root: root.clone(),
             remote: None,
             expanded,
-            tree,
+            tree: scan.nodes,
+            tree_truncated: scan.truncated,
             tree_error: None,
             statuses,
             tabs: Vec::new(),

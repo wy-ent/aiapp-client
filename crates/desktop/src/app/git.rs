@@ -216,11 +216,48 @@ pub(crate) fn default_ai_commit_message(status: &GitStatus) -> String {
     }
 }
 
-pub(crate) fn suggest_commit_message(status: &GitStatus) -> String {
-    if status.changed_count() == 0 {
-        return String::new();
+/// 「AI 生成」提交信息时送给模型的差异文本总量上限（字符）。
+pub(crate) const COMMIT_DIFF_BUDGET: usize = 4000;
+
+/// 送给模型看的改动摘要：「AI 生成」提交信息时用（[`crate::agent::generate_commit_message`]）。
+///
+/// 内容 = 当前分支 + 改动文件列表（已暂存 / 未暂存分开标）+ 每个文件的差异文本，总
+/// 量截断在 [`COMMIT_DIFF_BUDGET`] 个字符以内 —— 大改动全塞给模型只会白花钱。每个
+/// 差异都要起一次 `git diff`，所以这个函数必须在后台线程调用（`regenerate_commit_message`
+/// 就是这么做的）。
+pub(crate) fn commit_message_context(target: &WorkspaceTarget, status: &GitStatus) -> String {
+    let mut out = String::new();
+    if let Some(branch) = &status.branch {
+        out.push_str(&crate::trf!("当前分支：{branch}\n", "Branch: {branch}\n"));
     }
-    default_ai_commit_message(status)
+    out.push_str(&crate::ui::i18n::tr("改动文件：\n", "Changed files:\n"));
+    let mut files: Vec<(&str, bool)> = Vec::new();
+    for file in &status.staged {
+        let path = file.path.as_str();
+        out.push_str(&crate::trf!("  {path}（已暂存）\n", "  {path} (staged)\n"));
+        files.push((path, true));
+    }
+    for file in &status.unstaged {
+        let path = file.path.as_str();
+        out.push_str(&crate::trf!("  {path}（未暂存）\n", "  {path} (unstaged)\n"));
+        files.push((path, false));
+    }
+    let mut budget = COMMIT_DIFF_BUDGET;
+    for (path, staged) in files {
+        if budget == 0 {
+            break;
+        }
+        let Ok(diff) = target.git_diff(path, staged) else {
+            continue;
+        };
+        let excerpt: String = diff.chars().take(budget).collect();
+        budget = budget.saturating_sub(excerpt.chars().count());
+        out.push_str(&excerpt);
+        if !excerpt.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// Result banner text of "add to .gitignore", spelling out what git actually
@@ -251,6 +288,117 @@ pub(crate) fn ignore_result_message(path: &str, outcome: &git::IgnoreOutcome) ->
 }
 
 impl App {
+    /// Git 面板里当前仓库的 key：仓库相对工作区根的前缀（根目录就是仓库时是空串）。
+    pub(crate) fn git_repo_key(&self) -> String {
+        self.ws.target().repo_prefix()
+    }
+
+    /// 当前仓库（提交框动作作用的那一个）的提交框状态。
+    pub(crate) fn active_ui(&self) -> Option<&crate::app::state::RepoUi> {
+        let key = self.git_repo_key();
+        self.git.repo_ui.get(&key)
+    }
+
+    pub(crate) fn active_ui_mut(&mut self) -> Option<&mut crate::app::state::RepoUi> {
+        let key = self.git_repo_key();
+        self.git.repo_ui.get_mut(&key)
+    }
+
+    /// 当前仓库提交信息框里的文字（`cx` 用来读输入框实体）。
+    pub(crate) fn repo_message_text(&self, cx: &gpui_kit::App) -> String {
+        let key = self.git_repo_key();
+        self.git
+            .repo_ui
+            .get(&key)
+            .map(|ui| ui.message.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// 把某个仓库的提交信息写进它的输入框，并记下是不是 AI 生成的建议。
+    pub(crate) fn set_repo_message(
+        &mut self,
+        rel: &str,
+        text: String,
+        ai: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ui = self.ensure_repo_ui(rel, window, cx);
+        ui.message_ai = ai;
+        ui.message
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+    }
+
+    /// 取（必要时创建）某个仓库的提交框状态。新建的提交框是空的：提交信息只在
+    /// 用户主动点「AI 生成」时填（`regenerate_commit_message`），面板不自动生成。
+    pub(crate) fn ensure_repo_ui(
+        &mut self,
+        rel: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> &mut crate::app::state::RepoUi {
+        if !self.git.repo_ui.contains_key(rel) {
+            let message = cx.new(|cx| gpui_kit::component::input::TextareaState::new(window, cx));
+            self.git.repo_ui.insert(
+                rel.to_string(),
+                crate::app::state::RepoUi {
+                    message,
+                    message_ai: false,
+                    message_pending: false,
+                    auto_stage: true,
+                    collapsed: None,
+                    result: None,
+                    secret_blocked: None,
+                },
+            );
+        }
+        self.git.repo_ui.get_mut(rel).expect("just inserted")
+    }
+
+    /// 刷新之后同步每个仓库的提交框状态：新出现的仓库补一份空的提交框，已经有的
+    /// 不动（正在打的字、已生成的信息、折叠与结果都留着）。
+    pub(crate) fn sync_repo_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rels: Vec<String> = self.git.repos.iter().map(|repo| repo.rel.clone()).collect();
+        for rel in rels {
+            self.ensure_repo_ui(&rel, window, cx);
+        }
+    }
+
+    /// 把当前仓库切成 `rel` 对应的仓库：之后的提交 / 暂存 / 差异都作用在它上面。
+    ///
+    /// 仓库列表里每一块都有自己的操作界面，点击其中的动作前先切过来，动作本身
+    /// 就不用知道自己在哪个仓库里。
+    pub(crate) fn git_focus_repo(&mut self, rel: &str) {
+        if self.git_repo_key() == rel {
+            return;
+        }
+        let target = self.ws.target();
+        let Some(entry) = target.discover_repos().into_iter().find(|entry| entry.rel == rel) else {
+            return;
+        };
+        target.set_active_repo(Some(entry.path.as_path()));
+    }
+
+    /// 记下当前仓库最近一次动作的结果（成功 / 失败）。
+    pub(crate) fn set_git_result(&mut self, result: Option<Result<String, String>>) {
+        if let Some(ui) = self.active_ui_mut() {
+            ui.result = result;
+        }
+    }
+
+    /// 记下当前仓库那次被敏感信息检查拦下的提交（`push` 是当时的推送标记）。
+    pub(crate) fn set_git_secret_blocked(&mut self, push: Option<bool>) {
+        if let Some(ui) = self.active_ui_mut() {
+            ui.secret_blocked = push;
+        }
+    }
+
+    /// 清空当前仓库的提交信息输入框。
+    pub(crate) fn clear_repo_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.git_repo_key();
+        self.set_repo_message(&key, String::new(), false, window, cx);
+    }
+
     pub(crate) fn refresh_diff(&mut self) {
         // 差异重算了：预览「更改」视图缓存的对话差异跟着作废，下次渲染时重算
         // —— 这条对话可能刚又写了这个文件（别的对话 / 手改则不会进「更改」）。
@@ -392,6 +540,16 @@ impl App {
                 if let Some(checkpoint) = crate::workspace::checkpoint::latest_for(root, &conversation_id) {
                     match crate::workspace::checkpoint::rollback(root, &checkpoint.id) {
                         Ok(count) => {
+                            // 这些文件可能已经被自动暂存（prefs.auto_stage_ai）：回滚只改
+                            // 磁盘内容，索引里还是 AI 写的那一份，不跟着同步的话面板会一直
+                            // 把它们显示成「已暂存」。按恢复后的内容重新暂存一次，索引就
+                            // 与工作区一致了（内容回到 HEAD 的文件也会从改动列表里消失）。
+                            let restored: Vec<String> = checkpoint
+                                .files
+                                .iter()
+                                .map(|file| file.rel.clone())
+                                .collect();
+                            crate::workspace::git::stage_workspace_files(root, &restored);
                             if let Some(conv) = self.chat.conversation_mut(&conversation_id) {
                                 for msg in conv.messages.iter_mut().rev() {
                                     if msg.role == Role::Ai && msg.applied {
@@ -553,15 +711,12 @@ impl App {
         }
         match target.git_commit_and_push(&msg, &self.prefs, push, true) {
             Ok(text) => {
-                self.git.secret_blocked = None;
+                self.set_git_secret_blocked(None);
                 if let Some(conv) = self.active_conversation_mut() {
                     conv.messages.push(AiMessage::ai(format!("✓ {text}")));
                 }
-                self.git.last_result = Some(Ok(text));
-                self.git.message_text.clear();
-                self.git
-                    .message
-                    .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+                self.set_git_result(Some(Ok(text)));
+                self.clear_repo_message(window, cx);
                 self.mark_chat_dirty(cx);
                 self.refresh_workspace(window, cx);
             }
@@ -571,11 +726,11 @@ impl App {
                 }
                 self.mark_chat_dirty(cx);
                 self.dev_notice = Some(err.clone());
-                self.git.secret_blocked = if crate::workspace::git::is_secret_block(&err) {
+                self.set_git_secret_blocked(if crate::workspace::git::is_secret_block(&err) {
                     Some(push)
                 } else {
                     None
-                };
+                });
                 self.refresh_git(window, cx);
             }
         }
@@ -597,6 +752,7 @@ impl App {
     }
 
     pub(crate) fn git_select(&mut self, path: &str, staged: bool, cx: &mut Context<Self>) {
+        self.git_menu_open = None;
         self.git.selected = Some((path.to_string(), staged));
         self.refresh_diff();
         cx.notify();
@@ -620,7 +776,9 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.git.auto_stage = false;
+        if let Some(ui) = self.active_ui_mut() {
+            ui.auto_stage = false;
+        }
         if staged {
             self.git_unstage(path, window, cx);
         } else {
@@ -630,16 +788,18 @@ impl App {
 
     pub(crate) fn git_stage(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.ws.target();
-        self.git.auto_stage = false;
+        if let Some(ui) = self.active_ui_mut() {
+            ui.auto_stage = false;
+        }
         match target.git_stage(&[path.to_string()]) {
             Ok(()) => {
                 self.git.selected = Some((path.to_string(), true));
-                self.git.last_result = None;
-                self.git.secret_blocked = None;
+                self.set_git_result(None);
+                self.set_git_secret_blocked(None);
                 self.refresh_git(window, cx);
             }
             Err(err) => {
-                self.git.last_result = Some(Err(err));
+                self.set_git_result(Some(Err(err)));
                 cx.notify();
             }
         }
@@ -647,16 +807,18 @@ impl App {
 
     pub(crate) fn git_unstage(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.ws.target();
-        self.git.auto_stage = false;
+        if let Some(ui) = self.active_ui_mut() {
+            ui.auto_stage = false;
+        }
         match target.git_unstage(&[path.to_string()]) {
             Ok(()) => {
                 self.git.selected = Some((path.to_string(), false));
-                self.git.last_result = None;
-                self.git.secret_blocked = None;
+                self.set_git_result(None);
+                self.set_git_secret_blocked(None);
                 self.refresh_git(window, cx);
             }
             Err(err) => {
-                self.git.last_result = Some(Err(err));
+                self.set_git_result(Some(Err(err)));
                 cx.notify();
             }
         }
@@ -664,15 +826,17 @@ impl App {
 
     pub(crate) fn git_stage_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.ws.target();
-        self.git.auto_stage = false;
+        if let Some(ui) = self.active_ui_mut() {
+            ui.auto_stage = false;
+        }
         match target.git_stage_all() {
             Ok(()) => {
-                self.git.last_result = None;
-                self.git.secret_blocked = None;
+                self.set_git_result(None);
+                self.set_git_secret_blocked(None);
                 self.refresh_git(window, cx);
             }
             Err(err) => {
-                self.git.last_result = Some(Err(err));
+                self.set_git_result(Some(Err(err)));
                 cx.notify();
             }
         }
@@ -680,15 +844,17 @@ impl App {
 
     pub(crate) fn git_unstage_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.ws.target();
-        self.git.auto_stage = false;
+        if let Some(ui) = self.active_ui_mut() {
+            ui.auto_stage = false;
+        }
         match target.git_unstage_all() {
             Ok(()) => {
-                self.git.last_result = None;
-                self.git.secret_blocked = None;
+                self.set_git_result(None);
+                self.set_git_secret_blocked(None);
                 self.refresh_git(window, cx);
             }
             Err(err) => {
-                self.git.last_result = Some(Err(err));
+                self.set_git_result(Some(Err(err)));
                 cx.notify();
             }
         }
@@ -702,12 +868,12 @@ impl App {
         let target = self.ws.target();
         match target.git_ignore(path) {
             Ok(outcome) => {
-                self.git.secret_blocked = None;
-                self.git.last_result = Some(Ok(ignore_result_message(path, &outcome)));
+                self.set_git_secret_blocked(None);
+                self.set_git_result(Some(Ok(ignore_result_message(path, &outcome))));
                 self.refresh_git(window, cx);
             }
             Err(err) => {
-                self.git.last_result = Some(Err(err));
+                self.set_git_result(Some(Err(err)));
                 cx.notify();
             }
         }
@@ -727,7 +893,8 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         let target = self.ws.target();
-        let message = self.git.message_text.clone();
+        let message = self.repo_message_text(cx);
+        let auto_stage = self.active_ui().map(|ui| ui.auto_stage).unwrap_or(true);
         // 提交结果（成功 / 失败 / 被敏感信息检查拦下）那一条就是更改列表顶部那段，
         // 右侧面板的「Git」页签停在差异视图时先退回列表，否则结果看不见。
         self.git.dock_diff = false;
@@ -735,16 +902,17 @@ impl App {
         // hasn't ticked anything by hand, take the whole worktree instead of
         // bouncing them back with "stage first". Once a checkbox was touched
         // the hand-picked selection (even an empty one) is what gets committed.
-        if self.git.auto_stage
-            && self.git.status.staged.is_empty()
-            && !self.git.status.unstaged.is_empty()
-        {
+        //
+        // 「自动暂存」把 AI / 编辑器改过的文件先放进了暂存区，所以这里不能只在暂存区
+        // 为空时才兜底：只要用户没手动勾选过，提交就把剩下的未暂存改动一起带上 ——
+        // 「点提交 = 提交当前全部改动」。
+        if auto_stage && !self.git.status.unstaged.is_empty() {
             if let Err(err) = target.git_stage_all() {
-                self.git.secret_blocked = None;
-                self.git.last_result = Some(Err(crate::trf!(
+                self.set_git_secret_blocked(None);
+                self.set_git_result(Some(Err(crate::trf!(
                     "暂存更改失败：{err}",
                     "Failed to stage the changes: {err}"
-                )));
+                ))));
                 cx.notify();
                 return;
             }
@@ -758,7 +926,7 @@ impl App {
             self.refresh_diff();
         }
         if self.git.status.staged.is_empty() {
-            self.git.secret_blocked = None;
+            self.set_git_secret_blocked(None);
             let message = if self.git.status.unstaged.is_empty() {
                 crate::ui::i18n::tr(
                     "没有可提交的更改，工作区是干净的。",
@@ -772,22 +940,20 @@ impl App {
                 )
                 .to_string()
             };
-            self.git.last_result = Some(Err(message));
+            self.set_git_result(Some(Err(message)));
             cx.notify();
             return;
         }
         match target.git_commit_and_push(&message, &self.prefs, push, check_secrets) {
             Ok(text) => {
-                self.git.secret_blocked = None;
+                self.set_git_secret_blocked(None);
                 // The commit is done: the next one starts from the shortcut
                 // again, so "edit code → click commit" keeps working.
-                self.git.auto_stage = true;
-                self.git.last_result = Some(Ok(text.clone()));
-                self.git.message_text.clear();
-                self.git.message_ai = false;
-                self.git
-                    .message
-                    .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+                if let Some(ui) = self.active_ui_mut() {
+                    ui.auto_stage = true;
+                }
+                self.set_git_result(Some(Ok(text)));
+                self.clear_repo_message(window, cx);
                 // The refresh runs on a background thread now; it regenerates
                 // the suggested message from the *fresh* status (the message
                 // box was just cleared), so it must not be filled in here from
@@ -796,12 +962,12 @@ impl App {
                 cx.notify();
             }
             Err(err) => {
-                self.git.secret_blocked = if crate::workspace::git::is_secret_block(&err) {
+                self.set_git_secret_blocked(if crate::workspace::git::is_secret_block(&err) {
                     Some(push)
                 } else {
                     None
-                };
-                self.git.last_result = Some(Err(err));
+                });
+                self.set_git_result(Some(Err(err)));
                 // The worktree was just auto-staged: reflect that in the
                 // explorer / panel even when the commit itself was refused.
                 self.refresh_git(window, cx);
@@ -814,33 +980,72 @@ impl App {
         let target = self.ws.target();
         match target.git_pull_rebase() {
             Ok(out) => {
-                self.git.last_result = Some(Ok(if out.trim().is_empty() {
+                self.set_git_result(Some(Ok(if out.trim().is_empty() {
                     crate::ui::i18n::tr("已是最新", "Up to date").to_string()
                 } else {
                     crate::trf!("已拉取：{}", "Pulled: {}", out.trim())
-                }));
+                })));
                 self.refresh_git(window, cx);
             }
             Err(err) => {
-                self.git.last_result = Some(Err(crate::trf!("拉取失败：{err}", "Pull failed: {err}")));
+                self.set_git_result(Some(Err(crate::trf!("拉取失败：{err}", "Pull failed: {err}"))));
                 cx.notify();
             }
         }
+    }
+
+    /// 「拉取（合并）」：`git pull --no-rebase`，与 [`App::git_pull`]（变基）相对。
+    pub(crate) fn git_pull_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.ws.target();
+        match target.git_pull_merge() {
+            Ok(out) => {
+                self.set_git_result(Some(Ok(if out.trim().is_empty() {
+                    crate::ui::i18n::tr("已是最新", "Up to date").to_string()
+                } else {
+                    crate::trf!("已拉取：{}", "Pulled: {}", out.trim())
+                })));
+                self.refresh_git(window, cx);
+            }
+            Err(err) => {
+                self.set_git_result(Some(Err(crate::trf!(
+                    "拉取失败：{err}",
+                    "Pull failed: {err}"
+                ))));
+                cx.notify();
+            }
+        }
+    }
+
+    /// 「同步」：先按设置拉取（「推送前变基」开 = 变基，关 = 合并），再推送。
+    /// 拉取失败就不再推送，把 git 的错误原样提示出来。
+    pub(crate) fn git_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.ws.target();
+        let pulled = if self.prefs.pull_rebase {
+            target.git_pull_rebase()
+        } else {
+            target.git_pull_merge()
+        };
+        if let Err(err) = pulled {
+            self.set_git_result(Some(Err(crate::trf!("同步失败：{err}", "Sync failed: {err}"))));
+            cx.notify();
+            return;
+        }
+        self.git_push(window, cx);
     }
 
     pub(crate) fn git_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.ws.target();
         match target.git_push() {
             Ok(out) => {
-                self.git.last_result = Some(Ok(if out.trim().is_empty() {
+                self.set_git_result(Some(Ok(if out.trim().is_empty() {
                     crate::ui::i18n::tr("已推送到远端", "Pushed to remote").to_string()
                 } else {
                     out.trim().to_string()
-                }));
+                })));
                 self.refresh_git(window, cx);
             }
             Err(err) => {
-                self.git.last_result = Some(Err(crate::trf!("推送失败：{err}", "Push failed: {err}")));
+                self.set_git_result(Some(Err(crate::trf!("推送失败：{err}", "Push failed: {err}"))));
                 cx.notify();
             }
         }
@@ -857,6 +1062,23 @@ impl App {
         self.more_menu_open = false;
         self.chat_more_menu_open = false;
         self.project_menu = None;
+        self.theme_menu_open = false;
+        self.git_menu_open = None;
+        cx.notify();
+    }
+
+    /// 某个仓库那一块提交框右侧的「▼」下拉（拉取 / 推送 / 常用 / 三个开关）：
+    /// 开 / 关，展开时收起其它下拉菜单（同一时间只开一个仓库的菜单）。
+    pub(crate) fn toggle_git_menu(&mut self, rel: &str, cx: &mut Context<Self>) {
+        self.git_menu_open = if self.git_menu_open.as_deref() == Some(rel) {
+            None
+        } else {
+            Some(rel.to_string())
+        };
+        self.more_menu_open = false;
+        self.chat_more_menu_open = false;
+        self.project_menu = None;
+        self.branch_menu_open = false;
         self.theme_menu_open = false;
         cx.notify();
     }
@@ -879,17 +1101,107 @@ impl App {
         }
     }
 
+    /// 「AI 生成」提交信息用的模型：当前对话选的模型 → 项目模型 → 全局当前模型，
+    /// 三者都调不通（缺 key / 没填模型名）时返回 `None`。
+    pub(crate) fn commit_message_model(&self) -> Option<crate::core::prefs::ModelConfig> {
+        let from_chat = self
+            .chat
+            .active_conversation
+            .as_deref()
+            .and_then(|conv| self.model_config_for_conversation(conv));
+        from_chat.or_else(|| {
+            let config = self.prefs.active_model_config()?.clone();
+            super::models::model_ready(&config).then_some(config)
+        })
+    }
+
+    /// 记下某个仓库最近一次动作的结果（成功 / 失败）—— 按仓库写，不用先切当前仓库。
+    pub(crate) fn set_repo_result(&mut self, rel: &str, result: Option<Result<String, String>>) {
+        if let Some(ui) = self.git.repo_ui.get_mut(rel) {
+            ui.result = result;
+        }
+    }
+
+    /// 给当前仓库生成一条提交信息（「AI 生成」/「重新生成」按钮）：面板里唯一会填
+    /// 提交信息的地方，走真实模型调用。
+    ///
+    /// 请求在后台线程跑（组装改动摘要要逐个文件 `git diff`，模型调用本身也是几秒），
+    /// 期间该仓库的 `message_pending` 为真，面板把按钮显示成「生成中…」并挡住重复
+    /// 点击；回来时只在用户还没自己改过输入框（或正在等这条建议）时才写进去。
     pub(crate) fn regenerate_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let suggested = if self.git.status.staged.is_empty() {
-            suggest_commit_message(&self.git.status)
-        } else {
-            default_ai_commit_message(&self.git.status)
+        let rel = self.git_repo_key();
+        if self
+            .git
+            .repo_ui
+            .get(&rel)
+            .is_some_and(|ui| ui.message_pending)
+        {
+            return;
+        }
+        let status = self
+            .git
+            .repos
+            .iter()
+            .find(|repo| repo.rel == rel)
+            .map(|repo| repo.status.clone())
+            .unwrap_or_else(|| self.git.status.clone());
+        if status.changed_count() == 0 {
+            return;
+        }
+        let Some(config) = self.commit_message_model() else {
+            self.set_repo_result(
+                &rel,
+                Some(Err(crate::ui::i18n::tr(
+                    "没有可用的模型：请先在「模型」里配置并启用一个模型",
+                    "No model available — configure and enable one in Models first",
+                )
+                .to_string())),
+            );
+            cx.notify();
+            return;
         };
-        self.git.message_text = suggested.clone();
-        self.git.message_ai = true;
-        self.git
-            .message
-            .update(cx, |state, cx| state.set_value(suggested, window, cx));
+        let target = self.ws.target();
+        {
+            let ui = self.ensure_repo_ui(&rel, window, cx);
+            ui.message_pending = true;
+        }
+        self.set_repo_result(&rel, None);
         cx.notify();
+        let rel_for_apply = rel.clone();
+        let target_for_apply = target.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let generated = cx
+                .background_spawn(async move {
+                    let context = commit_message_context(&target, &status);
+                    crate::agent::generate_commit_message(&config, &context)
+                })
+                .await;
+            let _ = this.update_in(cx, move |this, window, cx| {
+                // 请求在路上时换了工作区：这条建议属于旧工作区，丢掉（新工作区的
+                // 提交框可能是同一个 key，不能写进去）。
+                if this.ws.target() != target_for_apply {
+                    return;
+                }
+                if let Some(ui) = this.git.repo_ui.get_mut(&rel_for_apply) {
+                    ui.message_pending = false;
+                }
+                match generated {
+                    Ok(message) => {
+                        this.set_repo_message(&rel_for_apply, message, true, window, cx);
+                    }
+                    Err(err) => {
+                        this.set_repo_result(
+                            &rel_for_apply,
+                            Some(Err(crate::trf!(
+                                "生成提交信息失败：{err}",
+                                "Generating the commit message failed: {err}"
+                            ))),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

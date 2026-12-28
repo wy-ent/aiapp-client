@@ -22,14 +22,23 @@ pub(crate) struct ServerSpec {
     pub languages: &'static [&'static str],
     /// 启动参数。
     pub args: &'static [&'static str],
+    /// 探测参数：让 server 自己报一下版本，跑不起来就算「没法用」。
+    ///
+    /// 只 `command -v` 是不够的：rustup 在 `~/.cargo/bin` 里的 `rust-analyzer`
+    /// 是个代理，工具链里没装这个组件时它照样能被找到，一跑就报
+    /// `Unknown binary 'rust-analyzer' in official toolchain`。
+    /// 空 = 只看 `command -v`（没有 `--version` 的 server 别瞎跑，它可能直接
+    /// 守在 stdin 上等协议）。
+    pub probe: &'static [&'static str],
     pub install: InstallSpec,
 }
 
-const SERVERS: &[ServerSpec] = &[
+pub(crate) const SERVERS: &[ServerSpec] = &[
     ServerSpec {
         id: "typescript-language-server",
         languages: &["javascript", "typescript", "tsx"],
         args: &["--stdio"],
+        probe: &["--version"],
         install: InstallSpec {
             program: "npm",
             args: &[
@@ -46,6 +55,7 @@ const SERVERS: &[ServerSpec] = &[
         id: "rust-analyzer",
         languages: &["rust"],
         args: &[],
+        probe: &["--version"],
         install: InstallSpec {
             program: "rustup",
             args: &["component", "add", "rust-analyzer"],
@@ -57,6 +67,9 @@ const SERVERS: &[ServerSpec] = &[
         id: "pyright-langserver",
         languages: &["python"],
         args: &["--stdio"],
+        // pyright-langserver 不认 `--version`（它会直接按 stdio 守着协议），
+        // 探测只做 `command -v`；真起不来时由启动失败那条路径说明原因。
+        probe: &[],
         install: InstallSpec {
             program: "npm",
             args: &["install", "-g", "pyright"],
@@ -68,6 +81,8 @@ const SERVERS: &[ServerSpec] = &[
         id: "gopls",
         languages: &["go"],
         args: &[],
+        // gopls 的版本是子命令，不认 `--version`
+        probe: &["version"],
         install: InstallSpec {
             program: "go",
             args: &["install", "golang.org/x/tools/gopls@latest"],

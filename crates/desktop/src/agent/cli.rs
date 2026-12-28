@@ -8,8 +8,12 @@
 //! * 本文件：`locate`（在 PATH 里找可执行文件）/ `detect`（找 + 取版本）/
 //!   `split_args`（拆参数行）/ `run`（跑一条消息）/ `models`（取 CLI 自己的模型清单，
 //!   目前只有 Codex 报得出来）/ `with_model_arg`（把选中的模型写进参数行）/
-//!   `with_json_arg` + `parse_event_line`（codex 的 `exec --json` 事件流：正文、工具行
-//!   与 `turn.completed` 的用量，见 [`EventStream`]）
+//!   `with_json_arg` + `parse_event_line`（codex 的 `exec --json` 事件流：思考、工具项、
+//!   正文与 `turn.completed` 的用量）
+//!
+//! 过程显示：报事件流的 CLI（codex）每一步都按内置模型那一套进度报给 UI（[`Timeline`]：
+//! 思考进思考面板、命令 / 改文件进工具卡片、回复进正文）；只有一段原始输出的 CLI 仍旧
+//! 流式写进一张「外部 CLI」卡片里。
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -507,7 +511,9 @@ pub enum CliEvent {
     Message(String),
     /// 思考（`reasoning` 项）。
     Reasoning(String),
-    /// 跑了一条命令（`command_execution` 项）。
+    /// 命令刚开始跑（`item.started` 的 `command_execution`）：命令已经知道、输出还没有。
+    CommandStarted { command: String },
+    /// 跑完了一条命令（`item.completed` 的 `command_execution`）。
     Command {
         command: String,
         output: String,
@@ -515,9 +521,10 @@ pub enum CliEvent {
     },
     /// 改了一批文件（`file_change` 项）。
     FileChanges { paths: Vec<String> },
-    /// 其他工具项（`web_search` / `mcp_tool_call` / `todo_list` …）：只用来数这一轮
-    /// 做了几次模型调用。
-    ToolItem,
+    /// 其他工具项（`web_search` / `mcp_tool_call` / `todo_list` …）：`name` 是 codex 的项
+    /// 类型名，`detail` 是它带的那句说明（关键词 / 消息）；也用来数这一轮做了几次模型
+    /// 调用。
+    ToolItem { name: String, detail: String },
     /// `turn.completed`：这一轮的**累计**用量（一轮里几次模型调用的输入 / 输出之和）。
     Usage {
         input_tokens: u64,
@@ -527,8 +534,8 @@ pub enum CliEvent {
     },
     /// `turn.failed` / `error`：这一轮失败了。
     Failed(String),
-    /// 其余事件（`thread.started` / `turn.started` / `item.started` / `item.updated`…）：
-    /// 不产生可见输出。
+    /// 其余事件（`thread.started` / `turn.started` / 别的项的 `item.started` /
+    /// `item.updated`…）：不产生可见输出。
     Ignored,
 }
 
@@ -543,14 +550,47 @@ fn json_text(item: &serde_json::Value) -> String {
         .to_string()
 }
 
-/// `item.completed` 里的那一项：按 `type` 分类（老版本叫 `item_type`，两个都认）。
-fn item_event(item: &serde_json::Value) -> CliEvent {
-    let item_type = item
-        .get("type")
+/// codex 项的类型名（`agent_message` / `reasoning` / `command_execution` …；老版本叫
+/// `item_type`，两个都认）。
+fn item_type(item: &serde_json::Value) -> &str {
+    item.get("type")
         .or_else(|| item.get("item_type"))
         .and_then(|value| value.as_str())
-        .unwrap_or("");
-    match item_type {
+        .unwrap_or("")
+}
+
+/// 不认识的工具项里能拿出来给人看的那句话：`query`（web_search）/ `message`（error）
+/// / `text`，都没有就是空串。
+fn tool_item_detail(item: &serde_json::Value) -> String {
+    for key in ["query", "message", "text"] {
+        if let Some(text) = item.get(key).and_then(|value| value.as_str()) {
+            let text = text.trim();
+            if !text.is_empty() {
+                return text.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// `item.started` 里的那一项：只有命令值得先亮出来（对话里马上就能看到在跑哪条命令）；
+/// 别的项等 `item.completed` 再画，一条命令不至于出现两张卡片。
+fn item_started_event(item: &serde_json::Value) -> CliEvent {
+    match item_type(item) {
+        "command_execution" => CliEvent::CommandStarted {
+            command: item
+                .get("command")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string(),
+        },
+        _ => CliEvent::Ignored,
+    }
+}
+
+/// `item.completed` 里的那一项：按 `type` 分类。
+fn item_event(item: &serde_json::Value) -> CliEvent {
+    match item_type(item) {
         "agent_message" => CliEvent::Message(json_text(item)),
         "reasoning" => CliEvent::Reasoning(json_text(item)),
         "command_execution" => CliEvent::Command {
@@ -582,7 +622,10 @@ fn item_event(item: &serde_json::Value) -> CliEvent {
             CliEvent::FileChanges { paths }
         }
         "" => CliEvent::Ignored,
-        _ => CliEvent::ToolItem,
+        _ => CliEvent::ToolItem {
+            name: item_type(item).to_string(),
+            detail: tool_item_detail(item),
+        },
     }
 }
 
@@ -611,6 +654,10 @@ pub fn parse_event_line(line: &str) -> Option<CliEvent> {
     let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
     let kind = value.get("type")?.as_str()?;
     Some(match kind {
+        "item.started" => match value.get("item") {
+            Some(item) => item_started_event(item),
+            None => CliEvent::Ignored,
+        },
         "item.completed" => match value.get("item") {
             Some(item) => item_event(item),
             None => CliEvent::Ignored,
@@ -629,28 +676,11 @@ pub fn parse_event_line(line: &str) -> Option<CliEvent> {
     })
 }
 
-/// 一条命令跑完时写进卡片的那段字：命令、输出、非 0 退出码。
-fn command_line(command: &str, output: &str, exit_code: Option<i64>) -> String {
-    let mut line = format!("$ {command}\n");
-    let output = output.trim_end();
-    if !output.is_empty() {
-        line.push_str(output);
-        line.push('\n');
-    }
-    if let Some(code) = exit_code.filter(|code| *code != 0) {
-        line.push_str(&crate::trf!(
-            "（退出码 {code}）\n",
-            "(exit code {code})\n",
-            code = code
-        ));
-    }
-    line
-}
-
-/// 一轮 codex JSONL 事件流攒下来的东西：正文、思考、失败信息与用量。
+/// 一轮 codex JSONL 事件流攒下来的东西：正文、思考、失败信息与用量。时间线上画什么
+/// 不归它管（那是 [`Timeline`] 的事），它只管这一轮最后要落进对话记录的东西。
 #[derive(Default)]
 struct EventStream {
-    /// `agent_message` 项：这条回复的正文。
+    /// `agent_message` 项：这一轮里助手说过的话（最后一条是正文）。
     messages: Vec<String>,
     /// `reasoning` 项：思考内容。
     reasoning: Vec<String>,
@@ -666,45 +696,25 @@ struct EventStream {
 }
 
 impl EventStream {
-    /// 收一条事件，返回要显示在「外部 CLI」卡片里的文本（没有就是 `None`）。
-    fn absorb(&mut self, event: CliEvent) -> Option<String> {
+    /// 收一条事件，攒进这一轮的结果里。
+    fn absorb(&mut self, event: &CliEvent) {
         match event {
             CliEvent::Message(text) => {
                 self.replies += 1;
                 if !text.trim().is_empty() {
-                    self.messages.push(text);
+                    self.messages.push(text.clone());
                 }
-                None
             }
             CliEvent::Reasoning(text) => {
                 if !text.trim().is_empty() {
-                    self.reasoning.push(text);
+                    self.reasoning.push(text.clone());
                 }
-                None
             }
-            CliEvent::Command {
-                command,
-                output,
-                exit_code,
-            } => {
+            CliEvent::Command { .. } | CliEvent::FileChanges { .. } | CliEvent::ToolItem { .. } => {
                 self.tool_items += 1;
-                Some(command_line(&command, &output, exit_code))
             }
-            CliEvent::FileChanges { paths } => {
-                self.tool_items += 1;
-                (!paths.is_empty()).then(|| {
-                    crate::trf!(
-                        "改了 {} 个文件：{}",
-                        "changed {} files: {}",
-                        paths.len(),
-                        paths.join("、")
-                    )
-                })
-            }
-            CliEvent::ToolItem => {
-                self.tool_items += 1;
-                None
-            }
+            // 命令刚开始跑：还没跑完，不算一次模型调用（跑完的 `Command` 才算）。
+            CliEvent::CommandStarted { .. } | CliEvent::Ignored => {}
             CliEvent::Usage {
                 input_tokens,
                 cached_tokens,
@@ -713,22 +723,35 @@ impl EventStream {
             } => {
                 self.reported = true;
                 self.total.add(&api::Usage {
-                    prompt_tokens: input_tokens,
-                    completion_tokens: output_tokens,
-                    total_tokens: input_tokens.saturating_add(output_tokens),
-                    cached_tokens,
-                    reasoning_tokens,
+                    prompt_tokens: *input_tokens,
+                    completion_tokens: *output_tokens,
+                    total_tokens: input_tokens.saturating_add(*output_tokens),
+                    cached_tokens: *cached_tokens,
+                    reasoning_tokens: *reasoning_tokens,
                 });
-                None
             }
             CliEvent::Failed(message) => {
                 if !message.trim().is_empty() {
-                    self.errors.push(message);
+                    self.errors.push(message.clone());
                 }
-                None
             }
-            CliEvent::Ignored => None,
         }
+    }
+
+    /// 这条回复的正文：最后一条 `agent_message`（前面那些已经作为时间线里各轮的
+    /// 正文显示过了，不重复写进正文）；`turn.failed` / `error` 里的那句话并进来，
+    /// 让用户看到为什么停了。
+    fn body(&self) -> String {
+        let mut body = self.messages.last().cloned().unwrap_or_default();
+        if !self.errors.is_empty() {
+            let errors = self.errors.join("\n");
+            body = if body.is_empty() {
+                errors
+            } else {
+                format!("{body}\n\n{errors}")
+            };
+        }
+        body
     }
 
     /// 这一轮做了几次模型调用（估算）：每完成一个工具项算一次，最后那条回复算一次。
@@ -752,24 +775,230 @@ impl EventStream {
     }
 }
 
-/// 收一行 stdout：codex 的 JSON 事件翻成可见文本并记进 `stream`，别的照原样进
-/// `stdout_text`。返回要报给卡片预览的那段文本（空表示这一行不显示）。
-fn stdout_chunk(
+/// 收一行 stdout：codex 的事件交给 `stream`（这一轮的结果）和 `timeline`（对话里的
+/// 时间线），别的照原样进 `stdout_text`。返回要流进「外部 CLI」卡片的文本——只有不报
+/// 事件流的 CLI 才有那张卡片，codex 的每一步都各自成卡片。
+fn stdout_line(
     line: &str,
     json_events: bool,
     stdout_text: &mut String,
     stream: &mut EventStream,
     saw_event: &mut bool,
-) -> String {
+    timeline: &mut Timeline,
+) -> Option<String> {
     if json_events {
-        if let Some(event) = parse_event_line(line) {
-            *saw_event = true;
-            return stream.absorb(event).unwrap_or_default();
+        match parse_event_line(line) {
+            Some(event) => {
+                *saw_event = true;
+                stream.absorb(&event);
+                timeline.emit(&event);
+            }
+            // 不是事件行（codex 的告警之类）：先攒着，一行事件都没有的话它就是正文。
+            None => {
+                stdout_text.push_str(line);
+                stdout_text.push('\n');
+            }
         }
+        return None;
     }
     let chunk = format!("{line}\n");
     stdout_text.push_str(&chunk);
-    chunk
+    Some(chunk)
+}
+
+/// codex 的事件流 → 对话里的时间线。
+///
+/// codex 每做完一步就报一个项（思考 / 命令 / 改文件 / 回复），客户端按内置模型那一套
+/// 进度报给 UI：思考进思考面板、命令与改文件进工具卡片、回复进正文，而不是统统收进
+/// 一张「外部 CLI」卡片里。一个项算一轮（codex 做一个项就是一次模型调用），所以碰到
+/// 新的一项时先报 `CallingModel`，把上一轮收尾。
+struct Timeline<'a> {
+    progress: &'a ProgressSink,
+    /// 状态行里的模型名（`正在调用模型（第 2 轮 · gpt-5.4）…`）；不知道就是空串。
+    model: String,
+    /// 已经开到第几轮（0 = 还没开）。
+    round: usize,
+    /// 这一轮已经报过东西：下一项得先把这一轮收尾，再开新的一轮。
+    dirty: bool,
+}
+
+impl<'a> Timeline<'a> {
+    fn new(progress: &'a ProgressSink, model: Option<&str>) -> Self {
+        Self {
+            progress,
+            model: model.unwrap_or_default().trim().to_string(),
+            round: 0,
+            dirty: false,
+        }
+    }
+
+    /// 开一轮（`round` 从 1 起），状态行换成「正在调用模型（第 N 轮…）」。这一轮还什么都
+    /// 没报过（刚启动那一次）时不用再开。
+    fn begin(&mut self) {
+        if self.round > 0 && !self.dirty {
+            return;
+        }
+        self.round += 1;
+        self.dirty = false;
+        (self.progress)(Progress::CallingModel {
+            round: self.round,
+            model: self.model.clone(),
+        });
+    }
+
+    /// 把一项 codex 事件报成时间线上的一步。
+    fn emit(&mut self, event: &CliEvent) {
+        match event {
+            CliEvent::Reasoning(text) if !text.trim().is_empty() => {
+                self.begin();
+                self.dirty = true;
+                (self.progress)(Progress::ReasoningDelta { text: text.clone() });
+            }
+            CliEvent::Message(text) if !text.trim().is_empty() => {
+                self.begin();
+                self.dirty = true;
+                (self.progress)(Progress::ContentDelta { text: text.clone() });
+            }
+            CliEvent::CommandStarted { command } => {
+                self.begin();
+                self.dirty = true;
+                let (name, detail, category) = command_step(command);
+                (self.progress)(Progress::RunningTool {
+                    name,
+                    detail,
+                    category,
+                });
+            }
+            // 命令跑完了：换掉刚亮出来的那张占位卡片（不另开一轮 —— 它就是这一轮的东西）。
+            CliEvent::Command {
+                command,
+                output,
+                exit_code,
+            } => {
+                self.dirty = true;
+                (self.progress)(Progress::ToolDone {
+                    trace: command_trace(command, output, *exit_code),
+                });
+            }
+            CliEvent::FileChanges { paths } if !paths.is_empty() => {
+                self.begin();
+                self.dirty = true;
+                for path in paths {
+                    (self.progress)(Progress::ToolDone {
+                        trace: file_change_trace(path),
+                    });
+                }
+            }
+            CliEvent::ToolItem { name, detail } => {
+                self.begin();
+                self.dirty = true;
+                (self.progress)(Progress::ToolDone {
+                    trace: tool_item_trace(name, detail),
+                });
+            }
+            CliEvent::Reasoning(_)
+            | CliEvent::Message(_)
+            | CliEvent::FileChanges { .. }
+            | CliEvent::Usage { .. }
+            | CliEvent::Failed(_)
+            | CliEvent::Ignored => {}
+        }
+    }
+}
+
+/// 去掉 codex 给命令套的那层 shell：`/bin/zsh -lc 'ls -la'` → `ls -la`。认得的是常见
+/// shell 的 `-c` / `-lc`（短开关里带 `c`）+ 整段被引号包起来的脚本；不像这个形状就
+/// 原样返回。
+fn unwrap_shell_command(command: &str) -> String {
+    let trimmed = command.trim();
+    let mut parts = trimmed.splitn(3, char::is_whitespace);
+    let (Some(shell), Some(flag), Some(script)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return trimmed.to_string();
+    };
+    if !matches!(
+        program_name(shell).as_str(),
+        "sh" | "zsh" | "bash" | "dash" | "ksh" | "fish"
+    ) {
+        return trimmed.to_string();
+    }
+    if !flag.starts_with('-') || !flag.contains('c') {
+        return trimmed.to_string();
+    }
+    unwrap_quotes(script.trim()).unwrap_or_else(|| trimmed.to_string())
+}
+
+/// 整段被一对引号包起来的脚本：`'ls -la'` → `ls -la`，`"ls -la"` → `ls -la`。引号里
+/// 还夹着同种引号（`'a' ; 'b'`）就不算整段被包起来，返回 `None`。
+fn unwrap_quotes(script: &str) -> Option<String> {
+    let quote = script.chars().next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let inner = script[quote.len_utf8()..].strip_suffix(quote)?;
+    if inner.contains(quote) {
+        return None;
+    }
+    Some(inner.trim().to_string())
+}
+
+/// `run_command` 这一步：名字、状态行 / 卡片上的细节、以及验证命令的分类（编译 / 测试
+/// / 类型检查 / lint）—— 和内置模型的 `run_command` 同一套口径。
+fn command_step(command: &str) -> (String, String, Option<String>) {
+    let raw = unwrap_shell_command(command);
+    if let Some(label) = crate::agent::command_tools::verification_label(&raw) {
+        let category = crate::agent::command_tools::verification_category();
+        return ("run_command".to_string(), label, Some(category));
+    }
+    (
+        "run_command".to_string(),
+        crate::agent::short_command(&raw, crate::agent::MAX_COMMAND_DETAIL_CHARS),
+        None,
+    )
+}
+
+/// 一条命令跑完后的工具卡片：输出、非 0 退出码。`detail` 与 `RunningTool`
+/// （[`command_step`]）同一套算法，UI 才认得出该把哪张占位卡片换成这一张。
+fn command_trace(command: &str, output: &str, exit_code: Option<i64>) -> crate::chat::ToolTrace {
+    let raw = unwrap_shell_command(command);
+    let detail = command_step(command).1;
+    let mut preview = output.trim_end().to_string();
+    if let Some(code) = exit_code.filter(|code| *code != 0) {
+        if !preview.is_empty() {
+            preview.push('\n');
+        }
+        preview.push_str(&crate::trf!(
+            "（退出码 {code}）",
+            "(exit code {code})",
+            code = code
+        ));
+    }
+    crate::chat::ToolTrace::new("run_command", detail)
+        .with_kind(crate::chat::ToolKind::Command)
+        .with_target(raw)
+        .with_preview(crate::agent::make_preview(&preview))
+        .with_failed(exit_code.is_some_and(|code| code != 0))
+}
+
+/// codex 改过的一个文件：内置模型改文件时卡片里是 diff，codex 的事件流不报 diff，所以
+/// 只标出改了哪个文件。
+fn file_change_trace(path: &str) -> crate::chat::ToolTrace {
+    crate::chat::ToolTrace::new("edit_file", path)
+        .with_kind(crate::chat::ToolKind::Edit)
+        .with_target(path)
+        .with_preview(crate::trf!(
+            "{path} 由外部 CLI 修改（命令行不提供 diff）",
+            "{path} was changed by the external CLI (the CLI reports no diff)",
+            path = path
+        ))
+}
+
+/// 其他工具项（`web_search` / `mcp_tool_call` …）：卡片上写它的项类型和那句说明。
+fn tool_item_trace(name: &str, detail: &str) -> crate::chat::ToolTrace {
+    crate::chat::ToolTrace::new(name, detail)
+        .with_kind(crate::chat::ToolKind::Other)
+        .with_target(detail)
+        .with_preview(detail)
 }
 
 /// 跑一条消息：启动外部 CLI、把它的输出流式报给 UI、等它结束。
@@ -839,11 +1068,23 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    progress(Progress::RunningTool {
-        name: crate::ui::i18n::tr("外部 CLI", "External CLI").to_string(),
-        detail: program.clone(),
-        category: None,
-    });
+    // 报事件流的 CLI（codex）：每一步各自成卡片，一开始就把状态行换成「正在调用模型…」；
+    // 别的 CLI 只有一段原始输出，仍旧流进一张「外部 CLI」卡片里。
+    let timeline_model = if json_events {
+        model.map(str::to_string).or_else(default_codex_model)
+    } else {
+        None
+    };
+    let mut timeline = Timeline::new(progress, timeline_model.as_deref());
+    if json_events {
+        timeline.begin();
+    } else {
+        progress(Progress::RunningTool {
+            name: crate::ui::i18n::tr("外部 CLI", "External CLI").to_string(),
+            detail: program.clone(),
+            category: None,
+        });
+    }
 
     let mut child = command.spawn().map_err(|err| {
         crate::trf!(
@@ -894,7 +1135,6 @@ pub fn run(
     let started = Instant::now();
     let mut stdout_text = String::new();
     let mut stderr_text = String::new();
-    let mut shown_text = String::new();
     let mut stream = EventStream::default();
     let mut saw_event = false;
     let mut timed_out = false;
@@ -915,18 +1155,15 @@ pub fn run(
                 if is_err {
                     stderr_text.push_str(&line);
                     stderr_text.push('\n');
-                } else {
-                    let chunk = stdout_chunk(
-                        &line,
-                        json_events,
-                        &mut stdout_text,
-                        &mut stream,
-                        &mut saw_event,
-                    );
-                    if !chunk.is_empty() {
-                        shown_text.push_str(&chunk);
-                        progress(Progress::ToolOutput { text: chunk });
-                    }
+                } else if let Some(chunk) = stdout_line(
+                    &line,
+                    json_events,
+                    &mut stdout_text,
+                    &mut stream,
+                    &mut saw_event,
+                    &mut timeline,
+                ) {
+                    progress(Progress::ToolOutput { text: chunk });
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -938,18 +1175,15 @@ pub fn run(
         if is_err {
             stderr_text.push_str(&line);
             stderr_text.push('\n');
-        } else {
-            let chunk = stdout_chunk(
-                &line,
-                json_events,
-                &mut stdout_text,
-                &mut stream,
-                &mut saw_event,
-            );
-            if !chunk.is_empty() {
-                shown_text.push_str(&chunk);
-                progress(Progress::ToolOutput { text: chunk });
-            }
+        } else if let Some(chunk) = stdout_line(
+            &line,
+            json_events,
+            &mut stdout_text,
+            &mut stream,
+            &mut saw_event,
+            &mut timeline,
+        ) {
+            progress(Progress::ToolOutput { text: chunk });
         }
     }
     let status = if timed_out {
@@ -958,23 +1192,15 @@ pub fn run(
         child.wait().ok()
     };
 
-    // 正文：codex 的 JSON 事件流里是 agent_message 项（`turn.failed` / `error` 里的
-    // 那句话也并进来，让用户看到为什么停了）；不是事件流的输出（别的 CLI、或者参数
-    // 行没走 json 模式）就是 stdout 原文。
+    // 正文：codex 的 JSON 事件流里是最后一个 agent_message（见 [`EventStream::body`]）；
+    // 不是事件流的输出（别的 CLI、或者参数行没走 json 模式）就是 stdout 原文。
     let mut text = if saw_event {
-        let mut body = stream.messages.join("\n\n");
-        if !stream.errors.is_empty() {
-            let errors = stream.errors.join("\n");
-            body = if body.is_empty() {
-                errors
-            } else {
-                format!("{body}\n\n{errors}")
-            };
-        }
-        body
+        stream.body()
     } else {
         stdout_text.trim().to_string()
     };
+    // 「外部 CLI」那张总卡片只有不报事件流的 CLI 才有：codex 的每一步已经在时间线上
+    // 各自成卡片了，再挂一张总卡片只会把过程又收起来一遍。
     let mut trace = crate::chat::ToolTrace::new(
         crate::ui::i18n::tr("外部 CLI", "External CLI"),
         program.clone(),
@@ -1026,14 +1252,12 @@ pub fn run(
         )
         .to_string();
     }
-    // 卡片预览：事件流是给人看的那几行（命令 + 输出），别的 CLI 就是 stdout 原文。
-    trace.preview = crate::agent::make_preview(if saw_event {
-        &shown_text
-    } else {
-        &stdout_text
-    });
-    trace.target = program;
-    progress(Progress::ToolDone { trace: trace.clone() });
+    if !saw_event {
+        // 这张卡片就是别的 CLI 的全部输出：预览写 stdout 原文。
+        trace.preview = crate::agent::make_preview(&stdout_text);
+        trace.target = program.clone();
+        progress(Progress::ToolDone { trace: trace.clone() });
+    }
 
     // 用量：累计值进累计统计，摊出来的一次请求用量当这条对话占了多少上下文
     // （见 [`EventStream::request_usage`]）。
@@ -1163,8 +1387,22 @@ mod tests {
             })
         );
         assert_eq!(
+            parse_event_line(r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc ls","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#),
+            Some(CliEvent::CommandStarted {
+                command: "/bin/zsh -lc ls".to_string(),
+            })
+        );
+        // 别的项的 item.started 不画卡片（等 completed 再画，一条命令不至于两张卡片）。
+        assert_eq!(
+            parse_event_line(r#"{"type":"item.started","item":{"id":"item_0","type":"reasoning","text":""}}"#),
+            Some(CliEvent::Ignored)
+        );
+        assert_eq!(
             parse_event_line(r#"{"type":"item.completed","item":{"id":"item_2","type":"web_search","query":"x"}}"#),
-            Some(CliEvent::ToolItem)
+            Some(CliEvent::ToolItem {
+                name: "web_search".to_string(),
+                detail: "x".to_string(),
+            })
         );
         assert_eq!(
             parse_event_line(r#"{"type":"item.completed","item":{"id":"item_3","type":"file_change","changes":[{"path":"src/a.rs"},{"path":"src/b.rs"}]}}"#),
@@ -1200,37 +1438,42 @@ mod tests {
         // 一轮里有两次模型调用（一条命令 + 最后那句回复）：turn.completed 的 usage 是
         // 两次的累计值（实测 16716 + 16998 = 33714），摊下来才是「一次请求」的大小。
         let mut stream = EventStream::default();
-        stream.absorb(CliEvent::Reasoning("先看一眼".to_string()));
-        let shown = stream
-            .absorb(CliEvent::Command {
-                command: "/bin/zsh -lc ls".to_string(),
-                output: "aiapp-client\n".to_string(),
-                exit_code: Some(0),
-            })
-            .expect("command shows a line");
-        assert!(shown.starts_with("$ /bin/zsh -lc ls"));
-        stream.absorb(CliEvent::Message("第一个文件是 aiapp-client".to_string()));
-        stream.absorb(CliEvent::Usage {
+        stream.absorb(&CliEvent::Reasoning("先看一眼".to_string()));
+        // 命令刚开始跑：还没跑完，不算一次模型调用。
+        stream.absorb(&CliEvent::CommandStarted {
+            command: "/bin/zsh -lc ls".to_string(),
+        });
+        assert_eq!(stream.model_calls(), 1);
+        stream.absorb(&CliEvent::Command {
+            command: "/bin/zsh -lc ls".to_string(),
+            output: "aiapp-client\n".to_string(),
+            exit_code: Some(0),
+        });
+        stream.absorb(&CliEvent::Message("先看一眼目录".to_string()));
+        stream.absorb(&CliEvent::Message("第一个文件是 aiapp-client".to_string()));
+        stream.absorb(&CliEvent::Usage {
             input_tokens: 33_714,
             cached_tokens: 33_280,
             output_tokens: 226,
             reasoning_tokens: 145,
         });
-        assert_eq!(stream.model_calls(), 2);
+        // 一次命令 + 两条回复 = 3 次模型调用。
+        assert_eq!(stream.model_calls(), 3);
         let request = stream.request_usage();
-        assert_eq!(request.prompt_tokens, 16_857);
-        assert_eq!(request.cached_tokens, 16_640);
-        assert_eq!(request.completion_tokens, 113);
-        assert_eq!(request.reasoning_tokens, 72);
+        assert_eq!(request.prompt_tokens, 33_714 / 3);
+        assert_eq!(request.cached_tokens, 33_280 / 3);
+        assert_eq!(request.completion_tokens, 226 / 3);
+        assert_eq!(request.reasoning_tokens, 145 / 3);
         // 累计值原样留着（累计统计用它）。
         assert_eq!(stream.total.prompt_tokens, 33_714);
-        assert_eq!(stream.messages, vec!["第一个文件是 aiapp-client".to_string()]);
         assert_eq!(stream.reasoning, vec!["先看一眼".to_string()]);
+        // 正文只取最后一条 agent_message：前面那条已经作为时间线里一轮的正文显示过了。
+        assert_eq!(stream.body(), "第一个文件是 aiapp-client");
 
         // 一次模型调用的一轮：累计就是那一次，不用摊。
         let mut single = EventStream::default();
-        single.absorb(CliEvent::Message("好的".to_string()));
-        single.absorb(CliEvent::Usage {
+        single.absorb(&CliEvent::Message("好的".to_string()));
+        single.absorb(&CliEvent::Usage {
             input_tokens: 16_716,
             cached_tokens: 16_512,
             output_tokens: 19,
@@ -1238,6 +1481,171 @@ mod tests {
         });
         assert_eq!(single.model_calls(), 1);
         assert_eq!(single.request_usage().prompt_tokens, 16_716);
+        assert_eq!(single.body(), "好的");
+
+        // 失败的那句话并进正文，用户看得到为什么停了。
+        let mut failed = EventStream::default();
+        failed.absorb(&CliEvent::Failed("rate limited".to_string()));
+        assert_eq!(failed.body(), "rate limited");
+    }
+
+    #[test]
+    fn timeline_reports_codex_items_like_a_model_loop() {
+        // 真实的事件序列（codex-cli 0.173 的 `exec --json`）：思考 → 跑命令 → 回复。
+        let lines = [
+            r#"{"type":"thread.started","thread_id":"01a2"}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"先看一眼"}}"#,
+            r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc 'ls -1 src'","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc 'ls -1 src'","aggregated_output":"a.rs\n","exit_code":0,"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"第一个文件是 a.rs"}}"#,
+        ];
+        let seen: std::sync::Arc<Mutex<Vec<Progress>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = {
+            let seen = seen.clone();
+            move |event: Progress| {
+                if let Ok(mut guard) = seen.lock() {
+                    guard.push(event);
+                }
+            }
+        };
+        let mut timeline = Timeline::new(&sink, Some("gpt-5.4"));
+        timeline.begin();
+        let mut stream = EventStream::default();
+        let mut stdout_text = String::new();
+        let mut saw_event = false;
+        for line in lines {
+            // 事件行不进「外部 CLI」卡片：每一步各自成卡片。
+            assert!(stdout_line(
+                line,
+                true,
+                &mut stdout_text,
+                &mut stream,
+                &mut saw_event,
+                &mut timeline
+            )
+            .is_none());
+        }
+        assert!(saw_event);
+        let events = match seen.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => Vec::new(),
+        };
+        assert_eq!(events.len(), 7);
+        // 第 1 轮：状态行先报「正在调用模型」，思考进思考面板。
+        assert_eq!(
+            events[0],
+            Progress::CallingModel {
+                round: 1,
+                model: "gpt-5.4".to_string(),
+            }
+        );
+        assert_eq!(
+            events[1],
+            Progress::ReasoningDelta {
+                text: "先看一眼".to_string(),
+            }
+        );
+        // 第 2 轮：命令先亮出占位卡片，跑完换成带输出的那张（detail 同一套算法，UI 才能
+        // 认得出该替换哪张占位卡片）。
+        assert_eq!(
+            events[2],
+            Progress::CallingModel {
+                round: 2,
+                model: "gpt-5.4".to_string(),
+            }
+        );
+        match (&events[3], &events[4]) {
+            (
+                Progress::RunningTool {
+                    name,
+                    detail,
+                    category,
+                },
+                Progress::ToolDone { trace },
+            ) => {
+                assert_eq!(name, "run_command");
+                // codex 的 shell 外壳去掉了：状态行和卡片上都是真正在跑的命令。
+                assert_eq!(detail, "ls -1 src");
+                assert!(category.is_none());
+                assert_eq!(trace.detail, "ls -1 src");
+                assert_eq!(trace.kind, crate::chat::ToolKind::Command);
+                assert_eq!(trace.target, "ls -1 src");
+                assert!(trace.preview.contains("a.rs"));
+                assert!(!trace.failed);
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+        // 第 3 轮：回复正文流式进对话，和内置模型的正文一样。
+        assert_eq!(
+            events[5],
+            Progress::CallingModel {
+                round: 3,
+                model: "gpt-5.4".to_string(),
+            }
+        );
+        assert_eq!(
+            events[6],
+            Progress::ContentDelta {
+                text: "第一个文件是 a.rs".to_string(),
+            }
+        );
+
+        // 别的 CLI 的输出不走事件流：照样进「外部 CLI」卡片的流式预览。
+        let mut plain = String::new();
+        let mut plain_stream = EventStream::default();
+        let mut plain_event = false;
+        let mut plain_timeline = Timeline::new(&sink, None);
+        assert_eq!(
+            stdout_line(
+                "hello",
+                false,
+                &mut plain,
+                &mut plain_stream,
+                &mut plain_event,
+                &mut plain_timeline
+            ),
+            Some("hello\n".to_string())
+        );
+        assert!(!plain_event);
+        assert_eq!(plain, "hello\n");
+    }
+
+    #[test]
+    fn codex_commands_unwrap_the_shell_and_keep_the_verification_category() {
+        assert_eq!(
+            unwrap_shell_command("/bin/zsh -lc 'cargo build --offline'"),
+            "cargo build --offline"
+        );
+        assert_eq!(unwrap_shell_command("/bin/bash -c \"ls -la\""), "ls -la");
+        // 不套 shell 的命令原样返回；没带 `c` 的开关不是执行脚本。
+        assert_eq!(
+            unwrap_shell_command("cargo test --offline"),
+            "cargo test --offline"
+        );
+        assert_eq!(unwrap_shell_command("/bin/zsh -l ls"), "/bin/zsh -l ls");
+        // 整段没被一对引号包起来（里面还有引号）时不硬拆。
+        assert_eq!(
+            unwrap_shell_command("/bin/zsh -lc 'ls' 'src'"),
+            "/bin/zsh -lc 'ls' 'src'"
+        );
+        // 验证命令：和内置模型的 run_command 一样标成「编译验证」。
+        let (name, detail, category) =
+            command_step("/bin/zsh -lc 'cargo build --offline && echo done'");
+        assert_eq!(name, "run_command");
+        assert_eq!(detail, "cargo build --offline");
+        assert_eq!(
+            category,
+            Some(crate::agent::command_tools::verification_category())
+        );
+        // 普通命令：没有分类，细节就是命令本身。
+        let (_, detail, category) = command_step("/bin/zsh -lc 'ls -1 src | head -3'");
+        assert_eq!(detail, "ls -1 src | head -3");
+        assert_eq!(category, None);
+        // 非 0 退出码：卡片标红，输出后面写上退出码。
+        let trace = command_trace("/bin/zsh -lc 'ls nope'", "ls: nope: No such file\n", Some(2));
+        assert!(trace.failed);
+        assert!(trace.preview.contains("退出码 2"));
     }
 
     #[test]

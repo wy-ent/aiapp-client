@@ -6,6 +6,7 @@ pub mod connectors;
 pub mod dev;
 pub mod git_panel;
 pub mod items;
+pub mod menu_bar;
 pub mod mode_select;
 pub mod mode_switch;
 pub mod normal;

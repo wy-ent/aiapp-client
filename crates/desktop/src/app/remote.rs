@@ -12,7 +12,7 @@ use crate::workspace::git::{self, DiffStats, GitCommit, GitStatus};
 use crate::core::prefs::{self, AuthMethod, HostConfig};
 use crate::remote::ssh;
 use crate::workspace::target::{RemoteTarget, WorkspaceTarget};
-use crate::workspace::{self, TreeNode};
+use crate::workspace;
 use super::git::patches_from_status_for;
 use super::shell::{set_input, window_title};
 use super::state::{
@@ -250,12 +250,14 @@ impl App {
                 }
                 this.ws.statuses = statuses;
                 match tree {
-                    Ok(tree) => {
-                        this.ws.tree = tree;
+                    Ok(scan) => {
+                        this.ws.tree = scan.nodes;
+                        this.ws.tree_truncated = scan.truncated;
                         this.ws.tree_error = None;
                     }
                     Err(err) => {
                         this.ws.tree.clear();
+                        this.ws.tree_truncated = false;
                         this.ws.tree_error = Some(err);
                     }
                 }
@@ -325,12 +327,14 @@ impl App {
         self.apply_remote_title(snapshot.title.clone(), window, cx);
         self.ws.statuses = snapshot.statuses;
         match snapshot.tree {
-            Ok(tree) => {
-                self.ws.tree = tree;
+            Ok(scan) => {
+                self.ws.tree = scan.nodes;
+                self.ws.tree_truncated = scan.truncated;
                 self.ws.tree_error = None;
             }
             Err(err) => {
                 self.ws.tree.clear();
+                self.ws.tree_truncated = false;
                 self.ws.tree_error = Some(err);
             }
         }

@@ -16,7 +16,7 @@ use crate::core::prefs;
 use crate::preview;
 use crate::remote::ssh;
 use crate::workspace::target::{RemoteTarget, WorkspaceTarget};
-use crate::workspace::{self, TreeNode};
+use crate::workspace;
 use super::remote::{
     browse_items_from_entries, join_remote_path, parse_remote_project_key, remote_parent_path,
 };
@@ -42,7 +42,7 @@ pub(crate) struct WorkspaceRefresh {
     pub(crate) remote: Option<String>,
     pub(crate) version: String,
     pub(crate) statuses: HashMap<String, char>,
-    pub(crate) tree: Result<Vec<TreeNode>, String>,
+    pub(crate) tree: Result<workspace::TreeScan, String>,
     pub(crate) selected: Option<(String, bool)>,
     pub(crate) diff_stats: DiffStats,
     pub(crate) diff_text: String,
@@ -175,12 +175,14 @@ impl App {
         let statuses = self.ws.target().tree_status_map(&self.git.status);
         self.ws.statuses = statuses.clone();
         match self.ws.target().scan_tree(&self.ws.expanded, &statuses) {
-            Ok(tree) => {
-                self.ws.tree = tree;
+            Ok(scan) => {
+                self.ws.tree = scan.nodes;
+                self.ws.tree_truncated = scan.truncated;
                 self.ws.tree_error = None;
             }
             Err(err) => {
                 self.ws.tree.clear();
+                self.ws.tree_truncated = false;
                 self.ws.tree_error = Some(err);
             }
         }
@@ -266,12 +268,14 @@ impl App {
         }
         self.ws.statuses = snapshot.statuses;
         match snapshot.tree {
-            Ok(tree) => {
-                self.ws.tree = tree;
+            Ok(scan) => {
+                self.ws.tree = scan.nodes;
+                self.ws.tree_truncated = scan.truncated;
                 self.ws.tree_error = None;
             }
             Err(err) => {
                 self.ws.tree.clear();
+                self.ws.tree_truncated = false;
                 self.ws.tree_error = Some(err);
             }
         }
@@ -1350,12 +1354,14 @@ impl App {
         let statuses = target.tree_status_map(&status);
         self.ws.statuses = statuses.clone();
         match target.scan_tree(&expanded, &statuses) {
-            Ok(tree) => {
-                self.ws.tree = tree;
+            Ok(scan) => {
+                self.ws.tree = scan.nodes;
+                self.ws.tree_truncated = scan.truncated;
                 self.ws.tree_error = None;
             }
             Err(err) => {
                 self.ws.tree.clear();
+                self.ws.tree_truncated = false;
                 self.ws.tree_error = Some(err);
             }
         }

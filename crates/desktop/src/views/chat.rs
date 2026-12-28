@@ -2559,6 +2559,9 @@ fn render_status_panel(app: &App, compact: bool, cx: &mut Context<App>) -> AnyEl
                     let is_active = preview_rel.as_deref() == Some(patch.rel.as_str());
                     h_flex()
                         .id(("chat-patch-row", index))
+                        // 状态面板内容区是滚动容器：行必须 flex_shrink_0，否则改动
+                        // 一多（几十个文件）每行会被压扁成一两像素。
+                        .flex_shrink_0()
                         .w_full()
                         .gap(px(6.))
                         .items_center()
@@ -2717,6 +2720,7 @@ fn render_status_panel(app: &App, compact: bool, cx: &mut Context<App>) -> AnyEl
                 blocks = blocks.child(
                     h_flex()
                         .id(("chat-plan-header", slot_index))
+                        .flex_shrink_0()
                         .w_full()
                         .items_center()
                         .gap(px(6.))
@@ -2757,6 +2761,7 @@ fn render_status_panel(app: &App, compact: bool, cx: &mut Context<App>) -> AnyEl
                                 _ => theme::INK,
                             };
                             h_flex()
+                                .flex_shrink_0()
                                 .w_full()
                                 .items_start()
                                 .gap(px(6.))
@@ -2792,6 +2797,7 @@ fn render_status_panel(app: &App, compact: bool, cx: &mut Context<App>) -> AnyEl
                 rows = rows.child(
                     h_flex()
                         .id(("chat-artifact-row", index))
+                        .flex_shrink_0()
                         .w_full()
                         .items_center()
                         .gap(px(6.))

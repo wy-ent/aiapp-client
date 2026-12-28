@@ -302,7 +302,11 @@ fn lock_target(target: &WorkspaceTarget, path: &str) -> Option<fs_guard::PathLoc
 ///
 /// 顺带把这个文件登记到本对话的影分支上（[`crate::workspace::conv_branch`]），
 /// 于是对话结束时可以说清楚「这条对话一共改了哪几个文件」。
+///
+/// 另外不论本地还是远程都记一份在内存里（[`crate::workspace::app_edits`]）：回合
+/// 收尾的自动暂存要按这份名单 `git add`，远程工作区没有本地磁盘可写，只能靠它。
 fn record_edit_in(target: &WorkspaceTarget, state: &ToolState, path: &str) {
+    crate::workspace::app_edits::note(&target.project_key(), &state.scope, path);
     let Some(root) = target.local_path() else {
         return;
     };

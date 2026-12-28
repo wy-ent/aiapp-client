@@ -144,6 +144,7 @@ You can browse and install extra skills here:
 | `docs/plans/project-subproject.md` | 项目里的子项目（多仓库工作区下把某个仓库挂在总项目下单独开聊；侧栏按总项目分组、子项目缩进嵌套与折叠；总项目 ⋮ 菜单 / 「打开子项目」弹窗；子项目「关闭子项目」；对话页页头面包屑与「子项目」胶囊；**远程项目同样支持**：后台 SSH 扫远程仓库 + 分支、弹窗扫描中 / 出错态） | `chat/mod.rs`、`app/state.rs`、`app/shell.rs`、`app/project.rs`、`app/workspace.rs`、`app/remote.rs`、`views/dev.rs`、`workspace/git.rs`、`workspace/target.rs`、`remote/ssh.rs` |
 | `docs/plans/project-name-color.md` | 侧栏项目名称配色（项目名按项目上色：没设过色按项目 key 自动配色、同一项目每次启动同色；⋮ 菜单里一排色点 + 「自定义颜色…」`#RRGGBB` 输入框 + 「自动」复位；深色主题下过暗的颜色自动提亮） | `chat/mod.rs`、`ui/theme.rs`、`app/state.rs`、`app/shell.rs`、`app/project.rs`、`views/dev.rs` |
 | `docs/plans/workbench-bottom-tools.md` | 工作台底部工具区改造（语言服务从编辑器底部挪到窗口最底部状态栏、两张卡片贴状态栏上方靠右弹出；编辑器换文件时显式打开行号槽；终端面板「＋」多开（上限 6 个）、标签切换与关闭、回滚各 400 行、订阅随会话释放） | `app/state.rs`、`app/workspace.rs`、`app/shell.rs`、`app/project.rs`、`app/tests.rs`、`views/workbench.rs`、`views/dev.rs` |
+| `docs/plans/file-menu-open-file.md` | 文件菜单与打开文件（菜单栏：macOS 系统菜单栏 `cx.set_menus`，Windows / Linux 窗口内菜单行 + `NativeMenu`；打开文件：菜单 / 拖到 Dock 图标与 Windows exe（argv、`on_open_urls`）/ 拖进窗口 `on_drop` / 最近打开；工作区外文件开成带「外部」标记的标签；`scripts/package-macos.sh` 打 `aiapp.app`） | `core/prefs.rs`、`workspace/mod.rs`、`app/files.rs`、`app/menu.rs`、`app/state.rs`、`app/shell.rs`、`app/workspace.rs`、`app/settings.rs`、`views/menu_bar.rs`、`views/workbench.rs`、`views/dev.rs`、`main.rs`、`scripts/package-macos.sh` |
 
 ### 大文件规则（重要）
 
@@ -227,6 +228,8 @@ cd crates/desktop && cargo build --release --offline
 | `team.rs` | 团队协作与群聊 |
 | `project.rs` | 项目详情页与项目级动作 |
 | `workspace.rs` | 工作区、文件树、标签页、终端、打开目录弹窗 |
+| `files.rs` | 打开文件：菜单 / 拖放 / 命令行 / 最近打开（工作区外文件开成外部标签） |
+| `menu.rs` | 菜单栏：`文件 / 编辑 / 视图 / 窗口 / 帮助` 的菜单模型、菜单动作与快捷键 |
 | `git.rs` | Git 与 AI 补丁（状态、暂存、提交、推送） |
 | `remote.rs` | 远程 SSH：主机配置、连接、远端终端、端口转发 |
 | `preview.rs` | 预览服务与内置浏览器面板 |
