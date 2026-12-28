@@ -153,6 +153,15 @@ Docker Compose：
 docker compose up -d
 ```
 
+发版（GitHub Actions 按标签触发）：
+
+```bash
+git tag -a v0.1.0-alpha.2 -m "aiapp desktop 0.1.0-alpha.2"
+git push origin v0.1.0-alpha.2   # 编译 macOS(arm64/x64) + Windows，并自动建 GitHub Release
+```
+
+标签必须打在包含 `.github/workflows/desktop.yml` 的提交上，否则 GitHub 找不到工作流不会跑。
+
 ## 环境要求
 
 - Rust 1.75+（桌面端需要 Xcode Command Line Tools / WebView2；移动端需要 Xcode / Android Studio + SDK）
