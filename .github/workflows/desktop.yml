@@ -41,8 +41,10 @@ jobs:
           # macos-latest = Apple Silicon（arm64）
           - runner: macos-latest
             artifact: aiapp-macos-arm64
-          # macos-13 = Intel（x86_64）
-          - runner: macos-13
+          # Intel（x86_64）：`macos-13` 已被 GitHub 下线，标签会直接报「找不到
+          # 运行器」，那个矩阵任务一失败，下面的 release job 就跟着跳过——所以这里
+          # 必须用仍然在架的 `macos-15-intel`。
+          - runner: macos-15-intel
             artifact: aiapp-macos-x64
     runs-on: ${{ matrix.runner }}
     env:
@@ -181,7 +183,10 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/')
+    # 三个平台里有一个失败也照样发：`!cancelled()` 让本 job 不被 needs 的失败拦住，
+    # 已编好的平台产物先挂上去（少一个平台总比 Releases 空着好）；全部失败时下面
+    # 下载不到任何产物会自然报错。
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') }}
     needs: [macos, windows]
     runs-on: ubuntu-latest
     permissions:
@@ -191,8 +196,11 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+          pattern: aiapp-*
 
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*.zip
           generate_release_notes: true
+          # -alpha / -rc 这类标签标记成预发布，不占「Latest」。
+          prerelease: ${{ contains(github.ref_name, '-') }}
