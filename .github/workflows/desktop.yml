@@ -2,8 +2,12 @@ name: desktop
 
 # 桌面客户端（crates/desktop，GPUI 原生外壳）在 macOS + Windows 上的自动编译。
 #
+#   - 推版本标签（v0.1.0 / 1.2.3 都行）：编译 + 打包，并自动创建 GitHub Release
+#     附上各平台的 zip
 #   - pull_request / 手动触发：只编译 + 打包，产物存在 Actions 的 artifact 里
-#   - 推 v* 标签：编译完自动创建 GitHub Release 并附上各平台的 zip
+#
+# 注意：标签必须打在已经包含本文件的提交上（即 ce2f192 之后的提交）。打在更早的
+# 提交上，那个提交里根本没有 .github/workflows，GitHub 找不到工作流就不会跑。
 #
 # macOS 默认做 ad-hoc 签名（本机构建默认就是这样，够内部使用）；配了 Apple 证书
 # 相关 Secrets 之后自动换成 Developer ID 签名 + 公证（对外分发的用户双击能开）：
@@ -15,7 +19,10 @@ name: desktop
 on:
   workflow_dispatch:
   push:
-    tags: ["v*"]
+    tags:
+      # 版本标签两种写法都认：v0.1.0 / v1.2.3-rc.1 以及不带 v 的 1.2.3。
+      - "v*"
+      - "[0-9]*"
   pull_request:
     paths:
       - "crates/desktop/**"
@@ -62,7 +69,7 @@ jobs:
           cache-on-failure: true
           # 只在默认分支和 tag 上写缓存：每个 PR 分支各存一份会很快挤满仓库 10 GB 的
           # 缓存上限，而 PR 读默认分支那份已经够（依赖没改就全命中）。
-          save-if: "${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/v') }}"
+          save-if: "${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/') }}"
 
       # CI 有网络，不用 --offline（本地开发用 --offline）。
       # 不加 --locked：crates/desktop/Cargo.lock 目前被 .gitignore 忽略、不在版本库里，
@@ -153,7 +160,7 @@ jobs:
           cache-on-failure: true
           # 只在默认分支和 tag 上写缓存：每个 PR 分支各存一份会很快挤满仓库 10 GB 的
           # 缓存上限，而 PR 读默认分支那份已经够（依赖没改就全命中）。
-          save-if: "${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/v') }}"
+          save-if: "${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/') }}"
 
       - name: 构建 release
         working-directory: crates/desktop
@@ -174,7 +181,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/')
     needs: [macos, windows]
     runs-on: ubuntu-latest
     permissions:
