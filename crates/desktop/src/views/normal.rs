@@ -1013,7 +1013,7 @@ fn app_mark(letter: &'static str, size: f32, bg: u32) -> Div {
 
 /// AI 页的「新对话」首页：只有一句问候、一个输入框（模型选择贴在发送按钮旁边），
 /// 下面是「从模板开始」（应用市场那 6 个模板）与「最近的应用」。
-fn new_chat_home(app: &mut App, _window: &mut Window, cx: &mut Context<App>) -> AnyElement {
+fn new_chat_home(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
     // 首次进入这个项目的对话界面时后台检测一次可运行目标（同一项目只扫一次）。
     app.ensure_run_targets_auto(cx);
 
@@ -1060,6 +1060,14 @@ fn new_chat_home(app: &mut App, _window: &mut Window, cx: &mut Context<App>) -> 
         column = column.child(tray);
     }
 
+    // 「选择元素」（调试模式才有）：和对话页的输入框一样摆在输入框里右下角，
+    // 紧挨模型选择；点一下进入拾取模式，选中的元素照样写成一行塞进这个输入框。
+    let select_element = if app.prefs.debug_mode {
+        let picking = app.app_element_picking(window, cx);
+        Some(crate::views::dev::select_element_button(picking, cx))
+    } else {
+        None
+    };
     // 输入框：与对话页共用同一个 `ws.ai_input`（Enter 发送、Shift+Enter 换行、
     // 草稿随对话保存都照旧）。
     let composer = v_flex()
@@ -1088,6 +1096,7 @@ fn new_chat_home(app: &mut App, _window: &mut Window, cx: &mut Context<App>) -> 
                 .gap(px(8.))
                 .items_center()
                 .child(div().flex_1())
+                .when_some(select_element, |s, el| s.child(el))
                 .child(crate::views::chat::model_picker_chip(app, false, cx))
                 .child(
                     div()
