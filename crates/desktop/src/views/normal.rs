@@ -10,7 +10,10 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::app::{App, AppsTab, MarketSync, Modal, NormalNav, NormalSettingsTab, Screen};
+use crate::app::{
+    App, AppsTab, MarketFilter, MarketSync, Modal, NormalNav, NormalSettingsTab, Screen,
+};
+use crate::core::market::MarketSource;
 use crate::chat;
 use crate::core::prefs::{Language, ThemeMode};
 use crate::ui::theme;
@@ -345,6 +348,13 @@ fn normal_topbar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> A
         )
         .children(run_chip)
         .children(run_button)
+        // 调试模式的「选择元素」：与「运行」并排放在右上角（新对话首页的输入框里
+        // 不再有它）。
+        .children(if show_run {
+            crate::views::dev::select_element_slot(app, window, cx)
+        } else {
+            None
+        })
         .child(
             ui::icon_btn(
                 "normal-bell",
@@ -385,6 +395,7 @@ fn settings_tab_label(tab: NormalSettingsTab) -> &'static str {
         NormalSettingsTab::Connectors => crate::ui::i18n::tr("连接器", "Connectors"),
         NormalSettingsTab::Agents => crate::ui::i18n::tr("智能体", "Agents"),
         NormalSettingsTab::Team => crate::ui::i18n::tr("团队版", "Team edition"),
+        NormalSettingsTab::Debug => crate::ui::i18n::tr("调试", "Debug"),
     }
 }
 
@@ -479,6 +490,15 @@ fn normal_settings(app: &mut App, window: &mut Window, cx: &mut Context<App>) ->
             NormalSettingsTab::Backup,
             cx,
         ))
+        .child(div().px(px(8.)).py(px(6.)).mt(px(6.)).child(ui::eyebrow(crate::ui::i18n::tr("开发", "Development"), theme::INK_4)))
+        .child(nav_item(
+            "normal-settings-debug",
+            IconName::Bug,
+            crate::ui::i18n::tr("调试", "Debug"),
+            tab == NormalSettingsTab::Debug,
+            NormalSettingsTab::Debug,
+            cx,
+        ))
         .child(div().px(px(8.)).py(px(6.)).mt(px(6.)).child(ui::eyebrow(crate::ui::i18n::tr("关于", "About"), theme::INK_4)))
         .child(nav_item(
             "normal-settings-about",
@@ -508,15 +528,7 @@ fn normal_settings(app: &mut App, window: &mut Window, cx: &mut Context<App>) ->
     let body = match tab {
         NormalSettingsTab::About => about_and_advanced(app, window, cx),
         NormalSettingsTab::Team => crate::views::team::team_card(app, cx),
-        NormalSettingsTab::Api => simple_settings_card(
-            crate::ui::i18n::tr("大模型 API", "Model API"),
-            crate::ui::i18n::tr("应用与对话使用的本地模型配置。", "Local model configuration used by apps and chats."),
-            &[
-                (crate::ui::i18n::tr("服务提供方", "Provider"), "DeepSeek", false),
-                (crate::ui::i18n::tr("模型", "Model"), "deepseek-chat", true),
-                ("API Key", crate::ui::i18n::tr("已配置 · 仅保存在本机", "Configured · stored locally only"), false),
-            ],
-        ),
+        NormalSettingsTab::Api => crate::views::settings::model_api_section(app, cx),
         NormalSettingsTab::Appearance => appearance_settings(app, window, cx),
         NormalSettingsTab::Backup => simple_settings_card(
             crate::ui::i18n::tr("数据与备份", "Data & backup"),
@@ -534,6 +546,7 @@ fn normal_settings(app: &mut App, window: &mut Window, cx: &mut Context<App>) ->
         ),
         NormalSettingsTab::Connectors => crate::views::connectors::connectors_card(app, cx),
         NormalSettingsTab::Agents => crate::views::agents::agents_page(app, cx),
+        NormalSettingsTab::Debug => crate::views::settings::debug_card(app, cx),
         NormalSettingsTab::Help => simple_settings_card(
             crate::ui::i18n::tr("帮助与反馈", "Help & Feedback"),
             crate::ui::i18n::tr("遇到问题时可以先查看常见问题。", "Check the FAQ first when you run into issues."),
@@ -543,6 +556,12 @@ fn normal_settings(app: &mut App, window: &mut Window, cx: &mut Context<App>) ->
                 (crate::ui::i18n::tr("反馈方式", "Feedback"), crate::ui::i18n::tr("设置 → 帮助与反馈", "Settings → Help & Feedback"), false),
             ],
         ),
+    };
+
+    // 「大模型 API」是模型列表 + 编辑器两栏，需要更宽的内容区；其余页保持 780。
+    let content_w = match tab {
+        NormalSettingsTab::Api => 1000.,
+        _ => 780.,
     };
 
     h_flex()
@@ -560,7 +579,7 @@ fn normal_settings(app: &mut App, window: &mut Window, cx: &mut Context<App>) ->
                 .child(
                     v_flex()
                         .w_full()
-                        .max_w(px(780.))
+                        .max_w(px(content_w))
                         .p(px(24.))
                         .gap(px(16.))
                         .child(body),
@@ -617,7 +636,7 @@ fn about_and_advanced(
             ))
             .child(ui::hline(theme::LINE_SOFT))
             .child(about_row(
-                crate::ui::i18n::tr("预览与小程序", "Preview & mini apps"),
+                crate::ui::i18n::tr("预览与应用", "Preview & mini apps"),
                 crate::ui::i18n::tr("停靠右侧面板，打开时启动、关闭即释放", "Docks on the right panel; starts on open and frees resources on close"),
                 false,
             ))
@@ -895,7 +914,7 @@ fn normal_page(
 
 /// 「应用市场」的 6 个模板：市场页的卡片与新对话首页的「从模板开始」共用这一份。
 /// 返回 (名称, 说明, 标签, 图标, 点一下填进输入框的那句话)。
-fn market_templates() -> [(&'static str, &'static str, &'static str, IconName, &'static str); 6] {
+pub(crate) fn market_templates() -> [(&'static str, &'static str, &'static str, IconName, &'static str); 6] {
     [
         (
             tr("客户管理", "Customer management"),
@@ -995,7 +1014,7 @@ fn recent_apps() -> [(&'static str, &'static str, &'static str, u32, &'static st
 }
 
 /// 应用卡片左上角的品牌色方块：底色 + 名字首字。
-fn app_mark(letter: &'static str, size: f32, bg: u32) -> Div {
+fn app_mark(letter: impl Into<SharedString>, size: f32, bg: u32) -> Div {
     div()
         .size(px(size))
         .rounded(px(size * 0.28))
@@ -1008,7 +1027,7 @@ fn app_mark(letter: &'static str, size: f32, bg: u32) -> Div {
         .font_weight(ui::ui_semibold())
         .line_height(relative(1.))
         .text_color(c(theme::SURFACE))
-        .child(letter)
+        .child(letter.into())
 }
 
 /// AI 页的「新对话」首页：只有一句问候、一个输入框（模型选择贴在发送按钮旁边），
@@ -1056,20 +1075,20 @@ fn new_chat_home(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> A
     }
 
     // 模型选择展开的那一盘：与对话页同一个（`ChatTray::Model`），开在输入框上方。
-    if let Some(tray) = crate::views::chat::render_tray(app, false, cx) {
+    if let Some(tray) = crate::views::chat::render_tray(app, window, false, cx) {
         column = column.child(tray);
     }
 
-    // 「选择元素」（调试模式才有）：和对话页的输入框一样摆在输入框里右下角，
-    // 紧挨模型选择；点一下进入拾取模式，选中的元素照样写成一行塞进这个输入框。
-    let select_element = if app.prefs.debug_mode {
-        let picking = app.app_element_picking(window, cx);
-        Some(crate::views::dev::select_element_button(picking, cx))
-    } else {
-        None
-    };
+    // 输入框左下角工作区入口的下拉：与对话页同一个（`dev::bind_project_menu`），
+    // 开在输入框上方、左对齐 —— 首页上还没聊过的对话也能直接挑工作区，挑完入口就写
+    // 那个工作区（项目名 / 临时文件夹名）。
+    if app.chat_bind_menu_open && crate::views::chat::workspace_entry_visible(app, false) {
+        column = column.child(crate::views::dev::bind_project_menu(app, cx));
+    }
+
     // 输入框：与对话页共用同一个 `ws.ai_input`（Enter 发送、Shift+Enter 换行、
-    // 草稿随对话保存都照旧）。
+    // 草稿随对话保存都照旧）。附件（拖进来的图片 / 文件、「+」选进来的文件）与对话页
+    // 是同一份状态：同一条附件条、同一个落点高亮。
     let composer = v_flex()
         .w_full()
         .rounded(px(16.))
@@ -1079,54 +1098,111 @@ fn new_chat_home(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> A
         .shadow_md()
         .p(px(14.))
         .gap(px(12.))
-        .child(
-            div().w_full().min_h(px(56.)).child(
-                Textarea::new(&app.ws.ai_input)
-                    .appearance(false)
-                    .bordered(false)
-                    .w_full()
-                    .px(px(2.))
-                    .text_size(px(13.))
-                    .text_color(c(theme::INK)),
-            ),
-        )
-        .child(
-            ui::h_flex()
-                .w_full()
-                .gap(px(8.))
-                .items_center()
-                .child(div().flex_1())
-                .when_some(select_element, |s, el| s.child(el))
-                .child(crate::views::chat::model_picker_chip(app, false, cx))
-                .child(
-                    div()
-                        .id("home-send")
-                        .size(px(30.))
-                        .flex_shrink_0()
-                        .rounded(px(9.))
-                        .bg(c(theme::BRAND))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(c(theme::BRAND_600)))
-                        .child(ui::icon(IconName::Send, 14., theme::SURFACE))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let text = this.ws.ai_input.read(cx).value().to_string();
-                            if text.trim().is_empty() {
-                                return;
-                            }
-                            this.ws.ai_input.update(cx, |state, cx| {
-                                state.set_value(String::new(), window, cx)
-                            });
-                            this.send_ai_message(&text, window, cx);
-                        })),
+        .when(app.chat_drop.is_some(), |s| {
+            s.border_dashed()
+                .border_color(c(theme::BRAND))
+                .bg(c(theme::BRAND_50))
+        })
+        .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+            this.drop_paths_on_composer(paths.paths(), window, cx);
+        }))
+        .on_drag_move::<ExternalPaths>(cx.listener(
+            |this, ev: &DragMoveEvent<ExternalPaths>, _window, cx| {
+                let summary = if ev.bounds.contains(&ev.event.position) {
+                    ev.dragged_item()
+                        .downcast_ref::<ExternalPaths>()
+                        .and_then(|paths| crate::app::drop_summary_of(paths.paths()))
+                } else {
+                    None
+                };
+                if this.chat_drop != summary {
+                    this.chat_drop = summary;
+                    cx.notify();
+                }
+            },
+        ))
+        .on_file_drop_exit(cx.listener(|this, _: &FileDropEvent, _window, cx| {
+            if this.chat_drop.is_some() {
+                this.chat_drop = None;
+                cx.notify();
+            }
+        }));
+    let composer = match app.chat_drop {
+        Some(drop) => composer.child(crate::views::chat::drop_target_hint(&drop)),
+        None => composer
+            .when_some(
+                crate::views::chat::attachment_strip(app, false, cx),
+                |s, strip| s.child(strip),
+            )
+            .child(
+                div().w_full().min_h(px(56.)).child(
+                    Textarea::new(&app.ws.ai_input)
+                        .appearance(false)
+                        .bordered(false)
+                        .w_full()
+                        .px(px(2.))
+                        .text_size(px(13.))
+                        .text_color(c(theme::INK)),
                 ),
-        );
+            )
+            .child(
+                ui::h_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .items_center()
+                    // 左下角是工作区入口（与对话页同一个 `workspace_chip`：没选工作区
+                    // 时写「选择工作区」，选过之后写那个工作区），「+」紧挨着它。
+                    .when_some(
+                        crate::views::chat::workspace_chip(app, false, cx),
+                        |s, chip| s.child(chip),
+                    )
+                    .child(crate::views::chat::attach_plus_button(app, false, cx))
+                    .child(div().flex_1())
+                    .child(crate::views::chat::model_picker_chip(app, false, cx))
+                    .child(
+                        div()
+                            .id("home-send")
+                            .size(px(30.))
+                            .flex_shrink_0()
+                            .rounded(px(9.))
+                            .bg(c(theme::BRAND))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c(theme::BRAND_600)))
+                            .child(ui::icon(IconName::Send, 14., theme::SURFACE))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let text = this.ws.ai_input.read(cx).value().to_string();
+                                if text.trim().is_empty() && this.pending_attachments().is_empty() {
+                                    return;
+                                }
+                                this.ws.ai_input.update(cx, |state, cx| {
+                                    state.set_value(String::new(), window, cx)
+                                });
+                                this.send_ai_message(&text, window, cx);
+                            })),
+                    ),
+            ),
+    };
 
     // 从模板开始：应用市场那 6 个模板，点一下把描述填进输入框。
+    // 初始引导里勾过的模板排在最前（`prefs.onboarding_picks` 里的 `tpl:…`）。
+    let templates_all = market_templates();
+    let mut order: Vec<usize> = Vec::new();
+    for index in crate::core::onboarding::picked_template_indices(&app.prefs.onboarding_picks) {
+        if index < templates_all.len() && !order.contains(&index) {
+            order.push(index);
+        }
+    }
+    for index in 0..templates_all.len() {
+        if !order.contains(&index) {
+            order.push(index);
+        }
+    }
     let mut tpl_row = h_flex().flex_wrap().gap(px(8.));
-    for (index, (name, _desc, _tag, icon, prompt)) in market_templates().into_iter().enumerate() {
+    for (index, tpl_index) in order.into_iter().enumerate() {
+        let (name, _desc, _tag, icon, prompt) = templates_all[tpl_index];
         tpl_row = tpl_row.child(
             h_flex()
                 .id(("home-template", index))
@@ -1173,7 +1249,7 @@ fn new_chat_home(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> A
                         .child(tr("全部模板 ›", "All templates ›"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.normal_nav = NormalNav::Apps;
-                            this.normal_apps_tab = AppsTab::Market;
+                            this.normal_apps_tab = AppsTab::Plugins;
                             cx.notify();
                         })),
                 ),
@@ -1291,22 +1367,30 @@ fn page_header(title: &'static str, subtitle: &'static str) -> AnyElement {
         .into_any_element()
 }
 
-/// 「应用」页：我的应用与市场合成一页，页内用两个标签页切换。
+/// 「应用」页：三个标签页 —— 我的应用 / 应用 / 插件。
 ///
-/// 团队版（当前空间是组织）下第二个标签页是「团队市场」，数据来自组织服务的
-/// `GET /api/market`；个人版 / 未登录时还是原来的「应用市场」模板。
+/// 「应用」与「插件」都是市场，只是按 `kind` 分开：各自的卡片、分类与数量各算一套。
+/// 来源默认是「自动」：登录了组织就先把组织内的排在最前，再补国内 · CNB
+/// （CNB 取不到换国际 · GitHub）。
 fn apps_page(app: &mut App, cx: &mut Context<App>) -> AnyElement {
+    // 应用清单来自磁盘上的 `app.json`：进这一页时扫一次（列表空 = 还没扫过）。
+    if app.apps_list.is_empty() {
+        app.refresh_apps(cx);
+    }
     let team_mode = app.team_login.in_team_space();
     let tab = app.normal_apps_tab;
-    // 进「团队市场」标签页就自动同步一次（还没同步过的时候）。
-    if team_mode && tab == AppsTab::Market && app.team_login.market.sync == MarketSync::Idle {
-        app.sync_team_market(cx);
+    if tab != AppsTab::Mine {
+        // 组织内那份跟着登录状态走：还没同步过就同步一次。
+        if team_mode && app.team_login.market.sync == MarketSync::Idle {
+            app.sync_team_market(cx);
+        }
+        app.sync_market(cx);
     }
 
     let subtitle = if team_mode {
         tr(
-            "我的应用与团队共享的应用都在这一个页面。",
-            "Your apps and the apps shared in the team all live on this page.",
+            "我的应用、组织内与公开市场的应用都在这一个页面。",
+            "Your apps, the org market and the public market all live on this page.",
         )
     } else {
         tr(
@@ -1315,26 +1399,11 @@ fn apps_page(app: &mut App, cx: &mut Context<App>) -> AnyElement {
         )
     };
 
-    let market_label = if team_mode {
-        tr("团队市场", "Team market")
-    } else {
-        tr("应用市场", "Marketplace")
-    };
-    let market_count = if team_mode {
-        app.team_login
-            .market
-            .apps
-            .iter()
-            .filter(|item| app.prefs.team_app_scope_allows(
-                app.team_login.viewer_id(),
-                &item.owner,
-            ))
-            .count()
-    } else {
-        market_templates().len()
-    };
+    let mine_count = app.installed_apps().len() + app.installed_plugins().len();
+    let apps_count = app.market_cards(crate::apps::AppKind::App).len();
+    let plugins_count = app.market_cards(crate::apps::AppKind::Plugin).len();
 
-    let mut tabs = h_flex()
+    let tabs = h_flex()
         .w_full()
         .items_center()
         .gap(px(18.))
@@ -1343,28 +1412,32 @@ fn apps_page(app: &mut App, cx: &mut Context<App>) -> AnyElement {
         .child(apps_tab(
             "apps-tab-mine",
             tr("我的应用", "My apps"),
-            recent_apps().len(),
+            mine_count,
             tab == AppsTab::Mine,
             AppsTab::Mine,
             cx,
         ))
         .child(apps_tab(
-            "apps-tab-market",
-            market_label,
-            market_count,
-            tab == AppsTab::Market,
-            AppsTab::Market,
+            "apps-tab-apps",
+            tr("应用", "Apps"),
+            apps_count,
+            tab == AppsTab::Apps,
+            AppsTab::Apps,
+            cx,
+        ))
+        .child(apps_tab(
+            "apps-tab-plugins",
+            tr("插件", "Plugins"),
+            plugins_count,
+            tab == AppsTab::Plugins,
+            AppsTab::Plugins,
             cx,
         ))
         .child(div().flex_1());
-    if team_mode && tab == AppsTab::Market {
-        tabs = tabs.child(team_market_tail(app, cx));
-    }
 
     let body = match tab {
         AppsTab::Mine => my_apps_grid(app, cx),
-        AppsTab::Market if team_mode => team_market_body(app, cx),
-        AppsTab::Market => market_templates_grid(),
+        _ => market_page(app, tab, cx),
     };
 
     v_flex()
@@ -1385,6 +1458,578 @@ fn apps_page(app: &mut App, cx: &mut Context<App>) -> AnyElement {
         )
         .child(tabs)
         .child(body)
+        .into_any_element()
+}
+
+/// 市场页（应用或插件）：分类筛选 + 来源下拉 + 卡片。
+fn market_page(app: &mut App, tab: AppsTab, cx: &mut Context<App>) -> AnyElement {
+    let kind = tab.kind().unwrap_or(crate::apps::AppKind::Plugin);
+    let cards = app.market_cards(kind);
+    let filter = app.market_filter.clone();
+
+    // 「已安装」在插件页里是管理行（启用 / 升级 / 卸载），应用页里是自己做的那些卡片。
+    if filter == MarketFilter::Installed {
+        return match kind {
+            crate::apps::AppKind::Plugin => {
+                let body = plugin_manager(app, cx);
+                v_flex()
+                    .w_full()
+                    .gap(px(12.))
+                    .child(market_filter_row(app, &cards, cx))
+                    .child(body)
+                    .into_any_element()
+            }
+            crate::apps::AppKind::App => {
+                let installed = app.installed_apps();
+                v_flex()
+                    .w_full()
+                    .gap(px(12.))
+                    .child(market_filter_row(app, &cards, cx))
+                    .child(registry_apps_grid(app, cx, installed))
+                    .into_any_element()
+            }
+        };
+    }
+
+    let visible: Vec<crate::app::MarketCard> = cards
+        .iter()
+        .filter(|card| match &filter {
+            MarketFilter::All | MarketFilter::Installed => true,
+            MarketFilter::Category(name) => card.item.category.trim() == name.as_str(),
+        })
+        .cloned()
+        .collect();
+
+    let mut grid = div().w_full().flex().flex_wrap().gap(px(12.));
+    for card in visible.into_iter() {
+        grid = grid.child(market_card(app, &card, cx));
+    }
+
+    let mut body = v_flex()
+        .w_full()
+        .gap(px(12.))
+        .child(market_filter_row(app, &cards, cx));
+    if grid_has_children(app, kind, &filter) {
+        body = body.child(grid);
+    } else {
+        body = body.child(ui::t(
+            tr("这个筛选下还没有条目。", "Nothing matches this filter yet."),
+            11.5,
+            theme::INK_4,
+        ));
+    }
+    body.into_any_element()
+}
+
+/// 当前筛选下有没有卡片（空的时候给一句话，别留一片空白）。
+fn grid_has_children(app: &App, kind: crate::apps::AppKind, filter: &MarketFilter) -> bool {
+    app.market_cards(kind)
+        .iter()
+        .any(|card| match filter {
+            MarketFilter::All | MarketFilter::Installed => true,
+            MarketFilter::Category(name) => card.item.category.trim() == name.as_str(),
+        })
+}
+
+/// 市场页上面那一行：分类 chip（全部 / 已安装 / 各分类）+ 右侧的来源下拉。
+fn market_filter_row(
+    app: &mut App,
+    cards: &[crate::app::MarketCard],
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let filter = app.market_filter.clone();
+    let total = cards.len();
+    let installed = cards.iter().filter(|card| card.installed).count();
+    let categories = crate::core::market::categories(
+        &cards
+            .iter()
+            .map(|card| card.item.clone())
+            .collect::<Vec<_>>(),
+    );
+
+    let mut row = h_flex().w_full().items_center().gap(px(8.)).flex_wrap();
+    row = row
+        .child(market_filter_chip(
+            "market-filter-all",
+            crate::trf!("全部 {}", "All {}", total),
+            matches!(filter, MarketFilter::All),
+            MarketFilter::All,
+            cx,
+        ))
+        .child(market_filter_chip(
+            "market-filter-installed",
+            crate::trf!("已安装 {}", "Installed {}", installed),
+            matches!(filter, MarketFilter::Installed),
+            MarketFilter::Installed,
+            cx,
+        ));
+    for category in categories {
+        let count = cards
+            .iter()
+            .filter(|card| card.item.category.trim() == category.as_str())
+            .count();
+        let id = SharedString::from(format!("market-filter-cat-{}", category));
+        let selected = matches!(&filter, MarketFilter::Category(name) if name == &category);
+        let next = MarketFilter::Category(category.clone());
+        row = row.child(
+            chip_button(id, format!("{category} {count}"), selected).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.market_filter = next.clone();
+                    this.market_source_open = false;
+                    cx.notify();
+                },
+            )),
+        );
+    }
+    row.child(div().flex_1())
+        .child(market_source_picker(app, cx))
+        .into_any_element()
+}
+
+/// 分类那一枚 chip。
+fn market_filter_chip(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    selected: bool,
+    next: MarketFilter,
+    cx: &mut Context<App>,
+) -> Stateful<Div> {
+    chip_button(SharedString::from(id), label, selected).on_click(cx.listener(
+        move |this, _, _, cx| {
+            this.market_filter = next.clone();
+            this.market_source_open = false;
+            cx.notify();
+        },
+    ))
+}
+
+/// 市场页上那种小 chip 按钮（选中态主色）。
+fn chip_button(id: SharedString, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .h(px(22.))
+        .px(px(9.))
+        .items_center()
+        .flex_shrink_0()
+        .rounded(px(999.))
+        .border_1()
+        .border_color(c(if selected { theme::BRAND_50 } else { theme::LINE }))
+        .bg(c(if selected {
+            theme::BRAND_50
+        } else {
+            theme::SURFACE
+        }))
+        .cursor_pointer()
+        .child(ui::t(
+            label,
+            11.,
+            if selected {
+                theme::BRAND_600
+            } else {
+                theme::INK_3
+            },
+        ))
+}
+
+/// 来源下拉：自动 / 组织内 · XX / 国内 · CNB / 国际 · GitHub。
+fn market_source_picker(app: &mut App, cx: &mut Context<App>) -> AnyElement {
+    let source = app.market_source();
+    let open = app.market_source_open;
+    let org = app.team_login.team_tag();
+    let in_team = app.team_login.in_team_space();
+    let org_items = if in_team { app.org_market_items().len() } else { 0 };
+    let public_items = app.market_items.len();
+    let loading = app.market_loading;
+
+    let button = h_flex()
+        .id("market-source-button")
+        .h(px(28.))
+        .px(px(9.))
+        .gap(px(6.))
+        .items_center()
+        .flex_shrink_0()
+        .rounded(px(7.))
+        .border_1()
+        .border_color(c(if open { theme::BRAND } else { theme::LINE }))
+        .bg(c(if open {
+            theme::BRAND_50
+        } else {
+            theme::SURFACE
+        }))
+        .cursor_pointer()
+        .child(ui::icon(IconName::Globe, 12., theme::INK_4))
+        .child(ui::t(
+            source_display_label(source, org.as_deref()),
+            11.5,
+            if open { theme::BRAND_600 } else { theme::INK_2 },
+        ))
+        .child(ui::icon(IconName::ChevronDown, 11., theme::INK_3))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.market_source_open = !this.market_source_open;
+            cx.notify();
+        }));
+
+    let mut wrap = div().relative().child(button);
+    if !open {
+        return wrap.into_any_element();
+    }
+
+    let mut menu = v_flex()
+        .id("market-source-menu")
+        .absolute()
+        .top(px(32.))
+        .right(px(0.))
+        .w(px(268.))
+        .p(px(6.))
+        .gap(px(1.))
+        .rounded(px(11.))
+        .bg(c(theme::SURFACE))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .shadow_md()
+        .occlude()
+        .child(
+            div().px(px(8.)).py(px(4.)).child(ui::t(
+                tr("市场来源", "Market source"),
+                10.5,
+                theme::INK_4,
+            )),
+        );
+
+    // 「自动」：组织内优先，再补公开来源。
+    let auto_note = if in_team {
+        tr(
+            "组织内优先，再补国内 · CNB；CNB 取不到换 GitHub",
+            "Org first, then CNB; falls back to GitHub",
+        )
+    } else {
+        tr(
+            "先试国内 · CNB，取不到再试国际 · GitHub",
+            "Tries CNB first, falls back to GitHub",
+        )
+    };
+    menu = menu.child(source_option(
+        "market-source-auto",
+        tr("自动", "Auto"),
+        None,
+        None,
+        source == MarketSource::Auto,
+        auto_note,
+        true,
+        cx,
+    ));
+
+    if in_team {
+        menu = menu.child(source_option(
+            "market-source-org",
+            source_display_label(MarketSource::Org, org.as_deref()),
+            None,
+            Some(crate::trf!("{} 个", "{} items", org_items)),
+            source == MarketSource::Org,
+            "",
+            true,
+            cx,
+        ));
+    }
+
+    let public_note = if loading {
+        crate::trf!("正在抓取…", "Fetching…")
+    } else if public_items == 0 {
+        crate::trf!("还没抓到", "Not fetched yet")
+    } else {
+        crate::trf!("{} 个", "{} items", public_items)
+    };
+    let _ = public_note;
+    menu = menu
+        .child(source_option(
+            "market-source-cnb",
+            MarketSource::Cnb.label(),
+            None,
+            Some(crate::trf!("{} 个", "{} items", public_items)),
+            source == MarketSource::Cnb,
+            "",
+            true,
+            cx,
+        ))
+        .child(source_option(
+            "market-source-github",
+            MarketSource::Github.label(),
+            None,
+            Some(crate::trf!("{} 个", "{} items", public_items)),
+            source == MarketSource::Github,
+            "",
+            true,
+            cx,
+        ))
+        .child(
+            div()
+                .h(px(1.))
+                .my(px(4.))
+                .mx(px(4.))
+                .bg(c(theme::LINE_SOFT)),
+        )
+        .child(
+            h_flex()
+                .id("market-source-refresh")
+                .gap(px(8.))
+                .items_center()
+                .px(px(8.))
+                .py(px(7.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
+                .child(ui::icon(IconName::RefreshCw, 13., theme::INK_4))
+                .child(ui::t(
+                    tr("刷新来源列表", "Refresh sources"),
+                    12.,
+                    theme::INK_2,
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.market_source_open = false;
+                    this.market_fetched_at = None;
+                    this.sync_market(cx);
+                    cx.notify();
+                })),
+        );
+
+    wrap = wrap.child(menu);
+    wrap.into_any_element()
+}
+
+/// 来源下拉里的一行：勾选态 + 名字 + 右边数量 + 下面一句说明。
+#[allow(clippy::too_many_arguments)]
+fn source_option(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    _badge: Option<&'static str>,
+    meta: Option<String>,
+    selected: bool,
+    note: &'static str,
+    enabled: bool,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let label = label.into();
+    let id_string = SharedString::from(id);
+    let is_org = id.contains("org");
+    let is_cnb = id.contains("cnb");
+    let is_github = id.contains("github");
+    let picked = if is_org {
+        Some(MarketSource::Org)
+    } else if is_cnb {
+        Some(MarketSource::Cnb)
+    } else if is_github {
+        Some(MarketSource::Github)
+    } else {
+        Some(MarketSource::Auto)
+    };
+
+    let mut row = h_flex()
+        .id(id_string.clone())
+        .gap(px(8.))
+        .items_center()
+        .px(px(8.))
+        .py(px(7.))
+        .rounded(px(8.))
+        .when(selected, |s| s.bg(c(theme::BRAND_50)))
+        .when(enabled, |s| {
+            s.cursor_pointer().hover(|s| s.bg(c(theme::SURFACE_SOFT)))
+        })
+        .when(!enabled, |s| s.opacity(0.55));
+
+    row = row.child(if selected {
+        ui::icon(IconName::Check, 13., theme::BRAND_600).into_any_element()
+    } else {
+        div()
+            .size(px(13.))
+            .rounded(px(999.))
+            .border_1()
+            .border_color(c(theme::LINE))
+            .into_any_element()
+    });
+    row = row.child(
+        div().flex_1().min_w_0().child(ui::t(
+            label,
+            12.,
+            if selected {
+                theme::BRAND_600
+            } else {
+                theme::INK
+            },
+        )),
+    );
+    if let Some(meta) = meta {
+        row = row.child(ui::t(meta, 10.5, theme::INK_4));
+    }
+    if enabled {
+        if let Some(pick) = picked {
+            row = row.on_click(cx.listener(move |this, _, _, cx| {
+                this.set_market_source(pick, cx);
+            }));
+        }
+    }
+
+    let mut out = v_flex().gap(px(0.)).child(row);
+    if !note.is_empty() {
+        out = out.child(
+            div().pl(px(30.)).pb(px(4.)).child(ui::t(note, 10.5, theme::INK_4)),
+        );
+    }
+    out.into_any_element()
+}
+
+/// 来源按钮上那行字：自动 / 组织内 · 星辰科技 / 国内 · CNB / 国际 · GitHub。
+fn source_display_label(source: MarketSource, org: Option<&str>) -> String {
+    match source {
+        MarketSource::Auto => tr("自动", "Auto").to_string(),
+        MarketSource::Org => match org {
+            Some(org) if !org.trim().is_empty() => {
+                crate::trf!("组织内 · {}", "Org · {}", org.trim())
+            }
+            _ => tr("组织内", "Org").to_string(),
+        },
+        MarketSource::Cnb => MarketSource::Cnb.label().to_string(),
+        MarketSource::Github => MarketSource::Github.label().to_string(),
+    }
+}
+
+/// 市场里的一张卡片：名字（组织内条目上面挂组织 tag）、来源徽标、说明、仓库行、
+/// 操作区（安装 / 打开，已装的换成已安装 + 卸载）。
+fn market_card(
+    app: &mut App,
+    card: &crate::app::MarketCard,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let item = card.item.clone();
+    let id = item.id.clone();
+    let name = item.title();
+    let desc = item.desc.clone();
+    let badge = item.host.badge();
+    let (badge_bg, badge_fg) = match item.host {
+        crate::core::market::MarketHost::Org => (theme::VIOLET_50, theme::VIOLET),
+        crate::core::market::MarketHost::Cnb => (theme::BRAND_50, theme::BRAND_600),
+        crate::core::market::MarketHost::Github => (theme::SURFACE_SOFT, theme::INK_3),
+    };
+    let repo_line = item.repo_line();
+    let kind_label = item.kind.label();
+    let org = if item.org.trim().is_empty() {
+        None
+    } else {
+        Some(item.org.clone())
+    };
+
+    let mut top = h_flex().w_full().justify_between().items_center().gap(px(6.));
+    top = top.child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child(ui::tb(name.clone(), 13., theme::INK, ui::ui_medium())),
+    );
+    top = top.child(ui::pill(
+        kind_label,
+        if item.kind == crate::apps::AppKind::Plugin {
+            theme::BRAND_50
+        } else {
+            theme::SURFACE_SOFT
+        },
+        if item.kind == crate::apps::AppKind::Plugin {
+            theme::BRAND_600
+        } else {
+            theme::INK_3
+        },
+    ));
+
+    let mut body = ui::card().w(px(228.)).p(px(14.)).gap(px(8.)).flex().flex_col();
+    if let Some(org) = org.clone() {
+        body = body.child(org_tag(&org));
+    }
+    body = body.child(top).child(ui::t(desc, 11., theme::INK_4));
+    if !repo_line.is_empty() {
+        body = body.child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(ui::mono(repo_line, 10.5, theme::INK_4)),
+        );
+    }
+    body = body.child(
+        h_flex()
+            .gap(px(6.))
+            .items_center()
+            .child(ui::pill(badge, badge_bg, badge_fg))
+            .when(card.installed, |s| {
+                s.child(ui::pill(
+                    tr("已安装", "Installed"),
+                    theme::GREEN_50,
+                    theme::GREEN_INK,
+                ))
+            }),
+    );
+
+    let mut acts = h_flex().gap(px(6.)).items_center();
+    if card.installed {
+        if item.kind == crate::apps::AppKind::Plugin {
+            acts = acts
+                .child(ui::t(
+                    if card.enabled {
+                        tr("已启用", "Enabled")
+                    } else {
+                        tr("已停用", "Disabled")
+                    },
+                    11.,
+                    if card.enabled {
+                        theme::GREEN_INK
+                    } else {
+                        theme::INK_4
+                    },
+                ))
+                .child(div().flex_1())
+                .child(
+                    mini_btn(
+                        SharedString::from(format!("market-uninstall-{id}")),
+                        tr("卸载", "Uninstall"),
+                    )
+                    .on_click(cx.listener({
+                        let id = id.clone();
+                        move |this, _, _, cx| this.uninstall_app(&id, cx)
+                    })),
+                );
+        } else {
+            acts = acts.child(
+                ui::btn_primary(
+                    "market-app-open",
+                    tr("打开", "Open"),
+                )
+                .id(SharedString::from(format!("market-open-{id}")))
+                .on_click(cx.listener({
+                    let id = id.clone();
+                    move |this, _, window, cx| this.open_app(&id, window, cx)
+                })),
+            );
+        }
+    } else {
+        acts = acts.child(
+            ui::btn_primary("market-install", tr("安装", "Install"))
+                .id(SharedString::from(format!("market-install-{id}")))
+                .on_click(cx.listener({
+                    let id = id.clone();
+                    move |this, _, _, cx| this.install_market_item(&id, cx)
+                })),
+        );
+    }
+    let _ = &mut *app;
+    body.child(acts).into_any_element()
+}
+
+/// 组织内条目的那一枚 tag：`组织内 · 星辰科技`。
+fn org_tag(org: &str) -> AnyElement {
+    let label = crate::trf!("组织内 · {}", "Org · {}", org.trim());
+    h_flex()
+        .gap(px(4.))
+        .items_center()
+        .child(ui::pill(label, theme::VIOLET_50, theme::VIOLET))
         .into_any_element()
 }
 
@@ -1437,12 +2082,20 @@ fn apps_tab(
         .on_click(cx.listener(move |this, _, _, cx| {
             this.normal_apps_tab = tab;
             this.apps_menu = None;
+            // 换页签时把市场的筛选与来源下拉收回去，别把上一页的筛选带过去。
+            this.market_filter = MarketFilter::All;
+            this.market_source_open = false;
             cx.notify();
         }))
 }
 
-/// 团队版「我的应用」：方形图标 + 名称的卡片宫格，右上角是「⋯ 更多」。
+/// 团队成员 / 自己做的小应用：注册表里有就按注册表画（名字 + 分类），一条都没有
+/// 的时候退回静态示例卡片（新装上的客户端 / 空项目）。
 fn my_apps_grid(app: &mut App, cx: &mut Context<App>) -> AnyElement {
+    let registry = app.installed_apps();
+    if !registry.is_empty() {
+        return registry_apps_grid(app, cx, registry);
+    }
     let apps = recent_apps();
     let mut grid = div().w_full().flex().flex_wrap().gap(px(12.));
     for (index, (name, desc, when, hue, letter)) in apps.into_iter().enumerate() {
@@ -1505,7 +2158,378 @@ fn my_apps_grid(app: &mut App, cx: &mut Context<App>) -> AnyElement {
         }
         grid = grid.child(tile);
     }
+    v_flex()
+        .w_full()
+        .gap(px(12.))
+        .child(grid)
+        .child(plugin_manager(app, cx))
+        .into_any_element()
+}
+
+/// 「我的应用」里按注册表画的小应用宫格：一个应用一张卡片（名字 + 分类），
+/// 右上角「⋯ 更多」，右键与「⋯」共用同一套动作。
+fn registry_apps_grid(
+    app: &mut App,
+    cx: &mut Context<App>,
+    apps: Vec<crate::apps::AppEntry>,
+) -> AnyElement {
+    let mut grid = div().w_full().flex().flex_wrap().gap(px(12.));
+    for (index, entry) in apps.into_iter().enumerate() {
+        let id = entry.id().to_string();
+        let name = entry.panel_title();
+        let subtitle = category_line(&entry);
+        let menu_open = app.apps_menu.as_deref() == Some(id.as_str());
+        let letter: String = name.chars().take(1).collect();
+        let org = entry.org().map(str::to_string);
+        let mut tile = v_flex()
+            .id(("registry-app", index))
+            .relative()
+            .w(px(174.))
+            .items_center()
+            .gap(px(8.))
+            .pt(px(16.))
+            .pb(px(12.))
+            .px(px(10.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(c(if menu_open { theme::BRAND } else { theme::LINE }))
+            .bg(c(theme::SURFACE))
+            .cursor_pointer()
+            .child(app_mark(&letter, 42., theme::BRAND))
+            .when(org.is_some(), |s| s.child(org_tag(org.as_deref().unwrap_or(""))))
+            .child(
+                div()
+                    .max_w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(ui::tb(name.clone(), 12., theme::INK, ui::ui_medium())),
+            )
+            .child(ui::t(subtitle, 10.5, theme::INK_4))
+            .child(
+                div()
+                    .id(("registry-app-open", index))
+                    .absolute()
+                    .top(px(6.))
+                    .right(px(6.))
+                    .size(px(20.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .child(ui::icon(IconName::Ellipsis, 13., theme::INK_4))
+                    .on_click(cx.listener({
+                        let id = id.clone();
+                        move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.apps_menu = if this.apps_menu.as_deref() == Some(id.as_str()) {
+                                None
+                            } else {
+                                Some(id.clone())
+                            };
+                            cx.notify();
+                        }
+                    })),
+            )
+            // 点卡片就是打开这个应用（与 dock 栏图标、「打开应用」同一件事）。
+            .on_click(cx.listener({
+                let id = id.clone();
+                move |this, _, window, cx| {
+                    this.apps_menu = None;
+                    this.open_app(&id, window, cx);
+                }
+            }));
+        if menu_open {
+            tile = tile.child(registry_app_menu(&entry, cx));
+        }
+        grid = grid.child(tile);
+    }
     grid.into_any_element()
+}
+
+/// 卡片与插件行上那句副标题：`应用 · 数据源` / `插件 · 自动化 · 无界面`。
+fn category_line(entry: &crate::apps::AppEntry) -> String {
+    let kind = entry.manifest.kind.label();
+    let category = entry.manifest.category.trim();
+    if category.is_empty() {
+        kind.to_string()
+    } else {
+        format!("{kind} · {category}")
+    }
+}
+
+/// 「我的应用」卡片上「⋯」展开的菜单：打开应用 / 添加到对话 / 复制应用名 /
+/// 停用这个图标 / 卸载插件（后两项跟着应用的状态出现）。
+fn registry_app_menu(entry: &crate::apps::AppEntry, cx: &mut Context<App>) -> AnyElement {
+    let id = entry.id().to_string();
+    let name = entry.panel_title();
+    let plugin = entry.manifest.kind == crate::apps::AppKind::Plugin;
+    let pinned = entry.shows_dock_icon();
+    let row_id = |suffix: &str| SharedString::from(format!("registry-app-menu-{suffix}-{id}"));
+    let mut menu = v_flex()
+        .id(row_id("panel"))
+        .absolute()
+        .top(px(28.))
+        .right(px(6.))
+        .w(px(184.))
+        .p(px(6.))
+        .rounded(px(11.))
+        .bg(c(theme::SURFACE))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .shadow_md()
+        .gap(px(1.))
+        .occlude()
+        .child(app_menu_row(
+            row_id("open"),
+            IconName::ExternalLink,
+            tr("打开应用", "Open app"),
+            false,
+            cx,
+            Box::new({
+                let id = id.clone();
+                move |this, window, cx| {
+                    this.apps_menu = None;
+                    this.open_app(&id, window, cx);
+                }
+            }),
+        ))
+        .child(app_menu_row(
+            row_id("add"),
+            IconName::MessageSquarePlus,
+            tr("添加到对话", "Add to conversation"),
+            false,
+            cx,
+            Box::new({
+                let name = name.clone();
+                move |this, window, cx| {
+                    let block = format!("应用：{name}\n");
+                    crate::views::git_panel::append_composer_snippet(this, &block, window, cx);
+                    this.apps_menu = None;
+                    this.normal_nav = NormalNav::Generate;
+                    cx.notify();
+                }
+            }),
+        ))
+        .child(
+            div()
+                .h(px(1.))
+                .my(px(4.))
+                .mx(px(4.))
+                .bg(c(theme::LINE_SOFT)),
+        )
+        .child(app_menu_row(
+            row_id("copy"),
+            IconName::Copy,
+            tr("复制应用名", "Copy app name"),
+            false,
+            cx,
+            Box::new({
+                let name = name.clone();
+                let id = id.clone();
+                move |this, _, cx| {
+                    this.apps_menu = None;
+                    this.copy_with_feedback(format!("app:{id}"), name.clone(), cx);
+                }
+            }),
+        ));
+    if pinned {
+        menu = menu.child(app_menu_row(
+            row_id("hide"),
+            IconName::EyeOff,
+            tr("停用这个图标", "Hide this dock icon"),
+            false,
+            cx,
+            Box::new({
+                let id = id.clone();
+                move |this, _, cx| {
+                    this.apps_menu = None;
+                    this.toggle_app_dock_icon(&id, cx);
+                }
+            }),
+        ));
+    }
+    if plugin {
+        menu = menu.child(app_menu_row(
+            row_id("remove"),
+            IconName::Trash,
+            tr("卸载插件", "Uninstall plugin"),
+            true,
+            cx,
+            Box::new({
+                let id = id.clone();
+                move |this, _, cx| {
+                    this.apps_menu = None;
+                    this.uninstall_app(&id, cx);
+                }
+            }),
+        ));
+    }
+    menu.into_any_element()
+}
+
+/// 「我的应用 › 插件」：装进来的插件一行一条，启用开关 / dock 栏图标 / 升级 / 卸载
+/// 都在这一行（设计稿 B 屏）。
+fn plugin_manager(app: &mut App, cx: &mut Context<App>) -> AnyElement {
+    let plugins = app.installed_plugins();
+    if plugins.is_empty() {
+        return div().into_any_element();
+    }
+    v_flex()
+        .w_full()
+        .gap(px(8.))
+        .child(ui::eyebrow(
+            crate::trf!("插件 · 已装 {} 个", "Plugins · {} installed", plugins.len()),
+            theme::INK_4,
+        ))
+        .children(
+            plugins
+                .into_iter()
+                .map(|entry| plugin_row(app, &entry, cx)),
+        )
+        .into_any_element()
+}
+
+/// 插件管理的一行。
+fn plugin_row(
+    app: &mut App,
+    entry: &crate::apps::AppEntry,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let id = entry.id().to_string();
+    let title = entry.panel_title();
+    let version = entry.manifest.version.clone();
+    let has_ui = entry.manifest.has_ui;
+    let enabled = entry.enabled();
+    let upgradable = entry.upgradable();
+    let pinned = entry
+        .state
+        .as_ref()
+        .is_some_and(|state| state.dock_pinned);
+    let org = entry.org().map(str::to_string);
+    let mut meta = crate::trf!("已安装 v{version}", "Installed v{version}", version = version);
+    if !has_ui {
+        meta.push_str(&crate::trf!(" · 无界面", " · no UI"));
+    }
+    let toggle_id = SharedString::from(format!("plugin-enable-{id}"));
+    let toggle = div()
+        .id(toggle_id)
+        .h(px(20.))
+        .w(px(34.))
+        .rounded(px(999.))
+        .bg(c(if enabled { theme::BRAND } else { theme::LINE }))
+        .flex()
+        .items_center()
+        .px(px(2.))
+        .cursor_pointer()
+        .child(
+            div()
+                .size(px(16.))
+                .rounded(px(999.))
+                .bg(c(theme::SURFACE)),
+        )
+        .on_click(cx.listener({
+            let id = id.clone();
+            move |this, _, _, cx| this.toggle_app_enabled(&id, cx)
+        }));
+
+    let mut row = h_flex()
+        .id(SharedString::from(format!("plugin-row-{id}")))
+        .w_full()
+        .gap(px(10.))
+        .items_center()
+        .px(px(12.))
+        .py(px(10.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .bg(c(theme::SURFACE))
+        .child(app_mark(
+            &title.chars().take(1).collect::<String>(),
+            30.,
+            theme::VIOLET,
+        ))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .when(org.is_some(), |s| s.child(org_tag(org.as_deref().unwrap_or(""))))
+                .child(ui::tb(title, 12.5, theme::INK, ui::ui_medium()))
+                .child(ui::t(meta, 11., theme::INK_4)),
+        )
+        .child(
+            h_flex()
+                .gap(px(6.))
+                .items_center()
+                .child(ui::t(
+                    crate::trf!("启用", "Enabled"),
+                    11.,
+                    theme::INK_4,
+                ))
+                .child(toggle),
+        );
+    if has_ui {
+        let label = if pinned {
+            crate::trf!("dock 栏图标：开", "Dock icon: on")
+        } else {
+            crate::trf!("dock 栏图标：关", "Dock icon: off")
+        };
+        row = row.child(
+            mini_btn(SharedString::from(format!("plugin-dock-{id}")), label).on_click(
+                cx.listener({
+                    let id = id.clone();
+                    move |this, _, _, cx| this.toggle_app_dock_icon(&id, cx)
+                }),
+            ),
+        );
+    }
+    if upgradable {
+        let next = entry.manifest.version.clone();
+        row = row.child(
+            mini_btn(
+                SharedString::from(format!("plugin-upgrade-{id}")),
+                crate::trf!("升级到 v{next}", "Upgrade to v{next}", next = next),
+            )
+            .bg(c(theme::BRAND_50))
+            .border_color(c(theme::BRAND_50))
+            .on_click(cx.listener({
+                let id = id.clone();
+                move |this, _, _, cx| this.upgrade_app(&id, cx)
+            })),
+        );
+    }
+    row.child(
+        mini_btn(
+            SharedString::from(format!("plugin-uninstall-{id}")),
+            crate::trf!("卸载", "Uninstall"),
+        )
+        .on_click(cx.listener({
+            let id = id.clone();
+            move |this, _, _, cx| this.uninstall_app(&id, cx)
+        })),
+    )
+    .into_any_element()
+}
+
+/// 插件行上的小按钮（动态 id，样式对齐 `ui::btn_outline` 的小一号）。
+fn mini_btn(id: SharedString, label: impl Into<SharedString>) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .h(px(26.))
+        .px(px(9.))
+        .gap(px(5.))
+        .items_center()
+        .flex_shrink_0()
+        .rounded(px(7.))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .bg(c(theme::SURFACE))
+        .cursor_pointer()
+        .hover(|s| s.bg(c(theme::SURFACE_SOFT)))
+        .child(ui::t(label, 11.5, theme::INK_2))
 }
 
 /// 卡片「⋯ 更多」展开的菜单：绝对定位在卡片右上角下面。
@@ -1632,215 +2656,6 @@ fn app_scope_chip(app: &App) -> AnyElement {
             theme::INK_3,
         ))
         .into_any_element()
-}
-
-/// 团队市场标签页右侧：上次同步时间 + 「同步」按钮。
-fn team_market_tail(app: &mut App, cx: &mut Context<App>) -> AnyElement {
-    let market = app.team_login.market.clone();
-    let now = chat::now_ms();
-    let mut tail = h_flex().gap(px(8.)).items_center().pb(px(6.));
-    if let Some(at) = market.synced_at {
-        tail = tail.child(ui::t(
-            crate::trf!(
-                "上次同步 {}",
-                "Last synced {}",
-                chat::format_relative(at, now)
-            ),
-            11.,
-            theme::INK_4,
-        ));
-    }
-    let loading = market.sync == MarketSync::Loading;
-    tail.child(
-        ui::btn_outline(
-            "team-market-sync",
-            if loading {
-                tr("同步中…", "Syncing…")
-            } else {
-                tr("同步", "Sync")
-            },
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.sync_team_market(cx);
-        })),
-    )
-    .into_any_element()
-}
-
-/// 团队版「团队市场」：同步状态（同步中 / 失败 / 空） + 应用卡片。
-fn team_market_body(app: &mut App, cx: &mut Context<App>) -> AnyElement {
-    let state = app.team_login.clone();
-    let viewer = state.viewer_id().to_string();
-    // 显示范围（设置 › 团队版）：只列范围内的账号发布的应用。
-    let apps: Vec<&crate::core::team::TeamMarketApp> = state
-        .market
-        .apps
-        .iter()
-        .filter(|item| app.prefs.team_app_scope_allows(&viewer, &item.owner))
-        .collect();
-
-    let mut body = v_flex().w_full().gap(px(12.));
-
-    if let MarketSync::Failed(reason) = &state.market.sync {
-        body = body.child(
-            h_flex()
-                .w_full()
-                .gap(px(8.))
-                .items_center()
-                .px(px(10.))
-                .py(px(8.))
-                .rounded(px(10.))
-                .bg(c(theme::RED_50))
-                .child(ui::icon(IconName::CircleAlert, 12., theme::RED_INK))
-                .child(ui::t(
-                    crate::trf!(
-                        "同步失败：{reason}",
-                        "Sync failed: {reason}"
-                    ),
-                    11.5,
-                    theme::RED_INK,
-                )),
-        );
-    }
-
-    // 首次同步（还没有上次的结果）：给一排骨架卡片。
-    if state.market.sync == MarketSync::Loading && apps.is_empty() {
-        let mut grid = div().w_full().flex().flex_wrap().gap(px(12.));
-        for index in 0..6usize {
-            grid = grid.child(
-                v_flex()
-                    .id(("team-market-skeleton", index))
-                    .w(px(228.))
-                    .h(px(92.))
-                    .rounded(px(12.))
-                    .bg(c(theme::SURFACE))
-                    .border_1()
-                    .border_color(c(theme::LINE)),
-            );
-        }
-        return body.child(grid).into_any_element();
-    }
-
-    if apps.is_empty() {
-        let reason = match &state.market.sync {
-            MarketSync::Failed(_) => tr(
-                "还没有同步到团队应用，点「同步」重试。",
-                "No team apps synced yet — press Sync to retry.",
-            ),
-            _ => tr(
-                "团队里还没有共享的应用",
-                "Nothing has been shared in this team yet",
-            ),
-        };
-        let hint = tr(
-            "在应用上选择「共享到组织」，成员就能在这里看到。",
-            "Share an app with the organization and members will see it here.",
-        );
-        return body
-            .child(
-                v_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(8.))
-                    .py(px(30.))
-                    .px(px(18.))
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(c(theme::LINE))
-                    .bg(c(theme::SURFACE))
-                    .child(ui::icon(IconName::Store, 18., theme::INK_4))
-                    .child(ui::tb(reason, 13., theme::INK, ui::ui_semibold()))
-                    .child(ui::t(hint, 11.5, theme::INK_3)),
-            )
-            .into_any_element();
-    }
-
-    let dim = matches!(state.market.sync, MarketSync::Failed(_));
-    let mut grid = div().w_full().flex().flex_wrap().gap(px(12.));
-    for (index, item) in apps.iter().enumerate() {
-        let (pill_bg, pill_fg) = match item.share.as_str() {
-            "org" => (theme::BRAND_50, theme::BRAND_600),
-            "public" => (theme::SURFACE_SOFT, theme::INK_3),
-            _ => (theme::VIOLET_50, theme::VIOLET),
-        };
-        let owner = if item.owner.trim() == "official" {
-            tr("官方示例", "Official sample").to_string()
-        } else if item.owner == viewer {
-            tr("我发布的", "Published by me").to_string()
-        } else {
-            item.owner.clone()
-        };
-        let card = v_flex()
-            .id(("team-market-app", index))
-            .w(px(228.))
-            .gap(px(8.))
-            .p(px(14.))
-            .rounded(px(12.))
-            .border_1()
-            .border_color(c(theme::LINE))
-            .bg(c(theme::SURFACE))
-            .when(dim, |s| s.opacity(0.5))
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(6.))
-                    .items_center()
-                    .child(
-                        div()
-                            .size(px(22.))
-                            .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .bg(c(theme::BRAND_50))
-                            .child(ui::icon(IconName::LayoutDashboard, 13., theme::BRAND_600)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(ui::tb(item.name.clone(), 13., theme::INK, ui::ui_medium())),
-                    )
-                    .child(ui::pill(item.share_label(), pill_bg, pill_fg)),
-            )
-            .child(ui::t(item.description.clone(), 11., theme::INK_4))
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(6.))
-                    .items_center()
-                    .child(ui::t(owner, 10.5, theme::INK_4))
-                    .when(!item.version.trim().is_empty(), |s| {
-                        s.child(ui::t("·", 10.5, theme::INK_4))
-                            .child(ui::mono(
-                                format!("v{}", item.version.trim()),
-                                10.5,
-                                theme::INK_4,
-                            ))
-                    })
-                    .child(div().flex_1())
-                    .child(ui::t(
-                        crate::trf!("启动 {n}", "{n} launches", n = item.launches),
-                        10.5,
-                        theme::INK_4,
-                    )),
-            );
-        grid = grid.child(card);
-    }
-    // 同步失败时保留上次的结果：把「同步」按钮也放在卡片下面，方便直接重试。
-    let mut body = body.child(grid);
-    if dim {
-        body = body.child(
-            h_flex().w_full().justify_end().child(
-                ui::btn_outline("team-market-sync-retry", tr("重新同步", "Sync again"))
-                    .on_click(cx.listener(|this, _, _, cx| this.sync_team_market(cx))),
-            ),
-        );
-    }
-    body.into_any_element()
 }
 
 /// 「我的应用」里一张卡片的右键菜单。应用本身还只是本地的示例条目（没有真正的
@@ -2020,44 +2835,11 @@ fn team_page(app: &App, cx: &mut Context<App>) -> AnyElement {
         .into_any_element()
 }
 
-/// 「应用市场」标签页（个人版 / 未登录）：6 个模板卡片。
-fn market_templates_grid() -> AnyElement {
-    let items = market_templates();
-    div()
-        .w_full()
-        .flex()
-        .flex_wrap()
-        .gap(px(12.))
-        .children(items.into_iter().map(|(name, desc, tag, icon, _prompt)| {
-            ui::card()
-                .w(px(228.))
-                .p(px(14.))
-                .gap(px(8.))
-                .flex()
-                .flex_col()
-                .child(
-                    ui::h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            ui::h_flex()
-                                .gap(px(6.))
-                                .items_center()
-                                .child(ui::icon(icon, 13., theme::BRAND_600))
-                                .child(ui::tb(name, 13., theme::INK, ui::ui_medium())),
-                        )
-                        .child(ui::pill(tag, theme::SURFACE_SOFT, theme::INK_3)),
-                )
-                .child(ui::t(desc, 11., theme::INK_4))
-        }))
-        .into_any_element()
-}
-
 fn help_page() -> AnyElement {
     let faqs = [
         (crate::ui::i18n::tr("怎么开始做第一个应用？", "How do I build my first app?"), crate::ui::i18n::tr("在「对话生成」里输入一句话，例如“一个客户跟进表”，然后点击生成应用。", "Enter a sentence in Generate, e.g. a customer follow-up table, then click Generate app.")),
         (crate::ui::i18n::tr("我的数据保存在哪里？", "Where is my data stored?"), crate::ui::i18n::tr("应用、对话与配置都保存在这台电脑的本地目录中，不会自动上传。", "Apps, chats and settings are stored in a local directory on this computer and are not uploaded automatically.")),
-        (crate::ui::i18n::tr("预览面板为什么关闭后就没了？", "Why does the preview disappear after closing?"), crate::ui::i18n::tr("预览与小程序只在打开时运行，关闭面板后会释放占用的资源，下一次打开再启动。", "Previews and mini apps run only while open; closing the panel frees resources and the next open starts them again.")),
+        (crate::ui::i18n::tr("预览面板为什么关闭后就没了？", "Why does the preview disappear after closing?"), crate::ui::i18n::tr("预览与应用只在打开时运行，关闭面板后会释放占用的资源，下一次打开再启动。", "Previews and mini apps run only while open; closing the panel frees resources and the next open starts them again.")),
         (crate::ui::i18n::tr("如何调整界面？", "How do I adjust the interface?"), crate::ui::i18n::tr("打开「设置 → 关于与高级」可以查看运行方式与数据位置。", "Open Settings → About & Advanced to check runtime and data location.")),
     ];
     v_flex()

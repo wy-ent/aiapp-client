@@ -155,19 +155,51 @@ impl App {
     }
 
 
+    /// 当前对话的工作区目标：绑定项目的对话就是当前工作区；未绑定项目的对话
+    /// （临时工作区，或者连文件夹都没选、用它自己的临时目录）是那条对话的工作区
+    /// 目标 —— 文件、命令与产物都落在那里。
+    pub(crate) fn active_workspace_target(&self) -> crate::workspace::target::WorkspaceTarget {
+        match self.chat.active_conversation.as_deref() {
+            Some(id) => self.conversation_workspace_target(id),
+            None => self.ws.target(),
+        }
+    }
+
+    /// 当前对话的产物目录：跟着 [`Self::active_workspace_target`] 走 —— 稿子写在
+    /// 那儿，产物清单与预览服务也得去那儿找，否则临时对话里出的稿子一条都看不到
+    /// （它们不在当前项目的产物目录里）。
+    pub(crate) fn active_artifacts_dir(&self) -> std::path::PathBuf {
+        prefs::project_artifacts_dir(&self.active_workspace_target().project_key())
+    }
+
+    /// 产物目录可能换过（换对话 / 换工作区）：预览服务按新目录端产物文件。
+    fn sync_preview_artifacts(&self) {
+        if let Some(server) = &self.preview_server {
+            server.set_artifacts(self.active_artifacts_dir());
+        }
+    }
+
+    /// 起（或复用）本机预览服务。远程工作区同样是本机 127.0.0.1 上的服务：工作区
+    /// 里的文件按请求走 SSH 现取（见 `preview::WorkspaceSource`），所以远程项目的
+    /// 文件树里点一张设计稿也能在预览面板里打开，而不是退回代码页编辑器看源码。
     pub(crate) fn ensure_preview(&mut self) -> Option<String> {
         if let Some(url) = &self.preview_url {
+            // 复用同一个服务（地址不变，已有标签页还开着），只把产物目录换成
+            // 当前对话的那一个。
+            self.sync_preview_artifacts();
             return Some(url.clone());
         }
-        if self.ws.remote.is_some() {
-            self.dev_notice = Some(crate::ui::i18n::tr(
-                "远程工作区暂不支持本地预览服务；可在终端用端口转发后访问。",
-                "Local preview is not available for remote workspaces; forward a port in the terminal instead.",
-            ).to_string());
-            return None;
-        }
-        let artifacts = prefs::project_artifacts_dir(&self.ws.target().project_key());
-        match preview::StaticServer::start(self.ws.root.clone(), artifacts) {
+        let target = self.ws.target();
+        let artifacts = self.active_artifacts_dir();
+        let source = match target {
+            crate::workspace::target::WorkspaceTarget::Local(root) => {
+                preview::WorkspaceSource::Local(root)
+            }
+            crate::workspace::target::WorkspaceTarget::Remote(remote) => {
+                preview::WorkspaceSource::Remote(remote)
+            }
+        };
+        match preview::StaticServer::start(source, artifacts) {
             Ok(server) => {
                 // Store the base URL (not `/__preview/app`): the browser window
                 // derives every tab kind from it.
@@ -221,21 +253,6 @@ impl App {
         self.browser.is_some() || self.preview_window.is_some()
     }
 
-    /// `name` 这张产物此刻是不是已经开在屏幕上的预览面板里（右侧停靠栏的「预览」
-    /// 页签，或独立预览窗当前那个标签）。
-    fn draft_preview_visible(&self, name: &str, cx: &Context<Self>) -> bool {
-        let wanted = format!("artifact://{}", name.trim_start_matches('/'));
-        if self.right_dock == Some(RightDockTab::Preview) {
-            if let Some(panel) = &self.browser {
-                return panel.read(cx).active_address() == wanted;
-            }
-        }
-        if let Some(detached) = &self.preview_window {
-            return detached.view.read(cx).active_address(cx) == wanted;
-        }
-        false
-    }
-
     /// 设计稿固定规则：这一轮新出的设计稿预览页（相对产物目录的路径）。
     ///
     /// `before` 是这一轮开始前产物目录里 HTML 预览页的快照：对比之后最新的那一张
@@ -243,37 +260,18 @@ impl App {
     /// `None`。
     pub(crate) fn fresh_design_draft(
         &self,
+        conversation_id: &str,
         ws_target: &crate::workspace::target::WorkspaceTarget,
         before: &[crate::preview::drafts::PreviewSlot],
     ) -> Option<String> {
-        if self.ws.target() != *ws_target {
+        // 这一轮的产物目录还是出发时那个吗？中途切走项目（或给这条对话换了工作区）
+        // 之后产物目录已经换了，不去错的那一版里找稿子。
+        let dir = crate::preview::drafts::draft_dir(ws_target)?;
+        let now = self.conversation_workspace_target(conversation_id);
+        if crate::preview::drafts::draft_dir(&now).as_deref() != Some(dir.as_path()) {
             return None;
         }
-        let dir = crate::preview::drafts::draft_dir(ws_target)?;
         crate::preview::drafts::fresh_preview(before, &crate::preview::drafts::preview_slots(&dir))
-    }
-
-    /// 设计稿固定规则：把这一轮刚出的设计稿预览页打开给用户看。
-    ///
-    /// 只在用户还没看着这张稿子时才打开 —— 他可能已经把它开在预览里、又切到了
-    /// 终端 / 文件页签，别每帧都把焦点抢回来。用户中途切换了项目（`ws_target`
-    /// 已经不是当前工作区）也不打开：预览服务是按当前项目起的。
-    pub(crate) fn open_design_draft(
-        &mut self,
-        ws_target: &crate::workspace::target::WorkspaceTarget,
-        name: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.ws.target() != *ws_target {
-            return;
-        }
-        if self.draft_preview_visible(name, cx) {
-            return;
-        }
-        // 刚写出来的稿子还没在产物清单里：先重扫一遍，再按偏好（停靠 / 独立窗）打开。
-        self.refresh_browser_lists(cx);
-        self.open_browser_artifact(name, window, cx);
     }
 
     /// 关掉右侧面板（页签条右侧的 ✕ 与「功能面板」按钮的收起都走这里）。
@@ -289,30 +287,119 @@ impl App {
         self.preview_window.is_some()
     }
 
-    /// Re-scan the workspace documents and the project's artifacts folder for
-    /// the sidebar browser panel.
+    /// Re-scan the workspace documents and the current chat's artifacts folder
+    /// for the sidebar browser panel.
+    ///
+    /// 本机盘上的文档清单只对本地工作区扫（`ws.root` 是远程主机上的路径，不是本机
+    /// 目录）；产物清单跟着 [`Self::refresh_artifacts`] 走 —— 远程工作区的产物在工作区
+    /// 里面，清单要后台走 SSH 列回来。
     pub(crate) fn refresh_browser_lists(&mut self, cx: &mut Context<Self>) {
+        self.browser_lists_loaded = true;
+        // 远程工作区的文档清单扫不了：`ws.root` 是远程主机上的路径，不是本机目录。
+        self.browser_docs = if self.ws.remote.is_some() {
+            Vec::new()
+        } else {
+            preview::scan_documents(&self.ws.root)
+        };
+        self.refresh_artifacts(cx);
+    }
+
+    /// 远程工作区：把工作区里的产物文件（`.aiapp/artifacts/`，见
+    /// [`crate::remote::artifacts`]）列回来，落地后填进产物清单。
+    ///
+    /// 远程工作区里模型是在远端主机上干活的，稿子就写在它改的那个仓库里（系统提示给的
+    /// 产物目录就是那条相对路径，见 `preview::drafts::draft_dir_label`）—— 文件树里直接
+    /// 看得见，预览服务按请求走 SSH 就能渲染。客户端只需要这份清单：产物列表与消息里
+    /// 的产物 chip 都按它认条目。切项目、换对话、每轮收尾、点「刷新」时走这里。
+    ///
+    /// 列的是「当前对话的工作区目标」（[`Self::active_workspace_target`]）。SSH 在后台
+    /// 线程上跑，不占这次点击 / 收尾的交互路径；同一个项目已经在列就跳过（闸门是
+    /// `remote_artifacts_listing`）。
+    pub(crate) fn spawn_remote_artifacts_list(&mut self, cx: &mut Context<Self>) {
+        let target = self.active_workspace_target();
+        let Some(remote) = target.remote().cloned() else {
+            return;
+        };
+        let key = target.project_key();
+        if self.remote_artifacts_listing.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.remote_artifacts_listing = Some(key.clone());
+        let task = cx.background_spawn(async move { crate::remote::artifacts::list(&remote) });
+        cx.spawn(async move |this, cx| {
+            let landed = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.remote_artifacts_listing.as_deref() == Some(key.as_str()) {
+                    this.remote_artifacts_listing = None;
+                }
+                // 列的过程中换了项目 / 换了这条对话的工作区：给现在这个目标再排一次。
+                if this.active_workspace_target().project_key() != key {
+                    this.spawn_remote_artifacts_list(cx);
+                    return;
+                }
+                // SSH 出错 / 输出不完整时保留上一次的清单，不把产物列表清空。
+                if let Ok(files) = landed {
+                    this.remote_artifacts = Some((key.clone(), files.clone()));
+                    // 清单换了内容：消息内产物引用的缓存随之作废（键只是正文内容，
+                    // 值依赖清单，所以只能整体清空）。
+                    this.artifact_link_memo.borrow_mut().clear();
+                    this.browser_artifacts = files;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 只重扫产物清单。产物目录跟着当前对话的工作区目标走（见
+    /// [`Self::active_artifacts_dir`]）：换对话、或给这条对话换了工作区，产物目录
+    /// 就变了，工作区文档却未必变。
+    ///
+    /// 远程工作区的产物在工作区里面（本机盘上没有这个目录）：清单由
+    /// [`Self::spawn_remote_artifacts_list`] 后台列回来，这里先用手上那份（同项目的），
+    /// 列回来再替换。
+    pub(crate) fn refresh_artifacts(&mut self, cx: &mut Context<Self>) {
         self.browser_lists_loaded = true;
         // 产物清单要换一批了：消息内产物引用的缓存随之作废（键只是正文内容，
         // 值依赖清单，所以只能整体清空）。
         self.artifact_link_memo.borrow_mut().clear();
-        if self.ws.remote.is_some() {
-            // A remote workspace has no local preview server to serve from.
-            self.browser_docs.clear();
-            self.browser_artifacts.clear();
-        } else {
-            self.browser_docs = preview::scan_documents(&self.ws.root);
-            let dir = prefs::project_artifacts_dir(&self.ws.target().project_key());
-            let (artifacts, _err) = scan_artifacts_dir(&dir);
-            // Folders are not previewable: keep the files only, as relative
-            // paths so artifacts under a repository sub-folder stay reachable.
-            self.browser_artifacts = artifacts
-                .into_iter()
-                .filter(|(_, is_dir)| !is_dir)
-                .map(|(rel, _)| rel)
-                .collect();
+        // 预览服务按同一个目录端产物：否则换对话之后点稿子会 404。
+        self.sync_preview_artifacts();
+        let target = self.active_workspace_target();
+        if target.is_remote() {
+            let key = target.project_key();
+            self.browser_artifacts = self
+                .remote_artifacts
+                .as_ref()
+                .filter(|(cached, _)| *cached == key)
+                .map(|(_, files)| files.clone())
+                .unwrap_or_default();
+            self.spawn_remote_artifacts_list(cx);
+            cx.notify();
+            return;
         }
+        let dir = self.active_artifacts_dir();
+        let (artifacts, _err) = scan_artifacts_dir(&dir);
+        // Folders are not previewable: keep the files only, as relative
+        // paths so artifacts under a repository sub-folder stay reachable.
+        self.browser_artifacts = artifacts
+            .into_iter()
+            .filter(|(_, is_dir)| !is_dir)
+            .map(|(rel, _)| rel)
+            .collect();
         cx.notify();
+    }
+
+    /// 换对话 / 换了这条对话的工作区之后调一次：产物清单与预览服务的产物目录跟着
+    /// 换。扫描推到独立任务里做，不占这次切换的交互路径（远程工作区那条对话顺带在
+    /// 后台把远端产物清单列一次）。
+    pub(crate) fn rescan_artifacts_deferred(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_artifacts(cx);
+            });
+        })
+        .detach();
     }
 
     /// 一条助手正文里提到的产物（`browser_artifacts` 里的相对路径，按正文顺序）。
@@ -503,6 +590,8 @@ impl App {
         let size_sink = self.preview_window_size.clone();
         let debug_mode = self.prefs.debug_mode;
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+            // 独立预览窗也是应用自己的窗口：Windows 上照样要设图标，否则任务栏上是空白的。
+            crate::ui::app_icon::apply_to_window(window);
             cx.new(|cx| PreviewWindow::new(base, tabs, active, debug_mode, size_sink, window, cx))
         });
         cx.spawn(async move |this, cx| {
@@ -611,8 +700,11 @@ impl App {
     /// 文件浏览里点一个文件名：把它开进预览面板（停靠时就是右侧「预览」页签），
     /// 当前页面不动 —— 右侧「文件」页签在 AI 页与代码页都在，点了不该把人带走。
     ///
-    /// 预览服务起不来（远程工作区没有本地预览服务，`ensure_preview` 已经写了提示）
-    /// 时退回代码页的编辑器：与侧栏文件树点文件同一个落点，不让这次点击没有下文。
+    /// 远程工作区与本地同一个落点：预览服务按请求走 SSH 取工作区文件，所以远程的
+    /// 设计稿也是在这里渲染出来，而不是退回编辑器看源码。
+    ///
+    /// 只有预览服务本身起不来（`ensure_preview` 已经写了提示）时，才退回代码页的
+    /// 编辑器：与侧栏文件树点文件同一个落点，不让这次点击没有下文。
     pub(crate) fn open_file_preview(
         &mut self,
         rel: &str,
@@ -650,7 +742,13 @@ impl App {
     /// 独立偏好 → 停靠栏）而不改偏好：消息里的产物 chip 被 ⌥ / Alt 点击时就这样。
     ///
     /// 打开前校验一次文件是否还在（渲染不读目录，所以清单可能是上一帧扫的）：
-    /// 已经删掉 / 改名的产物在这里提示并重扫清单，不让用户对着 404 页发呆。
+    /// 清单里没有就先**重扫一次再判**（新写出来的产物还没进清单，重扫之后就能打开，
+    /// 不然第一次点必然失败、要点两次）；重扫完还是没有才提示「文件已不存在」。
+    ///
+    /// 远程工作区的产物在工作区里面（清单是后台走 SSH 列的）：重扫顺带再列一次，
+    /// 稿子刚写在远端、清单还没跟上时如实说「清单还没刷新到」，而不是一口咬定文件没了。
+    /// 打开时按**工作区文件**走预览服务（`/__preview/file`，远程照样按请求 SSH 取回），
+    /// 与文件树里点开同一个落点。
     pub(crate) fn open_browser_artifact_with(
         &mut self,
         name: &str,
@@ -658,16 +756,22 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.browser_lists_loaded {
+        if !self.browser_lists_loaded || !self.browser_artifacts.iter().any(|it| it == name) {
             self.refresh_browser_lists(cx);
         }
         if !self.browser_artifacts.iter().any(|it| it == name) {
             let base = preview::links::basename(name).to_string();
-            self.refresh_browser_lists(cx);
-            self.dev_notice = Some(crate::trf!(
-                "文件已不存在：{base}",
-                "File no longer exists: {base}"
-            ));
+            self.dev_notice = Some(if self.active_workspace_target().is_remote() {
+                crate::trf!(
+                    "远端产物清单里还没有：{base}（稍等一下，或点「刷新」重试）",
+                    "Not in the remote artifacts list yet: {base} (wait a moment, or hit Refresh)"
+                )
+            } else {
+                crate::trf!(
+                    "文件已不存在：{base}",
+                    "File no longer exists: {base}"
+                )
+            });
             cx.notify();
             return;
         }
@@ -675,7 +779,13 @@ impl App {
             cx.notify();
             return;
         };
-        let spec = preview::TabSpec::artifact(&base, name);
+        // 远程工作区的产物就在工作区里（`.aiapp/artifacts/…`），清单条目本身就是工作区
+        // 相对路径：按工作区文件打开，才有 SSH 那条路可走（本机盘上没有这个目录）。
+        let spec = if self.active_workspace_target().is_remote() {
+            preview::TabSpec::doc(&base, name)
+        } else {
+            preview::TabSpec::artifact(&base, name)
+        };
         let detached = self.prefs.preview_detached != flip;
         self.open_browser_spec_in(spec, detached, window, cx);
     }

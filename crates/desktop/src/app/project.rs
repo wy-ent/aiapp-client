@@ -136,7 +136,7 @@ impl App {
             config_files: Vec::new(),
         });
         self.dev_tab = DevTab::Project;
-        self.refresh_project_detail();
+        self.refresh_project_detail(cx);
         self.spawn_remote_skill_scan(path, cx);
         cx.notify();
     }
@@ -159,7 +159,7 @@ impl App {
             let _ = scan.await;
             let _ = this.update(cx, |this, cx| {
                 if this.project_detail.as_ref().is_some_and(|detail| detail.path == key) {
-                    this.refresh_project_detail();
+                    this.refresh_project_detail(cx);
                     cx.notify();
                 }
             });
@@ -169,14 +169,25 @@ impl App {
 
     /// Re-scan the artifacts directory and the config files of the open
     /// project. Cheap enough to call on every tab switch.
-    pub(crate) fn refresh_project_detail(&mut self) {
+    ///
+    /// 远程项目的产物目录在远端工作区里面（`.aiapp/artifacts/`，见
+    /// [`crate::remote::artifacts`]）：本机盘上没有这份目录，清单要后台走 SSH 列
+    /// （[`Self::spawn_remote_project_artifacts`]），配置文件照旧不扫。
+    pub(crate) fn refresh_project_detail(&mut self, cx: &mut Context<Self>) {
         let Some(detail) = self.project_detail.as_ref() else {
             return;
         };
         let path = detail.path.clone();
+        let config_files = project_config_files(&path);
+        if crate::skill::is_remote_project_key(&path) {
+            if let Some(state) = self.project_detail.as_mut() {
+                state.config_files = config_files;
+            }
+            self.spawn_remote_project_artifacts(&path, cx);
+            return;
+        }
         let artifacts_dir = prefs::project_artifacts_dir(&path);
         let (artifacts, artifacts_error) = scan_artifacts_dir(&artifacts_dir);
-        let config_files = project_config_files(&path);
         if let Some(state) = self.project_detail.as_mut() {
             state.artifacts = artifacts;
             state.artifacts_error = artifacts_error;
@@ -185,11 +196,51 @@ impl App {
         }
     }
 
+    /// 远程项目的产物清单：产物在远端工作区里的 `.aiapp/artifacts/` 下，后台 SSH 列
+    /// 一次，落地后填回项目详情页（列的过程中详情页已经换了项目就丢掉结果）。
+    fn spawn_remote_project_artifacts(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(target) = self.remote_project_target(path) else {
+            return;
+        };
+        let key = path.to_string();
+        let task = cx.background_spawn(async move { crate::remote::artifacts::list(&target) });
+        cx.spawn(async move |this, cx| {
+            let landed = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(state) = this.project_detail.as_mut().filter(|detail| detail.path == key)
+                else {
+                    return;
+                };
+                state.artifacts_loaded = true;
+                match landed {
+                    Ok(files) => {
+                        state.artifacts = files.into_iter().map(|rel| (rel, false)).collect();
+                        state.artifacts_error = None;
+                    }
+                    Err(err) => state.artifacts_error = Some(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 项目 key（`ssh://<host>/<dir>`）对应的远程目标；本地项目与找不到主机的 key 是
+    /// `None`。
+    fn remote_project_target(
+        &self,
+        project_key: &str,
+    ) -> Option<crate::workspace::target::RemoteTarget> {
+        let (host_name, dir) = super::remote::split_remote_project_key(project_key)?;
+        self.remote_target_for(&host_name, &dir)
+            .and_then(|target| target.remote().cloned())
+    }
+
     pub(crate) fn set_project_tab(&mut self, tab: ProjectTab, cx: &mut Context<Self>) {
         if let Some(detail) = self.project_detail.as_mut() {
             detail.tab = tab;
         }
-        self.refresh_project_detail();
+        self.refresh_project_detail(cx);
         cx.notify();
     }
 
@@ -247,17 +298,23 @@ impl App {
 
     /// 把右侧停靠面板切到某个页签（`None` = 收起）。
     ///
+    /// 离开「应用页签」就把那份界面释放掉（与预览面板一样「关闭即释放」：WebView
+    /// 留着不画会留在最上层，再点是重新加载一次）。
+    ///
     /// 换页签顺手记下 [`App::right_dock_last`]，所以收起之后还能回到刚才那一页；
     /// 收起本身不清它。
     pub(crate) fn set_right_dock(&mut self, tab: Option<RightDockTab>) {
-        self.right_dock = tab;
-        if let Some(tab) = tab {
-            self.right_dock_last = tab;
+        if !matches!(tab, Some(RightDockTab::App(_))) {
+            self.app_view = None;
         }
+        if let Some(tab) = &tab {
+            self.right_dock_last = tab.clone();
+        }
+        self.right_dock = tab;
     }
 
     /// 「功能面板」按钮：一个按钮统一显示 / 收起右侧停靠面板（预览 / 终端 / 文件 /
-    /// Git 共用那一列）。
+    /// Git / 应用共用那一列）。
     ///
     /// 面板开着就收起（与面板页签条上的 ✕ 同一件事：停靠着的预览随面板一起收掉，
     /// WebView 释放）；收着就回到 [`App::right_dock_last`] 那个页签。上次是「预览」
@@ -268,11 +325,12 @@ impl App {
             self.close_right_dock(cx);
             return;
         }
-        match self.right_dock_last {
+        match self.right_dock_last.clone() {
             RightDockTab::Preview => self.open_right_dock_preview(window, cx),
             RightDockTab::Terminal => self.open_right_dock_terminal(window, cx),
             RightDockTab::Files => self.open_right_dock_files(cx),
             RightDockTab::Git => self.open_right_dock_git(window, cx),
+            RightDockTab::App(id) => self.open_app(&id, window, cx),
         }
     }
 
@@ -286,7 +344,7 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         self.project_menu = None;
-        let previous = self.right_dock;
+        let previous = self.right_dock.clone();
         self.set_right_dock(Some(RightDockTab::Preview));
         self.open_preview(window, cx);
         // 没开成停靠面板（开到了独立窗，或本地预览服务起不来）：退回原来的页签。
@@ -400,9 +458,12 @@ impl App {
             self.chat_permission.remove(id);
             self.chat_turn.remove(id);
             self.chat_turn_message.remove(id);
+            self.chat_turn_agent.remove(id);
             // Unsent drafts of the dropped chats are dropped with them.
             self.chat_drafts.remove(id);
             self.mark_drafts_dirty(cx);
+            // 输入框里还没发出去的附件同样跟着对话走。
+            self.discard_chat_attachments(id);
             if self.chat_draft_owner.as_deref() == Some(id.as_str()) {
                 // The composer belonged to a chat that no longer exists: its
                 // text must not follow us into another conversation.

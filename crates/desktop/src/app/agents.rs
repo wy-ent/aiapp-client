@@ -35,20 +35,16 @@ pub(crate) const AGENT_TOOLS: [(&str, &str); 9] = [
     ("remember_project_capability", "沉淀能力"),
 ];
 
-/// 未绑定项目的对话能用的工具：只留问答类 —— 需求确认与执行计划。读写工作区文件、
-/// 跑命令、往项目里记需求 / 沉淀能力都要有一个项目（工作目录），未绑定时一律不给。
-fn unbound_tool_whitelist() -> Vec<String> {
-    [crate::agent::CONFIRMATION_TOOL, crate::agent::PLAN_TOOL]
-        .into_iter()
-        .map(str::to_string)
-        .collect()
-}
-
-/// 只有临时工作区的对话能用的工具：默认工具集（按权限 / 模式生成）去掉落在**项目**
-/// 上的两个 —— `project_items`（需求与待办记在项目详情页里）与
-/// `remember_project_capability`（技能 / 规则 / 记忆写进项目根）。临时工作区不是项目，
-/// 这两个工具的结果用户无处可看。
-pub(crate) fn temp_workspace_tool_whitelist(
+/// 没有项目归属的对话能用的工具：默认工具集（按权限 / 模式生成）去掉落在**项目**
+/// 上的几个 —— `project_items`（需求与待办记在项目详情页里）、
+/// `remember_project_capability`（技能 / 规则 / 记忆写进项目根）与
+/// `remember_employee_memory`（员工记忆挂在项目的 AI 团队上）。没有项目，这些结果
+/// 用户无处可看。
+///
+/// 读写文件、跑命令（联网也一样）照常给：临时工作区的对话落在用户挑的文件夹里，
+/// 连文件夹都没选的对话落在自己那条对话的临时目录里（见
+/// `App::conversation_scratch_dir`）。
+pub(crate) fn no_project_tool_whitelist(
     permission: PermissionMode,
     mode: chat::ChatMode,
 ) -> Vec<String> {
@@ -60,7 +56,10 @@ pub(crate) fn temp_workspace_tool_whitelist(
                 .map(str::to_string)
         })
         .filter(|name| {
-            name != crate::agent::items::ITEMS_TOOL && name != crate::agent::capture::CAPTURE_TOOL
+            name != crate::agent::items::ITEMS_TOOL
+                && name != crate::agent::capture::CAPTURE_TOOL
+                // 员工记忆：临时工作区没有 AI 团队，记不到任何人名下。
+                && name != crate::agent::capture::EMPLOYEE_MEMORY_TOOL
         })
         .collect()
 }
@@ -109,6 +108,13 @@ impl App {
             .unwrap_or_else(builtin_agent)
     }
 
+    /// 这一轮正在作答的智能体快照（轮开始时记下，见 `launch_agent_turn`）：正在回复的
+    /// 实时行据此署名，中途换智能体不会把这一轮挂到新智能体名下。没有在跑的一轮就是
+    /// `None`。
+    pub(crate) fn turn_agent_of(&self, conversation_id: &str) -> Option<&chat::AgentStamp> {
+        self.chat_turn_agent.get(conversation_id)
+    }
+
     /// 这条对话在用的外部 CLI 智能体的可执行文件（内置模型 / 没填可执行文件 = `None`）：
     /// 模型清单与模型开关都跟着它走。
     pub(crate) fn active_cli_agent_program(&self) -> Option<String> {
@@ -124,13 +130,10 @@ impl App {
     /// 这条对话的工具白名单：模型型档案显式列了工具时是 `Some(名单)`，否则 `None`
     /// （默认工具集，按权限 / 模式生成）。
     ///
-    /// 没有工作目录的对话（侧栏顶部「新对话」开出来、既没绑定项目也没临时选文件夹）
-    /// 只留问答类工具（需求确认 / 计划）：这条对话不该读写任何项目的文件、跑命令，
-    /// 也不该往某个项目里记东西（见 [`unbound_tool_whitelist`]）。
-    ///
-    /// 只有临时工作区的对话（有工作目录、但不属于任何项目）：文件与命令工具照常给，
-    /// 但项目级的两个工具（记需求待办、沉淀能力）拿掉 —— 它们落在项目上，而这个文件夹
-    /// 没有项目，写进去只会掉进侧栏看不到的未归属桶里。
+    /// 没有项目归属的对话（侧栏顶部「新对话」开出来、既没绑定项目也没临时选文件夹，
+    /// 或者只有临时文件夹）：文件、命令、联网这些原生能力照常给 —— 没选文件夹的对话
+    /// 跑在自己的临时目录里（见 `App::conversation_scratch_dir`）；只有落在项目上的
+    /// 几个工具拿掉（见 [`no_project_tool_whitelist`]）。
     pub(crate) fn agent_allowed_tools(&self, conversation_id: &str) -> Option<Vec<String>> {
         let agent_allowed = self
             .conversation_agent(conversation_id)
@@ -138,33 +141,15 @@ impl App {
                 agent.kind == AgentKind::Model && agent.tools_explicit && !agent.tools.is_empty()
             })
             .map(|agent| agent.tools.clone());
-        if !self.conversation_has_workspace(conversation_id) {
-            return Some(match agent_allowed {
-                Some(list) => {
-                    let restricted: Vec<String> = list
-                        .into_iter()
-                        .filter(|name| unbound_tool_whitelist().contains(name))
-                        .collect();
-                    // 白名单是空名单时工具层会当成「默认工具集」（见
-                    // `agent::filter_tools`），所以交集为空时退回最基本的问答工具。
-                    if restricted.is_empty() {
-                        vec![crate::agent::CONFIRMATION_TOOL.to_string()]
-                    } else {
-                        restricted
-                    }
-                }
-                None => unbound_tool_whitelist(),
-            });
-        }
         if self.chat.conversation_is_unbound(conversation_id) {
-            // 临时工作区：默认工具集去掉两个项目级工具。名单从默认工具集本身取，
+            // 没有项目归属：默认工具集去掉项目级工具。名单从默认工具集本身取，
             // 权限 / 模式怎么变都跟着走；档案显式列过工具就按档案再过滤一次。
             let (permission, mode) = self
                 .chat
                 .conversation(conversation_id)
-                .map(|conv| (conv.permission, conv.mode))
+                .map(|conv| (conv.permission.effective(conv.mode), conv.mode))
                 .unwrap_or_default();
-            let defaults = temp_workspace_tool_whitelist(permission, mode);
+            let defaults = no_project_tool_whitelist(permission, mode);
             return Some(match agent_allowed {
                 Some(list) => {
                     let restricted: Vec<String> = list

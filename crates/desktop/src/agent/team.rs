@@ -121,8 +121,11 @@ pub fn run_members(
                     let tail = tail.clone();
                     let root = root.clone();
                     spawn.spawn(move || {
+                        // 这位员工自己的记忆：按当前请求挑几条塞进它的系统提示
+                        // （并行阶段只读，读盘不写工作区）。
+                        let memory = member_memory(&member, target, &task);
                         let messages =
-                            member_messages(&member, &root, &task, &tail, chinese);
+                            member_messages(&member, &root, &task, &tail, chinese, &memory);
                         // 成员的其它工具调用属于它自己的私有循环（不进用户的时间线），
                         // 只有它发布的执行计划要收下来，挂在这位员工名下显示。
                         let plan: std::sync::Arc<
@@ -230,9 +233,20 @@ pub fn merge_reports(messages: &mut [Value], reports: &[MemberReport], chinese: 
     else {
         return false;
     };
-    let current = last_user["content"].as_str().unwrap_or_default();
-    last_user["content"] = Value::String(format!("{current}\n\n{block}"));
+    append_user_text(last_user, &block);
     true
+}
+
+/// 把一段文字接到某个 user 消息上：正文是字符串就拼在后面；是带图片的多模态数组
+/// （见 `app::prompt` 的视觉附件）就往数组里加一段文字，不能换成纯文本把图片挤掉。
+fn append_user_text(message: &mut Value, block: &str) {
+    match message.get_mut("content") {
+        Some(Value::Array(parts)) => parts.push(serde_json::json!({ "type": "text", "text": block })),
+        _ => {
+            let current = message["content"].as_str().unwrap_or_default();
+            message["content"] = Value::String(format!("{current}\n\n{block}"));
+        }
+    }
 }
 
 /// The report block handed to the lead agent, or `None` when no member reported
@@ -319,6 +333,7 @@ fn member_messages(
     task: &str,
     tail: &str,
     chinese: bool,
+    memory: &[crate::memory::MemoryEntry],
 ) -> Vec<Value> {
     let mut user = String::new();
     if !tail.trim().is_empty() {
@@ -339,10 +354,68 @@ fn member_messages(
     vec![
         serde_json::json!({
             "role": "system",
-            "content": member_system_prompt(member, root_label, chinese),
+            "content": format!(
+                "{}{}",
+                member_system_prompt(member, root_label, chinese),
+                member_memory_block(memory, chinese),
+            ),
         }),
         serde_json::json!({ "role": "user", "content": user }),
     ]
+}
+
+/// 这一轮塞进提示的记忆条数上限与字符预算：成员的报告本身就只留 600 字，记忆
+/// 再长也没人读，还会把它挤出上下文。
+const MEMBER_MEMORY_LIMIT: usize = 8;
+const MEMBER_MEMORY_CHARS: usize = 600;
+
+/// 员工这一轮要用上的记忆：读盘 → 按这句请求挑 → 记一次命中。
+///
+/// 两位员工各自的目录互不相干（`~/.aiapp/employees/<员工键>/memory/`、
+/// `<项目根>/.aiapp/memory/employees/<员工键>/`）；远程项目读不到本地仓库里的
+/// 那一层，只有用户级。
+fn member_memory(
+    member: &Teammate,
+    target: &WorkspaceTarget,
+    query: &str,
+) -> Vec<crate::memory::MemoryEntry> {
+    let key = crate::memory::employee_key(&member.id);
+    let entries = crate::memory::employee_entries(&key, target.local_path());
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let usage = crate::memory::usage_of(&key);
+    let now = crate::chat::now_ms();
+    let picked = crate::memory::select_for_prompt(
+        &entries,
+        query,
+        Some(&usage),
+        now,
+        MEMBER_MEMORY_LIMIT,
+        MEMBER_MEMORY_CHARS,
+    );
+    crate::memory::record_hits(
+        &key,
+        &picked.iter().map(|entry| entry.id.clone()).collect::<Vec<_>>(),
+        now,
+    );
+    picked
+}
+
+/// 记忆块：没挑到任何一条时是空的（提示里一个字都不多）。
+fn member_memory_block(memory: &[crate::memory::MemoryEntry], chinese: bool) -> String {
+    if memory.is_empty() {
+        return String::new();
+    }
+    let mut out = if chinese {
+        String::from("\n你在以前的工作里攒下的经验（用得上就用，别照着抄；没用上就当没看见）：\n")
+    } else {
+        String::from("\nWhat you learned in earlier work (use it when it applies, ignore it otherwise):\n")
+    };
+    for entry in memory {
+        out.push_str(&format!("- {}\n", entry.prompt_line()));
+    }
+    out
 }
 
 /// Text of the last user message (`""` when there is none).
@@ -351,9 +424,8 @@ fn last_user_text(messages: &[Value]) -> String {
         .iter()
         .rev()
         .find(|message| message["role"] == "user")
-        .and_then(|message| message["content"].as_str())
+        .map(crate::chat::message_content_text)
         .unwrap_or_default()
-        .to_string()
 }
 
 /// Short tail of the conversation before the current request: at most two
@@ -374,7 +446,8 @@ fn context_tail(messages: &[Value]) -> String {
         if role == "user" && turns.is_empty() {
             continue;
         }
-        let text = message["content"].as_str().unwrap_or_default().trim();
+        let text = crate::chat::message_content_text(message);
+        let text = text.trim();
         if text.is_empty() {
             continue;
         }
@@ -488,6 +561,7 @@ pub fn run_group(
             name: member.label(),
             detail: clip(request, 40, &member),
         });
+        let memory = member_memory(&member, target, request);
         let member_requests = group_member_messages(
             &member,
             executor,
@@ -497,6 +571,7 @@ pub fn run_group(
             transcript,
             &spoken,
             chinese,
+            &memory,
         );
         // 成员的只读调研与它自己的上下文：工具调用不进用户的时间线，只有它发布的
         // 执行计划要收下来，挂在这位员工名下显示。
@@ -652,6 +727,7 @@ fn group_member_messages(
     transcript: &str,
     spoken: &[GroupMessage],
     chinese: bool,
+    memory: &[crate::memory::MemoryEntry],
 ) -> Vec<Value> {
     let mut user = String::new();
     if !transcript.trim().is_empty() {
@@ -687,7 +763,11 @@ fn group_member_messages(
     vec![
         serde_json::json!({
             "role": "system",
-            "content": group_member_system_prompt(member, executor, members, root_label, chinese),
+            "content": format!(
+                "{}{}",
+                group_member_system_prompt(member, executor, members, root_label, chinese),
+                member_memory_block(memory, chinese),
+            ),
         }),
         serde_json::json!({ "role": "user", "content": user }),
     ]
@@ -711,8 +791,7 @@ pub fn merge_group_reports(
     else {
         return false;
     };
-    let current = last_user["content"].as_str().unwrap_or_default();
-    last_user["content"] = Value::String(format!("{current}\n\n{block}"));
+    append_user_text(last_user, &block);
     true
 }
 
@@ -1161,6 +1240,7 @@ mod tests {
             "user: 先建个客户表\nassistant: 已完成",
             &spoken,
             true,
+            &[],
         );
         assert_eq!(messages.len(), 2);
         let system = messages[0]["content"].as_str().unwrap();
@@ -1581,6 +1661,7 @@ mod tests {
             "把列表页改成卡片视图",
             "user: 先建一个客户表\nassistant: 已完成",
             true,
+            &[],
         );
         assert_eq!(messages.len(), 2);
         let system = messages[0]["content"].as_str().unwrap();
@@ -1593,6 +1674,59 @@ mod tests {
         let user = messages[1]["content"].as_str().unwrap();
         assert!(user.contains("最近的对话"));
         assert!(user.contains("把列表页改成卡片视图"));
+    }
+
+    #[test]
+    fn member_messages_carry_the_employees_own_memory() {
+        let memory = vec![
+            crate::memory::MemoryEntry {
+                id: "mem_1".to_string(),
+                kind: crate::memory::MemoryKind::Lesson,
+                title: "先看 .env 再猜端口".to_string(),
+                text: "端口在 .env 里的 8080".to_string(),
+                tags: vec!["env".to_string()],
+                created_at: 1,
+                source: "conv1".to_string(),
+                auto: true,
+                supersedes: String::new(),
+                employee: "builtin-fe".to_string(),
+            },
+            crate::memory::MemoryEntry {
+                id: "mem_2".to_string(),
+                kind: crate::memory::MemoryKind::Rule,
+                title: "不要给这个项目引入新的 UI 库".to_string(),
+                text: "只在现有组件里改".to_string(),
+                tags: vec!["ui".to_string()],
+                created_at: 2,
+                source: "conv2".to_string(),
+                auto: false,
+                supersedes: String::new(),
+                employee: "builtin-fe".to_string(),
+            },
+        ];
+        let messages = member_messages(
+            &member("fe", "前端工程师", "前端实现"),
+            "/tmp/ws",
+            "列表页太卡了",
+            "",
+            true,
+            &memory,
+        );
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(system.contains("攒下的经验"));
+        assert!(system.contains("[教训] 先看 .env 再猜端口"));
+        assert!(system.contains("[规则] 不要给这个项目引入新的 UI 库"));
+        // 没有记忆时提示里一个字都不多。
+        let bare = member_messages(
+            &member("fe", "前端工程师", "前端实现"),
+            "/tmp/ws",
+            "列表页太卡了",
+            "",
+            true,
+            &[],
+        );
+        let bare_system = bare[0]["content"].as_str().unwrap();
+        assert!(!bare_system.contains("攒下的经验"));
     }
 
     #[test]

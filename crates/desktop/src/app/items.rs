@@ -10,7 +10,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::chat::{self, ItemKind, ItemNotice, ItemNoticeStatus, ItemPriority};
-use super::state::{App, ChatTray, ItemFilter, ItemModalDraft, ItemTrayAction};
+use super::state::{App, ChatTray, ItemFilter, ItemModalDraft, ItemTrayAction, ItemTrayScope};
 
 /// 「需求与待办」弹窗行内编辑的键盘动作：Esc 取消编辑（编辑表单容器挂着
 /// `ItemTrayEdit` 上下文时生效，见 `views::chat`）。
@@ -80,7 +80,7 @@ impl App {
         }
         let now = chat::now_ms();
         if let Some(project) = self.chat.project_mut(&draft.project_path) {
-            project.add_requirement(&title, &detail, draft.priority, None, now);
+            project.add_requirement(&title, &detail, draft.priority, None, None, now);
         }
         self.item_modal = None;
         self.item_title_input
@@ -99,7 +99,7 @@ impl App {
         }
         let now = chat::now_ms();
         if let Some(project) = self.chat.project_mut(path) {
-            project.add_todo(&text, None, None, now);
+            project.add_todo(&text, None, None, None, now);
         }
         self.item_todo_input
             .update(cx, |state, cx| state.set_value(String::new(), window, cx));
@@ -430,7 +430,8 @@ impl App {
     }
 
     /// 打开 / 收起「需求与待办」下拉（和别的选择器下拉互斥）。展开与收起都清掉
-    /// 行内动作和「本轮保留的已实现条目」，每次展开都从干净状态开始。
+    /// 行内动作和「本轮保留的已实现条目」，每次展开都从干净状态开始（范围回到
+    /// 默认的「本对话」）。
     pub(crate) fn toggle_item_tray(&mut self, cx: &mut Context<Self>) {
         if self.chat_tray == Some(ChatTray::Items) {
             self.chat_tray = None;
@@ -440,7 +441,18 @@ impl App {
         }
         self.item_tray_action = None;
         self.item_tray_show_done.clear();
+        self.item_tray_scope = ItemTrayScope::default();
         cx.notify();
+    }
+
+    /// 切「需求与待办」下拉的显示范围（本对话 / 本项目）：正在行内编辑或确认删除
+    /// 的那一行收掉，免得表单留在看不见的另一档里。
+    pub(crate) fn set_item_tray_scope(&mut self, scope: ItemTrayScope, cx: &mut Context<Self>) {
+        if self.item_tray_scope != scope {
+            self.item_tray_scope = scope;
+            self.item_tray_action = None;
+            cx.notify();
+        }
     }
 
     // ---- AI 在对话里记入项目的条目 -----------------------------------------
@@ -505,6 +517,7 @@ impl App {
                                 &notice.detail,
                                 notice.priority,
                                 Some(&created_by),
+                                Some(conversation_id),
                                 now,
                             ) {
                                 Some(id) => {
@@ -540,6 +553,7 @@ impl App {
                         &notice.title,
                         requirement_id.as_deref(),
                         Some(&created_by),
+                        Some(conversation_id),
                         now,
                     ) {
                         Some(id) => {

@@ -99,7 +99,7 @@ type StaffRole = 'admin' | 'ops' | 'finance' | 'support';
 const STAFF_ROLES: StaffRole[] = ['admin', 'ops', 'finance', 'support'];
 
 interface MenuItem {
-  key: 'stats' | 'subscribe' | 'users' | 'apps' | 'alerts' | 'prompt' | 'sso';
+  key: 'stats' | 'subscribe' | 'users' | 'apps' | 'alerts' | 'prompt' | 'sso' | 'license';
   label: string;
   roles: StaffRole[];
 }
@@ -113,6 +113,7 @@ const menus: MenuItem[] = [
   { key: 'alerts', label: '内容预警', roles: ['admin', 'ops'] },
   { key: 'prompt', label: '生成提示词', roles: ['admin'] },
   { key: 'sso', label: '企业登录', roles: ['admin'] },
+  { key: 'license', label: '授权', roles: ['admin', 'finance'] },
 ];
 
 const me = ref<AdminUser | null>(null);
@@ -297,6 +298,7 @@ async function loadPanel() {
     else if (panel.value === 'alerts') await loadAlerts();
     else if (panel.value === 'prompt') await loadPrompt();
     else if (panel.value === 'sso') await loadSso();
+    else if (panel.value === 'license') await loadLicense();
   } catch (e) {
     errorToast(errText(e));
   }
@@ -558,6 +560,222 @@ async function testSso() {
   } catch (e) {
     errorToast(errText(e));
   }
+}
+
+// ---- 授权（在线校验 / 续期） ----
+interface LicenseInfo {
+  valid: boolean;
+  reason: string;
+  state: string;
+  days_left: number;
+  read_only: boolean;
+  company: string;
+  sku: string;
+  seats: number;
+  expire_at: number;
+  features: string[];
+}
+interface LicenseOnline {
+  enabled: boolean;
+  pro_url: string;
+  license_no: string;
+  instance_id: string;
+  heartbeat_secs: number;
+  last_check_at: number;
+  last_ok: boolean;
+  last_message: string;
+  next_check_at: number;
+  /** 是否已凭匹配码绑定组织（未绑定时界面显示绑定表单）。 */
+  bound: boolean;
+  code_masked: string;
+  org_name: string;
+  bound_at: number;
+}
+interface LicenseEventRow {
+  ts: number;
+  kind: string;
+  actor: string;
+  detail: string;
+  expire_at: number;
+}
+
+const lic = ref<LicenseInfo | null>(null);
+const licOnline = ref<LicenseOnline | null>(null);
+const licEvents = ref<LicenseEventRow[]>([]);
+const licEnforced = ref(false);
+const licBusy = ref(false);
+const licMessage = ref('');
+const licImportToken = ref('');
+
+const LIC_KIND: Record<string, string> = {
+  activate: '在线激活',
+  bind: '匹配码绑定',
+  unbind: '解绑组织',
+  refresh: '在线校验',
+  renew: '在线续期',
+  import: '离线码导入',
+  error: '校验失败',
+};
+
+/** 绑定组织表单：授权服务地址 + 匹配码（运营后台新建组织时生成）。 */
+const bindForm = reactive({
+  pro_url: '',
+  code: '',
+  name: '',
+  base_url: '',
+  busy: false,
+  error: '',
+});
+
+async function bindOrg() {
+  if (bindForm.busy) return;
+  if (!bindForm.pro_url.trim() || !bindForm.code.trim()) {
+    ElMessage.warning('授权服务地址与匹配码必填');
+    return;
+  }
+  bindForm.busy = true;
+  bindForm.error = '';
+  try {
+    const d = await api<{ ok: boolean; message?: string }>('/api/license/bind', 'POST', {
+      pro_url: bindForm.pro_url.trim(),
+      code: bindForm.code.trim(),
+      name: bindForm.name.trim(),
+      base_url: bindForm.base_url.trim(),
+    });
+    bindForm.code = '';
+    ElMessage.success(d.message || '组织绑定成功');
+    await loadLicense();
+  } catch (e) {
+    bindForm.error = errText(e);
+  } finally {
+    bindForm.busy = false;
+  }
+}
+
+/** 解绑组织：`confirmed` 为假时先弹确认框（更换匹配码那条路已经确认过了）。 */
+async function unbindOrg(confirmed = false) {
+  if (!confirmed) {
+    try {
+      await ElMessageBox.confirm('解绑后本服务不再向授权服务校验，已导入的授权文件保留。', '解绑组织', {
+        type: 'warning',
+      });
+    } catch {
+      return;
+    }
+  }
+  try {
+    await api('/api/license/unbind', 'POST', {});
+    ElMessage.success('已解绑组织');
+    await loadLicense();
+  } catch (e) {
+    ElMessage.error(errText(e));
+  }
+}
+
+/** 更换匹配码：解绑当前组织并回到绑定表单，授权服务地址沿用已填的。 */
+async function rebindOrg() {
+  try {
+    await ElMessageBox.confirm('更换匹配码会解绑当前组织，需要重新填新的匹配码。', '更换匹配码', {
+      type: 'warning',
+    });
+  } catch {
+    return;
+  }
+  const proUrl = licOnline.value?.pro_url || '';
+  await unbindOrg(true);
+  bindForm.pro_url = proUrl;
+}
+
+async function loadLicense() {
+  const d = await api<{
+    license: LicenseInfo;
+    online: LicenseOnline;
+    events: LicenseEventRow[];
+    enforced: boolean;
+  }>('/api/admin/license');
+  lic.value = d.license;
+  licOnline.value = d.online;
+  licEvents.value = d.events || [];
+  licEnforced.value = !!d.enforced;
+}
+
+/** 立即向授权服务校验：续期后点它就能马上拿到新到期日，不必等心跳。 */
+async function refreshLicense() {
+  if (licBusy.value) return;
+  licBusy.value = true;
+  licMessage.value = '';
+  try {
+    const d = await api<{ ok: boolean; message?: string; renewed?: boolean }>(
+      '/api/license/refresh',
+      'POST',
+      {},
+    );
+    licMessage.value = d.message || '';
+    if (d.renewed) ElMessage.success('续期已生效');
+    await loadLicense();
+  } catch (e) {
+    licMessage.value = errText(e);
+  } finally {
+    licBusy.value = false;
+  }
+}
+
+/** 离线兜底：粘贴授权服务签发的 token。 */
+async function importLicense() {
+  if (licBusy.value || !licImportToken.value.trim()) return;
+  licBusy.value = true;
+  licMessage.value = '';
+  try {
+    const d = await api<{ ok: boolean; expire_at?: number }>('/api/license/import', 'POST', {
+      token: licImportToken.value.trim(),
+    });
+    licImportToken.value = '';
+    ElMessage.success(`已导入离线码，有效期至 ${fmtDate(d.expire_at || 0)}`);
+    await loadLicense();
+  } catch (e) {
+    licMessage.value = errText(e);
+  } finally {
+    licBusy.value = false;
+  }
+}
+
+function fmtTime(ts: number) {
+  if (!ts) return '—';
+  const d = new Date(ts * 1000);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function fmtDate(ts: number) {
+  if (!ts) return '长期';
+  const d = new Date(ts * 1000);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+function licStateLabel(info: LicenseInfo | null) {
+  if (!info) return '未知';
+  if (info.valid) return '生效中';
+  return ({ expired: '已到期', bad_signature: '签名无效', bad_format: '格式错误', missing: '未导入授权' } as Record<string, string>)[
+    info.reason
+  ] || info.reason;
+}
+function relativeTime(ts: number) {
+  if (!ts) return '尚未校验';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  if (diff < 60) return '刚刚';
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  return `${Math.floor(diff / 86400)} 天前`;
+}
+function countdown(ts: number) {
+  if (!ts) return '—';
+  const diff = ts - Math.floor(Date.now() / 1000);
+  if (diff <= 0) return '即将校验';
+  if (diff < 3600) return `${Math.ceil(diff / 60)} 分钟后`;
+  return `${Math.floor(diff / 3600)} 小时 ${Math.floor((diff % 3600) / 60)} 分后`;
+}
+function heartbeatText(secs: number) {
+  if (!secs) return '—';
+  return secs >= 3600 ? `每 ${Math.round(secs / 3600)} 小时自动一次` : `每 ${Math.round(secs / 60)} 分钟自动一次`;
 }
 
 onMounted(init);
@@ -835,6 +1053,177 @@ onMounted(init);
               <el-button size="small" @click="testSso">测试连接</el-button>
               <el-button size="small" @click="loadSso">刷新</el-button>
             </div>
+          </div>
+        </template>
+
+        <template v-else-if="panel === 'license'">
+          <div v-if="licOnline && !licOnline.enabled && !licOnline.bound" class="lic-banner bad">
+            <span class="lic-dot bad"></span>
+            <span class="grow">尚未绑定组织：当前没有来自授权服务的授权，写操作按只读处理。</span>
+          </div>
+          <div v-else-if="lic && !lic.valid && lic.reason === 'expired'" class="lic-banner bad">
+            <span class="lic-dot bad"></span>
+            <span class="grow">
+              授权已到期（{{ fmtDate(lic.expire_at) }}），写操作已进入只读。登录、查看与导出仍可用。
+            </span>
+            <el-button size="small" type="primary" :loading="licBusy" @click="refreshLicense">立即校验</el-button>
+          </div>
+          <div v-else-if="lic && lic.valid && lic.days_left <= 30" class="lic-banner warn">
+            <span class="lic-dot warn"></span>
+            <span class="grow">
+              授权 {{ lic.days_left }} 天后到期（{{ fmtDate(lic.expire_at) }}）。到期后写操作进入只读，续期后自动恢复。
+            </span>
+            <el-button size="small" :loading="licBusy" @click="refreshLicense">立即校验</el-button>
+          </div>
+
+          <div class="stats-grid">
+            <div class="stat">
+              <div class="num">
+                <span class="lic-dot" :class="lic?.valid ? 'ok' : 'bad'"></span>
+                {{ licStateLabel(lic) }}
+              </div>
+              <div class="label">{{ lic?.sku || '—' }} · 席位 {{ lic?.seats ?? 0 }}</div>
+            </div>
+            <div class="stat">
+              <div class="num">{{ lic && lic.expire_at ? `${lic.days_left} 天` : '长期' }}</div>
+              <div class="label">到期日 {{ fmtDate(lic?.expire_at || 0) }}</div>
+            </div>
+            <div class="stat">
+              <div class="num">{{ relativeTime(licOnline?.last_check_at || 0) }}</div>
+              <div class="label">
+                {{ licOnline?.last_check_at ? fmtTime(licOnline?.last_check_at || 0) : '在线校验未启用' }}
+              </div>
+            </div>
+            <div class="stat">
+              <div class="num">{{ licOnline?.enabled ? countdown(licOnline?.next_check_at || 0) : '—' }}</div>
+              <div class="label">{{ licOnline?.enabled ? heartbeatText(licOnline?.heartbeat_secs || 0) : '沿用本地 license.txt' }}</div>
+            </div>
+          </div>
+
+          <!-- 未绑定组织：填授权服务地址 + 匹配码 -->
+          <div v-if="licOnline && !licOnline.bound" class="card">
+            <h3>绑定组织</h3>
+            <el-form label-width="150px" label-position="left" size="small">
+              <el-form-item label="授权服务地址" required>
+                <el-input
+                  v-model="bindForm.pro_url"
+                  placeholder="http://pro.aiapp.example.com:8090"
+                  class="mono"
+                />
+              </el-form-item>
+              <el-form-item label="匹配码" required>
+                <el-input v-model="bindForm.code" placeholder="AORG-XXXX-XXXX-XXXX" class="mono" />
+              </el-form-item>
+              <el-form-item label="本服务名称">
+                <el-input v-model="bindForm.name" placeholder="选填，授权服务后台显示用" />
+              </el-form-item>
+              <el-form-item label="本服务地址">
+                <el-input v-model="bindForm.base_url" placeholder="选填，https://ai.example.com" />
+              </el-form-item>
+              <el-form-item label="实例 ID">
+                <span class="mono">{{ licOnline?.instance_id || '—' }}</span>
+              </el-form-item>
+            </el-form>
+            <div class="toolbar">
+              <el-button size="small" type="primary" :loading="bindForm.busy" @click="bindOrg">
+                绑定并激活
+              </el-button>
+              <el-button size="small" @click="loadLicense">刷新</el-button>
+              <span v-if="bindForm.error" class="lic-err">{{ bindForm.error }}</span>
+              <span v-else class="muted">绑定后服务启动自动校验，每 6 小时心跳一次</span>
+            </div>
+            <div v-if="licMessage" class="muted">{{ licMessage }}</div>
+          </div>
+
+          <!-- 已绑定组织：展示绑定关系与校验状态 -->
+          <div v-else class="card">
+            <h3>
+              组织绑定
+              <span class="lic-tag ok">已绑定</span>
+            </h3>
+            <el-form label-width="150px" label-position="left" size="small">
+              <el-form-item label="组织">
+                <span>{{ licOnline?.org_name || lic?.company || '—' }}</span>
+              </el-form-item>
+              <el-form-item label="匹配码">
+                <span class="mono">{{ licOnline?.code_masked || '—' }}</span>
+              </el-form-item>
+              <el-form-item label="实例 ID">
+                <span class="mono">{{ licOnline?.instance_id || '—' }}</span>
+              </el-form-item>
+              <el-form-item label="授权服务">
+                <span class="mono">{{ licOnline?.pro_url || '—' }}</span>
+              </el-form-item>
+              <el-form-item label="授权号">
+                <span class="mono">{{ licOnline?.license_no || '—' }}</span>
+              </el-form-item>
+              <el-form-item label="绑定时间">{{ fmtTime(licOnline?.bound_at || 0) }}</el-form-item>
+              <el-form-item label="上次结果">
+                {{ licOnline?.last_message || '尚未校验' }}
+              </el-form-item>
+              <el-form-item label="上次时间">{{ fmtTime(licOnline?.last_check_at || 0) }}</el-form-item>
+            </el-form>
+            <div class="toolbar">
+              <el-button size="small" type="primary" :loading="licBusy" @click="refreshLicense">
+                立即校验
+              </el-button>
+              <el-button size="small" @click="rebindOrg">更换匹配码</el-button>
+              <el-button size="small" text @click="unbindOrg()">解绑组织</el-button>
+              <span v-if="licMessage" class="muted">{{ licMessage }}</span>
+              <span v-else class="muted">续期由授权服务下发，无需手工替换 license.txt</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>授权明细</h3>
+            <el-form label-width="150px" label-position="left" size="small">
+              <el-form-item label="客户"><span>{{ lic?.company || '—' }}</span></el-form-item>
+              <el-form-item label="套餐">
+                <span>{{ lic?.sku || '—' }}</span>
+                <span class="muted" style="margin-left: 12px">席位 {{ lic?.seats ?? 0 }}</span>
+              </el-form-item>
+              <el-form-item label="到期时间">{{ fmtDate(lic?.expire_at || 0) }}</el-form-item>
+              <el-form-item label="功能位">
+                <span class="muted">{{ (lic?.features || []).join(' · ') || '—' }}</span>
+              </el-form-item>
+              <el-form-item label="强制校验">
+                <span class="muted">{{ licEnforced ? '已开启（AIAPP_ENFORCE_LICENSE）' : '未开启' }}</span>
+              </el-form-item>
+              <el-form-item label="当前只读">
+                <span class="muted">{{ lic?.read_only ? '是（写操作已拦截）' : '否' }}</span>
+              </el-form-item>
+            </el-form>
+          </div>
+
+          <div class="card">
+            <h3>离线码导入</h3>
+            <el-input
+              v-model="licImportToken"
+              type="textarea"
+              :rows="3"
+              placeholder="AIL2.eyJjb21wYW55Ijoi... 粘贴运营后台生成的离线码"
+            />
+            <div class="toolbar" style="margin-top: 10px">
+              <el-button size="small" :loading="licBusy" @click="importLicense">导入离线码</el-button>
+              <span class="muted">
+                连不上授权服务时使用（固定期限，最长半年）；在线校验成功后以授权服务签发为准
+              </span>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>绑定与续期记录</h3>
+            <el-table :data="licEvents" size="small">
+              <el-table-column label="时间" width="170">
+                <template #default="{ row }">{{ fmtTime(row.ts) }}</template>
+              </el-table-column>
+              <el-table-column label="方式" width="110">
+                <template #default="{ row }">{{ LIC_KIND[row.kind] || row.kind }}</template>
+              </el-table-column>
+              <el-table-column prop="detail" label="详情" min-width="240" />
+              <el-table-column prop="actor" label="操作人" width="180" />
+            </el-table>
+            <div v-if="!licEvents.length" class="muted" style="padding: 12px 0">暂无记录</div>
           </div>
         </template>
       </main>
@@ -1186,4 +1575,51 @@ onMounted(init);
       grid-template-columns: 1fr;
     }
   }
+
+/* —— 授权页 —— */
+.lic-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  font-size: 13px;
+  margin-bottom: 12px;
+  border: 1px solid #f59e0b;
+  background: rgba(245, 158, 11, 0.1);
+}
+.lic-banner.bad {
+  border-color: #dc2626;
+  background: rgba(220, 38, 38, 0.1);
+}
+.lic-banner .grow { flex: 1; }
+.lic-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #9ca3af;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+.lic-tag {
+  font-size: 11px;
+  font-weight: 400;
+  padding: 1px 8px;
+  border-radius: 6px;
+  border: 1px solid #d1d5db;
+  color: #6b7280;
+}
+.lic-tag.ok {
+  color: #16a34a;
+  border-color: rgba(22, 163, 74, 0.45);
+}
+.lic-err { color: #dc2626; font-size: 12px; }
+.lic-dot.ok { background: #16a34a; }
+.lic-dot.warn { background: #d97706; }
+.lic-dot.bad { background: #dc2626; }
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
 </style>

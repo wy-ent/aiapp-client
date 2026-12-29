@@ -274,7 +274,7 @@ fn http_request(
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return Err(REQUEST_CANCELLED.to_string());
     }
-    let mut cmd = Command::new("curl");
+    let mut cmd = crate::core::process::command("curl");
     cmd.arg("-sS")
         .arg("--connect-timeout")
         .arg("6")
@@ -1156,7 +1156,7 @@ fn stream_request_once(
 ) -> Result<StreamAttempt, String> {
     let timeout_secs = 180u64;
 
-    let mut cmd = Command::new("curl");
+    let mut cmd = crate::core::process::command("curl");
     cmd.arg("-sS")
         .arg("-N")
         .arg("--connect-timeout")

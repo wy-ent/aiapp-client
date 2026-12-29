@@ -4,7 +4,7 @@
 //! 会话与回合的运行时状态、工作区 / Git / 远程的状态快照。所有动作实现都在同级的
 //! 其他子模块里，每个子模块各写自己的 `impl App` 块。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -91,6 +91,27 @@ pub(crate) struct TeamMemberDraft {
     pub member_id: Option<String>,
 }
 
+/// 初始引导（第一次打开客户端的两步问卷）走到哪一步。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum OnboardingStep {
+    /// 第一步：选职业。
+    #[default]
+    Profession,
+    /// 第二步：按职业挑快捷内容。
+    Picks,
+}
+
+/// 初始引导的草稿：这一步选的职业与勾选。走完（或跳过）之后按它写进 `prefs`，
+/// 草稿本身清掉。见 `crate::app::onboarding`。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OnboardingState {
+    pub step: OnboardingStep,
+    /// 第一步选的职业；`None` = 还没选（「下一步」在选之前不可点）。
+    pub profession: Option<crate::core::onboarding::Profession>,
+    /// 第二步勾上的条目 key（`skill:…` / `tpl:…` / `tool:…`）。
+    pub picks: Vec<String>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum NormalNav {
     Generate,
@@ -101,11 +122,40 @@ pub(crate) enum NormalNav {
     Help,
 }
 
-/// 「应用」页里的两个标签页：我的应用 / 市场（团队版下是团队市场）。
+/// 「应用」页里的三个标签页：我的应用 / 应用 / 插件。
+///
+/// 「应用」与「插件」都是市场，只是按 `kind` 分开：各自的卡片、分类与数量各算一套；
+/// 已装的条目留在自己的页签里，分类里选「已安装」看。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AppsTab {
+    /// 已经装上或自己做的（本地注册表）。
     Mine,
-    Market,
+    /// 市场里的应用（`kind = app`）。
+    Apps,
+    /// 市场里的插件（`kind = plugin`），含已经装上的。
+    Plugins,
+}
+
+impl AppsTab {
+    /// 这一页关注的 `kind`；「我的应用」两种都看，返回 `None`。
+    pub(crate) fn kind(self) -> Option<crate::apps::AppKind> {
+        match self {
+            AppsTab::Mine => None,
+            AppsTab::Apps => Some(crate::apps::AppKind::App),
+            AppsTab::Plugins => Some(crate::apps::AppKind::Plugin),
+        }
+    }
+}
+
+/// 市场页里的分类筛选：全部 / 已安装 / 某一类。
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub(crate) enum MarketFilter {
+    #[default]
+    All,
+    /// 只看已经装上的。
+    Installed,
+    /// 某个分类（条目里的 `category`）。
+    Category(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -122,6 +172,8 @@ pub(crate) enum NormalSettingsTab {
     Agents,
     /// 团队版：组织服务连通状态、登录 / 退出与账号授权详情。
     Team,
+    /// 调试：调试模式开关（与代码页设置里的「调试」同一张卡片）。
+    Debug,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -135,9 +187,11 @@ pub(crate) enum DevTab {
     Project,
 }
 
-/// 右侧停靠面板的页签：预览（内置浏览器）/ 终端 / 文件浏览 / Git。四者共用同一列，
-/// 宽度由用户拖（`prefs.browser_width`）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// 右侧停靠面板的页签：预览（内置浏览器）/ 终端 / 文件浏览 / Git，以及打开的应用。
+/// 它们共用同一列，宽度由用户拖（`prefs.browser_width`）。
+///
+/// 不是 `Copy`：`App(String)` 里挂着打开的是哪个应用（`apps::AppEntry::id`）。
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum RightDockTab {
     /// 预览（`app.browser`）；预览被搬到独立窗口或关掉时这一页签也收起。
     Preview,
@@ -148,6 +202,17 @@ pub(crate) enum RightDockTab {
     /// 源代码管理：提交框 + 更改列表，点一条更改在面板里切成差异视图
     /// （`views::git_panel::side_panel`）。
     Git,
+    /// 打开着的应用 / 插件：界面在 `app.app_view` 里（它自己的 WebView）。
+    App(String),
+}
+
+/// 打开着的应用界面：应用 id + 它自己的 WebView。
+///
+/// 与预览面板一样「关闭即释放」：换页签或收起面板就丢掉（[`App::set_right_dock`]），
+/// 再点是重新加载一次 —— `gpui-webview` 的视图绑在窗口上，留着不画会留在最上层。
+pub(crate) struct AppView {
+    pub id: String,
+    pub webview: Entity<gpui_webview::WebView>,
 }
 
 /// Sections of the project detail page.
@@ -170,6 +235,15 @@ pub(crate) enum ItemFilter {
     All,
     Requirements,
     Todos,
+}
+
+/// 输入框「需求与待办」下拉的显示范围：只看这条对话记下的条目，还是看整个项目的
+/// （含在项目详情里建的）。默认「本对话」，每次展开都回到这个默认值。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum ItemTrayScope {
+    #[default]
+    Conversation,
+    Project,
 }
 
 /// 新建需求弹窗的草稿：`None` 表示弹窗没开。标题与描述在
@@ -385,7 +459,8 @@ impl TermSession {
 pub(crate) enum ChatTray {
     Permission,
     Mode,
-    /// 团队成员点名（普通 / 开发者模式）：挑一两个成员跟着这条对话干活。
+    /// 「协作」下拉（输入框里那一格）：这条对话点名哪几位团队成员，以及这条对话由哪个
+    /// 智能体落地执行（内置通用助手 / 自定义档案 / 外部 CLI）。
     Team,
     /// 需求与待办下拉：勾选这个项目的需求 / 待办，随下一条消息带给模型。
     Items,
@@ -397,8 +472,9 @@ pub(crate) enum ChatTray {
     /// 大模型下拉：选这条对话用的模型配置（腾讯云 / 中转站…），并调它的上下文大小
     /// 与思考强度。
     Model,
-    /// 智能体下拉：选这条对话用的智能体（内置通用助手 / 自定义档案 / 外部 CLI）。
-    Agent,
+    /// 输入框左下角「+」的下拉：选图片 / 选文件 / 选文件夹（文件夹就是给这条对话
+    /// 选工作区，见 `App::choose_conversation_workspace_dialog`）。
+    Attach,
 }
 
 /// 外部 CLI 智能体的模型清单状态（对话里的模型下拉用）：第一次展开下拉时后台去取，
@@ -541,6 +617,17 @@ pub(crate) enum ModelField {
     BaseUrl,
     ApiKey,
     Model,
+}
+
+/// 「可用模型」下拉里逐个模型的连通性探测结果：选了哪个就测哪个，测通了才让勾。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ModelProbe {
+    /// 正在向服务端发一次最小请求。
+    Testing,
+    /// 测通了，可以勾上。
+    Passed,
+    /// 没测通（服务端拒绝 / 超时），带着服务端给的报错原文。
+    Failed(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -849,8 +936,8 @@ pub(crate) struct RepoUi {
     /// 面板据此把生成按钮显示成「生成中…」并挡住重复点击。
     pub message_pending: bool,
     /// 正在跑一个 Git 动作（提交 / 同步 / 拉取 / 推送 / 暂存…，都在后台线程上跑）：
-    /// 面板据此把按钮换成转圈图标并挡住重复点击，[`App::spinner_running`] 也跟着
-    /// 它保持窗口重绘 —— 转圈图标的角度取自时钟，不重绘就转不起来。
+    /// 面板据此把按钮换成转圈图标并挡住重复点击（转圈图标自己会重绘，见
+    /// `ui::Spinner`）。
     pub busy: bool,
     /// True until the user ticks a file checkbox by hand. While true a commit
     /// with an empty staged list stages the whole worktree first (the
@@ -930,14 +1017,31 @@ pub(crate) struct App {
     pub normal_nav: NormalNav,
     /// 「应用」页当前停在哪个标签页（我的应用 / 市场）。
     pub normal_apps_tab: AppsTab,
+    /// 应用与插件的安装状态（`~/.aiapp/apps_state.json` 的内存副本）。
+    pub apps_state: crate::apps::AppsState,
+    /// 扫到的应用清单 + 安装状态，界面按它渲染（`App::refresh_apps` 刷新）。
+    pub apps_list: Vec<crate::apps::AppEntry>,
     /// 「我的应用」卡片上「⋯ 更多」菜单展开着的那张卡片（卡片 id）；`None` = 都收起。
     pub apps_menu: Option<String>,
+    /// 市场索引里的公开条目（CNB / GitHub 抓回来的那份，带缓存）。
+    pub market_items: Vec<crate::core::market::MarketItem>,
+    /// 公开索引最近一次抓到的时间（unix 毫秒）；没抓过是 `None`。
+    pub market_fetched_at: Option<u64>,
+    /// 正在抓公开索引（避免重复抓）。
+    pub market_loading: bool,
+    /// 市场页的「来源」下拉展开着。
+    pub market_source_open: bool,
+    /// 市场页当前的分类筛选（全部 / 已安装 / 某一类）。
+    pub market_filter: MarketFilter,
     /// AI 页顶栏的版本切换菜单（团队版 ▾ / 个人版 ▾）是否展开。
     pub team_menu_open: bool,
     pub normal_settings_tab: NormalSettingsTab,
     pub normal_search: Entity<InputState>,
     pub normal_prompt: Entity<InputState>,
     pub normal_notice: Option<String>,
+
+    /// 初始引导：两步问卷的草稿（只在 `prefs.onboarding_done == false` 时显示）。
+    pub onboarding: OnboardingState,
 
     pub dev_tab: DevTab,
     /// Previewable documents found in the workspace (PDF / Excel / CSV…).
@@ -947,17 +1051,27 @@ pub(crate) struct App {
     pub browser_artifacts: Vec<String>,
     /// Whether the browser panel lists were scanned at least once.
     pub browser_lists_loaded: bool,
+    /// 最近一次列回来的远端产物清单：`(项目 key, 工作区相对路径)`。远程工作区的产物
+    /// 目录在工作区里面（见 `remote::artifacts`），清单是后台 SSH 列回来的；
+    /// `browser_artifacts` 从这一份填，换对话时先拿同项目的旧清单顶着。
+    pub remote_artifacts: Option<(String, Vec<String>)>,
+    /// 正在列远端产物清单的项目 key：`spawn_remote_artifacts_list` 的并发闸门 ——
+    /// 切项目、每轮收尾、连点「刷新」不会同时堆起几个 SSH。列完清空。
+    pub remote_artifacts_listing: Option<String>,
     /// Drag widths of the split layouts: developer sidebar, normal sidebar, the
-    /// workbench's AI chat panel, the docked browser column and the chat page's
-    /// file preview panel. Kept alive here so a drag result survives repaints
-    /// and mode switches; it is also written back to `prefs` when the drag ends.
+    /// workbench's AI chat panel, the code page's chat list column, the docked
+    /// browser column and the chat page's file preview panel. Kept alive here so
+    /// a drag result survives repaints and mode switches; it is also written back
+    /// to `prefs` when the drag ends.
     pub dev_split: Entity<ResizableState>,
     pub normal_split: Entity<ResizableState>,
     pub workbench_split: Entity<ResizableState>,
+    /// 代码页右侧对话区里「对话列表」那一栏（列表 | 对话）的宽度。
+    pub ide_chat_split: Entity<ResizableState>,
     pub browser_split: Entity<ResizableState>,
     pub preview_split: Entity<ResizableState>,
     pub more_menu_open: bool,
-    /// 右侧对话列的对话列表是否展开（收起来只剩一条「对话列表」窄条）。
+    /// 右侧对话区里「对话列表」那一栏是否展开（收起后对话栏占满右侧整块）。
     pub ide_chat_list_open: bool,
     /// 右侧对话列是否显示；顶栏「对话」按钮开关它。
     pub ide_chat_col_open: bool,
@@ -975,7 +1089,7 @@ pub(crate) struct App {
     pub(super) transition_ticking: bool,
     /// 对话页头右上角的下拉菜单（终端 / 文件浏览）。
     pub chat_more_menu_open: bool,
-    /// 未绑定项目的对话页头「选择工作区」下拉菜单展开着。
+    /// 未绑定项目的对话「选择工作区」下拉菜单展开着（入口在输入框左下角）。
     pub chat_bind_menu_open: bool,
     /// 右侧停靠面板当前显示的页签；`None` = 面板收起。预览停靠在面板里时是
     /// `Some(Preview)`：关掉预览、把预览搬到独立窗都会把它一起清掉。
@@ -1040,6 +1154,8 @@ pub(crate) struct App {
     /// 本轮展开弹窗期间刚改成「已实现」的需求 id：仍留在列表里置底显示，
     /// 收起 / 重新展开后不再列出（过滤时只放行这些已实现条目）。
     pub item_tray_show_done: Vec<String>,
+    /// 输入框「需求与待办」下拉的显示范围：本对话（默认）/ 本项目。
+    pub item_tray_scope: ItemTrayScope,
     /// 对话里记入项目的提示条 id 序号（`itn_<seq>`，跨消息唯一）。
     pub(super) item_notice_seq: u64,
     /// 添加 / 编辑员工的弹窗草稿：`None` 表示没打开。
@@ -1083,6 +1199,21 @@ pub(crate) struct App {
     /// composer to the draft of the chat being opened, so a half-written
     /// message never shows up in another conversation. In-memory only.
     pub chat_drafts: HashMap<String, String>,
+    /// 输入框里还没发出去的附件（图片 / 文件），按对话 id 存：与草稿一样，切到别的
+    /// 对话不会把附件带过去。文件本身已经拷在 `~/.config/aiapp/attachments/` 里，
+    /// 从输入框里取下来时由 [`App::remove_chat_attachment`] 删掉那份拷贝。
+    pub chat_attachments: HashMap<String, Vec<chat::Attachment>>,
+    /// 正有一批路径被拖到输入框上方：整块输入框画成落点（虚线主色边框 + 松开提示），
+    /// 里面是这次拖的东西的摘要（几张图片 / 几个文件 / 几个文件夹）。松手或拖出窗口
+    /// 就清掉。
+    pub chat_drop: Option<crate::app::DropSummary>,
+    /// 正在往远端主机传的附件（键是附件 id）：远端开发（SSH 工作区）的对话里，
+    /// 本地附件要先传上远端模型才读得到（见 [`App::start_attachment_upload`]）。
+    /// 传完就把远端路径写回 `chat_attachments` 里那条附件并从这儿拿掉。
+    pub attachment_uploads: HashMap<String, crate::app::AttachmentUpload>,
+    /// 远端附件还没传完就先按了发送：正文先排在这里，传完自动接着发
+    ///（见 [`App::send_ai_message`]）。
+    pub deferred_send: Option<crate::app::DeferredSend>,
     /// Conversation the composer text currently belongs to.
     pub chat_draft_owner: Option<String>,
     /// Sidebar search box: searches message content across conversations.
@@ -1140,15 +1271,16 @@ pub(crate) struct App {
     /// confirmation continues an existing reply, so the continuation is merged
     /// into that message instead of showing up as a new reply.
     pub(super) chat_turn_message: HashMap<String, usize>,
+    /// 这一轮作答的智能体快照（轮开始时这条对话在用的档案）：收尾时写进回复的
+    /// `AiMessage::agent`，中途换智能体也不会把正在跑的这一轮挂到新智能体名下。
+    /// 轮次结束就删（见 `launch_agent_turn` / `interrupt_conversation`）。
+    pub(super) chat_turn_agent: HashMap<String, chat::AgentStamp>,
     /// 一轮开始时项目产物目录里 HTML 预览页的快照，按对话 id 存、轮次结束就删：
     /// 收尾时拿它对比，看这一轮新写出（或更新过）哪张设计稿预览页，自动打开给用户看。
     pub(super) chat_preview_slots: HashMap<String, Vec<crate::preview::drafts::PreviewSlot>>,
     /// Failed turns waiting for an automatic retry countdown or a manual retry.
     pub chat_retry: HashMap<String, RetryState>,
     pub(super) retry_timer_seq: u64,
-    /// Whether the spinner repaint ticker is running (see
-    /// [`App::ensure_spin_ticker`]).
-    pub(super) spin_ticking: bool,
     /// Whether the conversation store has changes that are not on disk yet
     /// (see [`App::mark_chat_dirty`]).
     pub(super) chat_save_dirty: bool,
@@ -1246,6 +1378,8 @@ pub(crate) struct App {
     pub lsp_panel_open: bool,
     /// 一键安装卡片是否展开（开始安装时自动展开）。
     pub lsp_install_open: bool,
+    /// 版本与更新：检查更新 / 下载安装包的运行时状态（设置 › 关于 › 版本与更新）。
+    pub update: crate::app::update::UpdateState,
     pub git: GitState,
     /// 对话页右侧的「文件预览」面板（变更列表里点开的那个文件）。
     pub preview: FilePreview,
@@ -1256,6 +1390,9 @@ pub(crate) struct App {
     /// The docked browser panel (preview / documents / web). `None` while the
     /// right-hand dock is closed; dropping the entity releases its WebView.
     pub browser: Option<Entity<BrowserPanel>>,
+    /// 打开着的应用界面（右侧面板的「应用页签」）：应用 id + 它自己的 WebView。
+    /// 与 `browser` 一样「关闭即释放」，换页签或收起面板就没这一份。
+    pub app_view: Option<AppView>,
     /// 独立预览窗口（附着 ↔ 独立切换的另一半）。与 `browser` 互斥：切换是「搬走」
     /// 而不是「两边各留一份」，所以 `browser` 与 `preview_window` 至多一个非空。
     pub preview_window: Option<preview::DetachedPreview>,
@@ -1303,6 +1440,17 @@ pub(crate) struct App {
     pub settings_model_fetch_status: Option<Result<String, String>>,
     pub settings_model_testing: bool,
     pub settings_model_test_status: Option<Result<String, String>>,
+    /// 「可用模型」里每个模型的探测结果（键是模型名）：正在测 / 测通了 / 没测通。
+    /// 勾选前先测一次，只有 `Passed` 才会被勾上；改地址、改 Key、换配置时整表清空。
+    pub settings_model_probes: HashMap<String, ModelProbe>,
+    /// 排队等测的模型（点一个是 1 个，「全选」是一队，逐个测）。
+    pub settings_model_probe_queue: VecDeque<String>,
+    /// 正在向服务端发请求的这个模型名（`None` = 当前没有在测）。
+    pub settings_model_probe_active: Option<String>,
+    /// 这一批探测的进度：`(已测完, 总数)`；`None` = 没有在测。
+    pub settings_model_probe_progress: Option<(usize, usize)>,
+    /// 探测批次号：清空探测状态时自增，用来丢掉还在路上的旧结果。
+    pub(super) settings_model_probe_seq: u64,
     /// Last API-key storage error (keychain / credentials file); never contains the key.
     pub settings_model_key_error: Option<String>,
     /// Generation counter used to debounce keychain writes while typing.

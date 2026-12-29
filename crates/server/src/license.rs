@@ -12,6 +12,9 @@
 //! 2. 编译期常量 `DEFAULT_PUBKEY`（留空表示未配置，此时视为无授权）
 //!
 //! 强制校验：`AIAPP_ENFORCE_LICENSE=true` 时，无有效授权将拒绝生成。
+//!
+//! 在线校验（启动激活 + 定时心跳 + 续期下发）见 [`crate::license_online`]：它拿到的 token
+//! 由 [`save_token`] 写回 `<DATA_DIR>/license.txt`，因此本模块始终只做离线验签。
 
 use anyhow::{bail, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -84,6 +87,16 @@ pub fn verify(token: &str, pubkey_hex: &str) -> Result<LicensePayload> {
 
     let raw = URL_SAFE_NO_PAD.decode(body_b64)?;
     Ok(serde_json::from_slice(&raw)?)
+}
+
+/// 写入 token 到 `<DATA_DIR>/license.txt`（先写临时文件再原子替换，避免半截文件）。
+pub fn save_token(data_dir: &Path, token: &str) -> Result<(), String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
+    let path = data_dir.join("license.txt");
+    let tmp = data_dir.join("license.txt.tmp");
+    std::fs::write(&tmp, token.trim()).map_err(|e| format!("写入临时文件失败：{e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("替换 license.txt 失败：{e}"))?;
+    Ok(())
 }
 
 /// 读取 token：环境变量优先，其次 `<DATA_DIR>/license.txt`。

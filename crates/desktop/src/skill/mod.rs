@@ -163,10 +163,10 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
     BuiltinSkill {
         id: "design-preview",
         name: ("效果预览", "Effect preview"),
-        desc: ("生成可点击的 html 预览页并自动打开", "Generate a clickable html preview page and open it"),
+        desc: ("生成可点击的 html 预览页，点开才显示", "Generate a clickable html preview page, opened on click"),
         instruction: (
-            "效果预览：把设计稿落成可点击的 html 预览页，客户端会自动打开给用户看。",
-            "Effect preview: turn the draft into a clickable html preview page; the client opens it for the user automatically.",
+            "效果预览：把设计稿落成可点击的 html 预览页，稿子在对话里点一下才打开，不自动抢用户的界面。",
+            "Effect preview: turn the draft into a clickable html preview page; the user clicks it in the chat to open it — the client never switches the screen onto it by itself.",
         ),
         hue: theme::BRAND,
     },

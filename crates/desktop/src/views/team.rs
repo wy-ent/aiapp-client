@@ -690,7 +690,7 @@ fn feature_row(
             .on_click(cx.listener(move |this, _, _, cx| {
                 if opens_market {
                     this.normal_nav = crate::app::NormalNav::Apps;
-                    this.normal_apps_tab = crate::app::AppsTab::Market;
+                    this.normal_apps_tab = crate::app::AppsTab::Plugins;
                 } else {
                     this.team_login.notice = Some(
                         tr(

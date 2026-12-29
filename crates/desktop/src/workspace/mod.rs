@@ -33,9 +33,26 @@ use crate::core::prefs::home_dir;
 /// 同级目录、文件整片消失且界面上毫无提示 —— 现在放宽到 2000，真截断时由
 /// [`TreeScan::truncated`] 告诉界面在树底给一句说明。
 pub const TREE_ENTRY_LIMIT: usize = 2000;
-const MAX_DEPTH: usize = 7;
+/// 文件树最多递归到第几层（根的孩子算第 0 层）。远程列举按同一口径取深度，
+/// 免得本地看得到、远程看不到。
+pub const MAX_DEPTH: usize = 7;
 const MAX_TEXT_BYTES: u64 = 1024 * 1024;
-const IGNORED_DIRS: &[&str] = &[".git", "node_modules", "target", ".DS_Store", "dist", "_build"];
+/// `@` 提及候选 / 首个可打开文件里不列出的目录名（隐藏项另由 [`hidden_or_ignored`]
+/// 判掉）。
+///
+/// **文件树不看这份名单**：侧边栏的文件树要显示工作区里的全部条目 —— 隐藏文件
+/// （`.env`、`.gitignore`、`.github/`）、`.git`、`node_modules` 都得看得见，否则用户
+/// 只会遇到「有的文件不显示」。
+pub const IGNORED_DIRS: &[&str] = &[".git", "node_modules", "target", ".DS_Store", "dist", "_build"];
+
+/// `@` 提及候选 / 首个可打开文件里不列的条目：隐藏项（`.` 开头）或常见构建产物目录。
+///
+/// 只服务「给模型挑候选文件」这类要过滤噪音的场景（[`list_files`]、
+/// [`mention_entries`]、[`dir_entries`]、[`first_openable_file`]）。文件树
+/// （[`scan_tree`] 与远程树）不走这个判定，隐藏项照常显示。
+pub fn hidden_or_ignored(name: &str) -> bool {
+    name.starts_with('.') || IGNORED_DIRS.contains(&name)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeNode {
@@ -98,6 +115,9 @@ fn relative_string(root: &Path, path: &Path) -> String {
 
 /// Flattened tree for rendering: directories are listed first, sorted by name.
 /// `expanded` controls which directories have their children included.
+///
+/// 工作区里的条目一个都不筛：隐藏文件、`.git`、`node_modules` 都在树里（只有真展开
+/// 时才读它们的子项，所以根层多这几行不花什么代价）。
 pub fn scan_tree(
     root: &Path,
     expanded: &HashSet<String>,
@@ -146,9 +166,6 @@ fn scan_dir(
             return;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || IGNORED_DIRS.contains(&name.as_str()) {
-            continue;
-        }
         let path = entry.path();
         let is_dir = path.is_dir();
         let rel = relative_string(root, &path);
@@ -198,7 +215,7 @@ pub fn dir_entries(root: &Path, rel: &str, max_entries: usize) -> Vec<String> {
     let mut items: Vec<(bool, String)> = Vec::new();
     for entry in read_dir.filter_map(|e| e.ok()) {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || IGNORED_DIRS.contains(&name.as_str()) {
+        if hidden_or_ignored(&name) {
             continue;
         }
         let is_dir = entry.path().is_dir();
@@ -254,7 +271,7 @@ fn collect_mention_entries(
             return;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || IGNORED_DIRS.contains(&name.as_str()) {
+        if hidden_or_ignored(&name) {
             continue;
         }
         let path = entry.path();
@@ -285,7 +302,7 @@ fn collect_files(root: &Path, dir: &Path, depth: usize, max_files: usize, out: &
             return;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || IGNORED_DIRS.contains(&name.as_str()) {
+        if hidden_or_ignored(&name) {
             continue;
         }
         let path = entry.path();
@@ -764,7 +781,8 @@ mod tests {
             .nodes
             .iter()
             .any(|n| n.rel == "index.html" && n.status == Some('M')));
-        assert!(collapsed.nodes.iter().all(|n| n.name != ".hidden"));
+        // 隐藏文件照常显示：文件树一个条目都不筛。
+        assert!(collapsed.nodes.iter().any(|n| n.name == ".hidden"));
         assert!(!collapsed.nodes.iter().any(|n| n.rel == "src/app.js"));
         assert!(!collapsed.truncated);
 
@@ -780,6 +798,36 @@ mod tests {
         assert_eq!(open.nodes[src_index + 1].rel, "src/app.js");
         assert_eq!(open.nodes.last().unwrap().rel, "index.html");
         assert!(!open.truncated);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 隐藏文件与 `.git` / `node_modules` 这类目录都在文件树里（用户要求「一直显示，
+    /// 不管什么都要显示」）；只有 `@` 提及候选那类名单才过滤噪音。
+    #[test]
+    fn scan_tree_shows_hidden_and_ignored_entries() {
+        let root = temp_dir("show-all");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/HEAD"), "x").unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        fs::write(root.join(".env"), "KEY=1").unwrap();
+        fs::write(root.join(".gitignore"), "target").unwrap();
+
+        let tree = scan_tree(&root, &HashSet::new(), &HashMap::new());
+        let rels: Vec<&str> = tree.nodes.iter().map(|n| n.rel.as_str()).collect();
+        assert_eq!(rels, vec![".git", "node_modules", ".env", ".gitignore"]);
+
+        // 展开 .git 之后它的子项也要列出来（未展开的 node_modules 不带子项）。
+        let mut expanded = HashSet::new();
+        expanded.insert(".git".to_string());
+        let open = scan_tree(&root, &expanded, &HashMap::new());
+        let rels: Vec<&str> = open.nodes.iter().map(|n| n.rel.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec![".git", ".git/HEAD", "node_modules", ".env", ".gitignore"]
+        );
+
+        // `@` 提及候选仍按老规矩跳过隐藏项与忽略目录（这里一个都不剩）。
+        assert!(dir_entries(&root, "", 50).is_empty());
         let _ = fs::remove_dir_all(root);
     }
 

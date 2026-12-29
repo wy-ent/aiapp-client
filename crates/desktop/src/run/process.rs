@@ -299,13 +299,13 @@ fn pump(source: impl Read + Send + 'static, handle: Arc<Mutex<RunSession>>) {
 fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("cmd");
+        let mut cmd = crate::core::process::command("cmd");
         cmd.args(["/C", command]);
         cmd
     }
     #[cfg(not(windows))]
     {
-        let mut cmd = Command::new("sh");
+        let mut cmd = crate::core::process::command("sh");
         cmd.args(["-c", command]);
         cmd
     }
@@ -327,7 +327,7 @@ fn signal_group(pid: u32, force: bool) {
     }
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("taskkill");
+        let mut cmd = crate::core::process::command("taskkill");
         if force {
             cmd.arg("/F");
         }

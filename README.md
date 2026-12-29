@@ -190,16 +190,18 @@ docker compose up -d
 Release (GitHub Actions, triggered by tag):
 
 ```bash
-# dev build: compiled and packed only — the zip stays in the Actions artifacts, no Release
+# dev build: also creates a Release, just marked as a Pre-release (does not take "Latest")
 git tag -a v0.1.0-dev -m "aiapp desktop 0.1.0-dev"
 git push origin v0.1.0-dev
 
-# pre-release / stable: builds macOS(arm64/x64) + Windows and creates a GitHub Release
+# stable: builds macOS(arm64/x64) + Windows + Linux and creates a GitHub Release
 git tag -a v0.1.0 -m "aiapp desktop 0.1.0"
 git push origin v0.1.0
 ```
 
-A tag containing `-dev` produces Actions artifacts only; `-alpha` / `-beta` / `-rc` publishes a Pre-release; a plain version tag publishes a full Release. The tag must point at a commit that contains `.github/workflows/desktop.yml`, otherwise GitHub finds no workflow to run.
+Every tag creates a Release, with the build output attached directly — no zip wrapper: macOS gets a dmg containing `aiapp.app`, Windows gets `aiapp-windows-x64.exe`, Linux gets the `aiapp-linux-x64` binary plus `aiapp.desktop` and `aiapp.png`. Tags containing `-dev` / `-alpha` / `-beta` / `-rc` publish a Pre-release; a plain version tag publishes a full Release. The tag must point at a commit that contains `.github/workflows/desktop.yml`, otherwise GitHub finds no workflow to run.
+
+The CNB repository (`https://cnb.cool/wyent/aiapp-client`) is kept in sync with GitHub by dual push: run `./scripts/setup-cnb-remote.sh` in the repo root and it adds a second pushurl to `origin`, so a single `git push` updates both GitHub and CNB (the mode is explained at the top of the script). The client's "Settings › About › Version & updates" reads releases from the same pair: the download source can be Auto / GitHub / CNB, where Auto picks CNB inside China and GitHub elsewhere and falls back to the other one when unreachable.
 
 ## Prerequisites
 

@@ -439,7 +439,7 @@ impl App {
                     }
                 }
                 self.lsp
-                    .push_log(crate::trf!("{} 安装完成", "{} installed", id));
+                    .push_log(id, crate::trf!("{} 安装完成", "{} installed", id));
                 cx.notify();
             }
             Some(InstallStage::Failed(err)) => {
@@ -447,7 +447,7 @@ impl App {
                     runtime.install = None;
                     runtime.phase = LspPhase::Failed(err.clone());
                 }
-                self.lsp.push_log(err);
+                self.lsp.push_log(id, err);
                 cx.notify();
             }
             _ => {}
@@ -467,19 +467,31 @@ impl App {
             StartOutcome::Started { client, init } => {
                 if let Some(runtime) = self.lsp.server_mut(id) {
                     runtime.adopt(client, init);
+                    runtime.needs_install = false;
                     runtime.phase = LspPhase::Starting;
                 }
                 self.lsp
-                    .push_log(crate::trf!("正在启动 {id}", "Starting {id}"));
+                    .push_log(id, crate::trf!("正在启动 {id}", "Starting {id}"));
             }
             StartOutcome::NotInstalled => {
                 if let Some(runtime) = self.lsp.server_mut(id) {
+                    runtime.needs_install = true;
                     runtime.phase = LspPhase::NotInstalled;
                 }
             }
-            StartOutcome::Failed(err) => {
-                self.lsp.push_log(err.clone());
+            // 二进制找得到但跑不起来：一键安装能把它补上，所以还是给「安装」。
+            StartOutcome::Broken(err) => {
+                self.lsp.push_log(id, err.clone());
                 if let Some(runtime) = self.lsp.server_mut(id) {
+                    runtime.needs_install = true;
+                    runtime.phase = LspPhase::Failed(err);
+                }
+            }
+            // 二进制在、只是起不来（初始化失败 / 进程退出）：界面给「重启」，原因看日志。
+            StartOutcome::Failed(err) => {
+                self.lsp.push_log(id, err.clone());
+                if let Some(runtime) = self.lsp.server_mut(id) {
+                    runtime.needs_install = false;
                     runtime.phase = LspPhase::Failed(err);
                 }
             }
@@ -514,11 +526,11 @@ impl App {
                 if let Some(runtime) = self.lsp.server_mut(id) {
                     runtime.phase = LspPhase::Ready;
                 }
-                self.lsp.push_log(crate::trf!("{id} 就绪", "{id} is ready"));
+                self.lsp.push_log(id, crate::trf!("{id} 就绪", "{id} is ready"));
                 cx.notify();
             }
             Err(err) => {
-                self.lsp.push_log(err.clone());
+                self.lsp.push_log(id, err.clone());
                 // 进程已经走了的话别在这儿定性：交给 `lsp_poll_liveness`，
                 // 那边能等 stderr 读线程把最后一句报错读出来，原因才说得清。
                 let alive = self
@@ -662,7 +674,7 @@ impl App {
             None => base.to_string(),
         };
         if let Some(detail) = detail {
-            self.lsp.push_log(detail);
+            self.lsp.push_log(id, detail);
         }
         if let Some(runtime) = self.lsp.server_mut(id) {
             runtime.stop();
@@ -853,6 +865,30 @@ impl App {
         cx.notify();
     }
 
+    /// 详情面板里某一门服务的「重启」：只重起这一门，别的服务不动。
+    ///
+    /// 轻量模式下语言服务是停用的，这里什么都不做；关掉「进入代码页时自动启动」
+    /// 时，这里也是单独把某一门手动起来的地方。
+    pub(crate) fn lsp_restart_server(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        if self.prefs.light_mode {
+            return;
+        }
+        let Some(runtime) = self.lsp.server_mut(id) else {
+            return;
+        };
+        runtime.reset();
+        // 用户手动点的「重启」：算这次手动要求过它跑。
+        runtime.manual = true;
+        runtime.phase = LspPhase::Stopped;
+        // 只卸全局那一份 provider / 诊断：`lsp_refresh` 会按「服务就绪」把当前文件
+        // 那门服务的重新装上，别的门的进程不受影响。
+        self.lsp_clear_providers(cx);
+        self.lsp_clear_diagnostics(cx);
+        self.lsp_refresh(cx);
+        self.ensure_lsp_ticker(cx);
+        cx.notify();
+    }
+
     /// 详情面板底部的「全部停止」：把所有进程停掉，开关不动。
     ///
     /// 停下来的服务不会自己再起来（`tried` 记着这次是被人按停的），要恢复可以
@@ -896,19 +932,53 @@ impl App {
         cx.notify();
     }
 
-    /// 详情面板 / 安装卡片上的「查看日志」：把最近的日志倒进终端面板的「输出」页。
+    /// 详情面板 / 安装卡片上的「查看日志」：把全部服务的日志倒进终端面板的「输出」页。
     pub(crate) fn lsp_show_log(&mut self, cx: &mut Context<Self>) {
+        self.lsp_open_log(None, cx);
+    }
+
+    /// 详情面板每行的「日志」：只看这一门服务的日志。
+    pub(crate) fn lsp_show_server_log(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.lsp_open_log(Some(id), cx);
+    }
+
+    /// 把语言服务日志倒进「输出」页。`only` 为 `None` 是全部服务（时间线上的行带
+    /// 服务名，方便认出处）；指定服务时按时间线顺序只出这一门的。
+    fn lsp_open_log(&mut self, only: Option<&'static str>, cx: &mut Context<Self>) {
         use super::state::{LineKind, TermLine, TermTab};
-        let mut lines: Vec<String> = self.lsp.log.iter().cloned().collect();
-        for runtime in &self.lsp.servers {
-            if let Some(client) = runtime.client() {
-                lines.extend(client.log_tail(40));
+        let mut lines: Vec<String> = Vec::new();
+        match only {
+            Some(id) => {
+                for entry in self.lsp.log.iter().filter(|entry| entry.server == id) {
+                    lines.push(entry.text.clone());
+                }
+                if let Some(runtime) = self.lsp.server(id) {
+                    lines.extend(runtime_log_tail(runtime));
+                }
+            }
+            None => {
+                for entry in &self.lsp.log {
+                    lines.push(format!("{} · {}", entry.server, entry.text));
+                }
+                for runtime in &self.lsp.servers {
+                    let id = runtime.spec.id;
+                    lines.extend(
+                        runtime_log_tail(runtime)
+                            .into_iter()
+                            .map(|line| format!("{id} · {line}")),
+                    );
+                }
             }
         }
         if lines.is_empty() {
-            lines.push(
-                crate::ui::i18n::tr("暂无语言服务日志", "No language service log yet").to_string(),
-            );
+            lines.push(match only {
+                Some(id) => crate::trf!("{} 暂无日志", "No log for {} yet", id),
+                None => crate::ui::i18n::tr(
+                    "暂无语言服务日志",
+                    "No language service log yet",
+                )
+                .to_string(),
+            });
         }
         self.ws.output_lines = lines
             .into_iter()
@@ -918,6 +988,19 @@ impl App {
         self.lsp_panel_open = false;
         cx.notify();
     }
+}
+
+/// 一门服务自己留的日志尾部：一键安装的输出（在跑 / 刚失败）+ server 进程的
+/// stderr 与协议消息（客户端留最近 40 行）。时间线那部分由调用方按服务筛。
+fn runtime_log_tail(runtime: &ServerRuntime) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(run) = runtime.install.as_ref() {
+        lines.extend(run.shared.log_lines(20));
+    }
+    if let Some(client) = runtime.client() {
+        lines.extend(client.log_tail(40));
+    }
+    lines
 }
 
 /// 编辑器里点了「跳到定义」：目标在别的文件时在这里开文件、把光标挪过去。
@@ -965,7 +1048,7 @@ fn probe_and_start(
         Ok(Probe::Missing) => return StartOutcome::NotInstalled,
         // 二进制在、却跑不起来（rustup 代理缺组件这类）：按失败说清原因，
         // 界面上还能一键安装把它补上。
-        Ok(Probe::Broken(detail)) => return StartOutcome::Failed(probe_failure(spec, &detail)),
+        Ok(Probe::Broken(detail)) => return StartOutcome::Broken(probe_failure(spec, &detail)),
         Err(err) => return StartOutcome::Failed(err),
     }
     let command = match server_command(spec, root, runner) {
@@ -1108,7 +1191,7 @@ fn server_command(
 ) -> Result<Command, String> {
     match runner {
         InstallRunner::Local => {
-            let mut command = Command::new(spec.id);
+            let mut command = crate::core::process::command(spec.id);
             command.args(spec.args).current_dir(&root.dir);
             Ok(command)
         }

@@ -1235,6 +1235,8 @@ impl App {
         self.load_target(target, window, cx);
         // 可能刚打开了一个新工作目录（新的总项目）：仓库候选跟着刷新。
         self.refresh_repo_candidates(cx);
+        // 换项目就换了一批项目级应用（`<root>/.aiapp/apps/`）：dock 栏跟着换。
+        self.refresh_apps(cx);
         if let Some(id) = self.ensure_active_conversation(window, cx) {
             self.chat.set_active_conversation(&id);
         }

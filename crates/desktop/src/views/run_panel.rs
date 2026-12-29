@@ -347,7 +347,7 @@ fn panel_body(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
                     .gap(px(7.))
                     .items_center()
                     .px(px(6.))
-                    .child(ui::spinning_icon(IconName::LoaderCircle, 13., theme::INK_3))
+                    .child(ui::spinning_icon(cx, IconName::LoaderCircle, 13., theme::INK_3))
                     .child(ui::t(
                         if app.ws.remote.is_some() {
                             tr(
@@ -533,7 +533,7 @@ fn port_forward_section(
             h_flex()
                 .gap(px(5.))
                 .items_center()
-                .child(ui::spinning_icon(IconName::LoaderCircle, 11., theme::INK_3))
+                .child(ui::spinning_icon(cx, IconName::LoaderCircle, 11., theme::INK_3))
                 .child(ui::t(
                     crate::trf!("正在转发远端 {}…", "Forwarding remote {}…", port),
                     11.,
@@ -606,7 +606,7 @@ fn target_row(
     let install_state = install_state(install.as_ref());
     // 缺依赖的行在「运行」左边给一个「安装」；装好了就不再出现。
     let show_install = target.needs_install() && install_state != InstallState::Done;
-    // 小程序预览目标不是进程：开着预览面板就算「运行中」。
+    // 应用预览目标不是进程：开着预览面板就算「运行中」。
     let mini_running = is_mini && app.preview_open();
     let running = mini_running || info.as_ref().is_some_and(|info| info.status.is_live());
     let exited_already = matches!(
@@ -649,7 +649,7 @@ fn target_row(
         };
         meta = meta.child(ui::t(text, 11., theme::RED_INK));
     }
-    // 小程序预览目标不是进程：浏览器面板开着就算「运行中」。
+    // 应用预览目标不是进程：浏览器面板开着就算「运行中」。
     if mini_running {
         meta = meta.child(
             h_flex()
@@ -668,7 +668,7 @@ fn target_row(
                 .items_center()
                 .flex_shrink_0()
                 .when(spinning, |s| {
-                    s.child(ui::spinning_icon(IconName::LoaderCircle, 11., theme::INK_3))
+                    s.child(ui::spinning_icon(cx, IconName::LoaderCircle, 11., theme::INK_3))
                 })
                 .when(!spinning, |s| s.child(ui::dot(hex)))
                 .child(ui::t(text, 11., hex)),
@@ -701,7 +701,7 @@ fn target_row(
                     .gap(px(4.))
                     .items_center()
                     .flex_shrink_0()
-                    .child(ui::spinning_icon(IconName::LoaderCircle, 11., theme::INK_3))
+                    .child(ui::spinning_icon(cx, IconName::LoaderCircle, 11., theme::INK_3))
                     .child(ui::t(tr("安装中", "Installing"), 11., theme::INK_3)),
             );
         }

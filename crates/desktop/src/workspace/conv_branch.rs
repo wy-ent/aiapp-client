@@ -495,7 +495,7 @@ fn git_with_index(root: &Path, index: &str, args: &[&str]) -> Result<String, Str
 }
 
 fn run(root: &Path, args: &[&str], index: Option<&str>) -> Result<String, String> {
-    let mut command = Command::new("git");
+    let mut command = crate::core::process::command("git");
     command.arg("-C").arg(root).args(["-c", "core.quotepath=false"]);
     command.args(args);
     command.env("GIT_PAGER", "cat").env("PAGER", "cat");

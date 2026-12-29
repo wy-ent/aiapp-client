@@ -1,8 +1,32 @@
 name: licenses
 
+# 依赖许可审计（cargo-deny + scripts/check-licenses.py）。
+#
+# 只有「依赖真的变了」才需要跑：crates.io / npm 的许可不会因为改了 Rust 源码、改
+# 了 README 或截图而变化。所以 push 只认默认分支与 dev 分支且带下面的 paths 过滤，
+# 标签推送也不再触发——发版标签已经有 desktop 流水线在编译，那边挂了才是要处理的
+# 事，这里跑一遍只会多一次无关的红叉 / 绿勾。
 on:
+  workflow_dispatch:
   push:
+    branches:
+      - main
+      - dev
+    paths: &licenses-paths
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - "deny.toml"
+      - "package.json"
+      - "package-lock.json"
+      - "**/package.json"
+      - "**/package-lock.json"
+      - "scripts/check-licenses.py"
+      - ".github/workflows/licenses.yml"
   pull_request:
+    # paths 与 push 共用同一份列表（YAML 锚点），免得两处改漏。
+    paths: *licenses-paths
 
 jobs:
   audit:

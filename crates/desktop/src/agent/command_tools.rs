@@ -805,14 +805,14 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
 #[cfg(target_os = "windows")]
 fn shell_command(command: &str) -> Command {
-    let mut cmd = Command::new("cmd");
+    let mut cmd = crate::core::process::command("cmd");
     cmd.arg("/C").arg(command);
     cmd
 }
 
 #[cfg(not(target_os = "windows"))]
 fn shell_command(command: &str) -> Command {
-    let mut cmd = Command::new("sh");
+    let mut cmd = crate::core::process::command("sh");
     cmd.arg("-c").arg(command);
     cmd
 }
@@ -853,7 +853,7 @@ fn terminate(child: &mut Child) {
     #[cfg(windows)]
     {
         // `taskkill /T` walks the child tree, which `Child::kill` does not.
-        let _ = Command::new("taskkill")
+        let _ = crate::core::process::command("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

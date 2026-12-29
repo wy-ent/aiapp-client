@@ -549,6 +549,17 @@ fn default_active_model() -> Option<String> {
     Some("deepseek".to_string())
 }
 
+/// 初始引导的完成标记：老数据里缺这个字段时按「已经走完」处理——已经在用的
+/// 用户不会再被引导拦一次，只有新装（`Prefs::default()`）才是 `false`。
+fn default_onboarding_done() -> bool {
+    true
+}
+
+/// 布尔开关的老数据默认值：缺字段按「开着」处理（版本更新的自动检查用）。
+fn default_true() -> bool {
+    true
+}
+
 /// 对话输入框最小行数（拖输入框上边缘的把手的可调区间）。
 pub const COMPOSER_ROWS_MIN: usize = 1;
 pub const COMPOSER_ROWS_MAX: usize = 30;
@@ -858,6 +869,27 @@ impl AgentProfile {
         self.cli.program.trim()
     }
 
+    /// 对话里显示的名字：档案没填名字（或只有空白）时退回内置通用助手的叫法，
+    /// 对话里的消息抬头与协作下拉都按它署智能体的名。
+    pub fn display_name(&self) -> String {
+        let name = self.name.trim();
+        if name.is_empty() {
+            tr("通用助手", "Assistant").to_string()
+        } else {
+            name.to_string()
+        }
+    }
+
+    /// 头像首字：名称里第一个非空白字符（设置页的智能体列表、对话的协作下拉与
+    /// 消息头像同一套）。
+    pub fn initial(&self) -> String {
+        self.display_name()
+            .chars()
+            .find(|ch| !ch.is_whitespace())
+            .map(|ch| ch.to_string())
+            .unwrap_or_else(|| "?".to_string())
+    }
+
     /// 这个智能体能不能真的跑起来：模型型＝选了模型（或跟随全局当前模型）；CLI 型＝
     /// 填了可执行文件。
     pub fn runnable(&self, prefs: &Prefs) -> bool {
@@ -899,8 +931,10 @@ pub struct Prefs {
     pub dev_sidebar_width: f32,
     /// 普通模式左侧导航栏宽度，可拖动调整。
     pub normal_sidebar_width: f32,
-    /// 工作台右侧 AI 对话面板宽度，可拖动调整。
+    /// 工作台右侧 AI 对话面板宽度，可拖动调整（只记「当前对话」那一栏）。
     pub ai_panel_width: f32,
+    /// 代码页右侧对话区里「对话列表」那一栏的宽度，可拖动调整。
+    pub ide_chat_list_width: f32,
     /// 内容区右侧的浏览器（预览）面板宽度，可拖动调整。
     pub browser_width: f32,
     /// 对话页右侧「文件预览」面板宽度，可拖动调整。
@@ -1002,6 +1036,31 @@ pub struct Prefs {
     /// `TeamScope::Picked` 时列出的账号（`/api/market` 的应用 owner id）。
     #[serde(default)]
     pub team_app_accounts: Vec<String>,
+    /// 应用 › 市场的「来源」选择：`auto`（默认）/ `org` / `cnb` / `github`。
+    /// 认不出来的值按 `auto` 处理（[`crate::core::market::MarketSource::parse`]）。
+    #[serde(default)]
+    pub market_source: String,
+    /// 初始引导（第一次打开客户端的两步问卷）是否已经走完 / 跳过。老数据缺字段
+    /// 按 `true` 处理，见 [`default_onboarding_done`]。
+    #[serde(default = "default_onboarding_done")]
+    pub onboarding_done: bool,
+    /// 初始引导第一步选的职业（用户群分布）。`None` = 没选就跳过了。
+    #[serde(default)]
+    pub profession: Option<crate::core::onboarding::Profession>,
+    /// 初始引导第二步勾的快捷内容 key（`skill:…` / `tpl:…` / `tool:…`，见
+    /// [`crate::core::onboarding`]）。首页「从模板开始」按它把勾过的模板排前面。
+    #[serde(default)]
+    pub onboarding_picks: Vec<String>,
+    /// 版本更新从哪个源下安装包：自动（国内 CNB / 国外 GitHub）/ GitHub / CNB。
+    /// 老数据缺字段 = 自动。
+    #[serde(default)]
+    pub update_source: crate::core::update::UpdateSource,
+    /// 版本更新看哪个通道：稳定版只认正式标签，预发布连 -alpha/-beta/-rc/-dev 一起看。
+    #[serde(default)]
+    pub update_channel: crate::core::update::UpdateChannel,
+    /// 启动后自动检查一次更新（之后每 6 小时一次）。默认开。
+    #[serde(default = "default_true")]
+    pub update_auto_check: bool,
 }
 
 /// 「最近打开」最多记几条：菜单里再多就翻不动了。
@@ -1067,6 +1126,7 @@ impl Default for Prefs {
             dev_sidebar_width: 288.0,
             normal_sidebar_width: 236.0,
             ai_panel_width: 292.0,
+            ide_chat_list_width: 216.0,
             browser_width: 380.0,
             preview_panel_width: 420.0,
             preview_detached: false,
@@ -1106,6 +1166,13 @@ impl Default for Prefs {
             team_chat_accounts: Vec::new(),
             team_app_scope: TeamScope::default(),
             team_app_accounts: Vec::new(),
+            market_source: String::new(),
+            onboarding_done: false,
+            profession: None,
+            onboarding_picks: Vec::new(),
+            update_source: crate::core::update::UpdateSource::default(),
+            update_channel: crate::core::update::UpdateChannel::default(),
+            update_auto_check: true,
         }
     }
 }
@@ -1481,6 +1548,22 @@ pub fn artifacts_root() -> PathBuf {
 /// folder so artifacts never mix between projects.
 pub fn project_artifacts_dir(project_key: &str) -> PathBuf {
     artifacts_root().join(project_slug(project_key))
+}
+
+/// Root of the per-conversation scratch directories: `~/.aiapp/scratch`.
+///
+/// 一条没绑定项目、也没临时选文件夹的对话（侧栏顶部「新对话」开出来的）也有一块能
+/// 干活的地方：跑命令、读写文件、联网都落在这里，不碰任何项目的文件。
+pub fn scratch_root() -> PathBuf {
+    home_dir().join(".aiapp").join("scratch")
+}
+
+/// One conversation's own scratch directory: `~/.aiapp/scratch/<conversation slug>`.
+///
+/// 同一个对话 id 每次算出同一个目录，重启后文件还在；不同对话互不干扰（slug 带 key
+/// 的哈希，见 [`project_slug`]）。目录由 `App::conversation_scratch_dir` 用到时创建。
+pub fn conversation_scratch_dir(conversation_id: &str) -> PathBuf {
+    scratch_root().join(project_slug(conversation_id))
 }
 
 /// Filesystem-safe, collision-free folder name for a project key.
@@ -2126,6 +2209,35 @@ mod tests {
     }
 
     #[test]
+    fn agent_display_name_and_initial() {
+        // 有名字的档案：名字与首字都取自档案名。
+        let named = AgentProfile {
+            name: "  代码审查员".into(),
+            ..AgentProfile::default()
+        };
+        assert_eq!(named.display_name(), "代码审查员");
+        assert_eq!(named.initial(), "代");
+        // 外部 CLI 档案（英文名）首字是它的第一个字母。
+        let cli = AgentProfile {
+            name: "Codex".into(),
+            kind: AgentKind::Cli,
+            ..AgentProfile::default()
+        };
+        assert_eq!(cli.display_name(), "Codex");
+        assert_eq!(cli.initial(), "C");
+        // 名字被清空（或只有空白）的档案退回通用助手的叫法，不会出现空名字 /
+        // 空头像。
+        for blank in ["", "   ", "\t\n"] {
+            let anon = AgentProfile {
+                name: blank.into(),
+                ..AgentProfile::default()
+            };
+            assert_eq!(anon.display_name(), tr("通用助手", "Assistant"));
+            assert_eq!(anon.initial(), anon.display_name().chars().next().unwrap().to_string());
+        }
+    }
+
+    #[test]
     fn migrates_legacy_codex_args() {
         // 旧预设写进 prefs.json 的 `--full-auto`（新版 codex 已经不认了）：读配置时
         // 换成等价的 `-s workspace-write`；`exec` 还要求工作区在 git 仓库里，补上
@@ -2210,6 +2322,7 @@ mod tests {
         assert_eq!(defaults.dev_sidebar_width, 288.0);
         assert_eq!(defaults.normal_sidebar_width, 236.0);
         assert_eq!(defaults.ai_panel_width, 292.0);
+        assert_eq!(defaults.ide_chat_list_width, 216.0);
         assert_eq!(defaults.browser_width, 380.0);
         assert_eq!(defaults.preview_panel_width, 420.0);
 
@@ -2217,6 +2330,7 @@ mod tests {
         let older: Prefs = serde_json::from_str(r#"{"mode":"developer"}"#).unwrap();
         assert_eq!(older.dev_sidebar_width, 288.0);
         assert_eq!(older.ai_panel_width, 292.0);
+        assert_eq!(older.ide_chat_list_width, 216.0);
         assert_eq!(older.browser_width, 380.0);
         assert_eq!(older.preview_panel_width, 420.0);
 
@@ -2233,6 +2347,7 @@ mod tests {
         prefs.dev_sidebar_width = 360.0;
         prefs.normal_sidebar_width = 200.0;
         prefs.ai_panel_width = 420.0;
+        prefs.ide_chat_list_width = 280.0;
         prefs.browser_width = 500.0;
         prefs.preview_panel_width = 560.0;
         save_prefs_to(&path, &prefs).unwrap();
@@ -2240,6 +2355,7 @@ mod tests {
         assert_eq!(loaded.dev_sidebar_width, 360.0);
         assert_eq!(loaded.normal_sidebar_width, 200.0);
         assert_eq!(loaded.ai_panel_width, 420.0);
+        assert_eq!(loaded.ide_chat_list_width, 280.0);
         assert_eq!(loaded.browser_width, 500.0);
         assert_eq!(loaded.preview_panel_width, 560.0);
         let _ = fs::remove_dir_all(dir);

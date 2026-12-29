@@ -4,7 +4,7 @@
 //! 的落盘，其余是窗口选项与模式切换确认等外壳动作。
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -25,8 +25,9 @@ use crate::workspace;
 use super::git::patches_from_status;
 use super::state::{
     AiMessage, App, AppsTab, ChatMode, DevTab, FilePreview, GitRepo, GitState, ItemFilter,
-    LineKind, Modal, ModelField, NormalNav, NormalSettingsTab, OpenTab, PermissionMode, PreviewMode,
-    RemoteMainTab, RemoteScreen, RemoteState, RepoUi, RightDockTab, RunTargetsState, Screen, SplitWidth,
+    ItemTrayScope,
+    LineKind, MarketFilter, Modal, ModelField, NormalNav, NormalSettingsTab, OnboardingState, OpenTab,
+    PermissionMode, PreviewMode, RemoteMainTab, RemoteScreen, RemoteState, RepoUi, RightDockTab, RunTargetsState, Screen, SplitWidth,
     TermLine, TermSession, TermTab, WorkspaceState,
 };
 
@@ -46,6 +47,11 @@ impl Render for App {
         // 在这里消费；刷新 ticker 也在这里确保（只有会话活着时才出帧）。
         self.flush_pending_run_url(window, cx);
         self.ensure_run_ticker(cx);
+        // 版本与更新：启动后自动检查一次，之后每 6 小时再查（开关在设置里）。
+        // `update_due` 在查 / 下进行中与间隔内都返回 false，这里每帧调用不花钱。
+        if self.update_due() {
+            self.update_check(cx);
+        }
         // 外部交进来的打开请求（Dock 图标 / 命令行 / 拖到图标上）：打开文件要
         // `&mut Window`，所以排到渲染里消费；系统菜单栏（macOS）有变化时也在这里重推。
         self.flush_pending_open(window, cx);
@@ -151,6 +157,12 @@ impl Render for App {
         } else {
             None
         };
+        // 初始引导：第一次打开客户端时盖在整个外壳之上（模式选择页不盖）。
+        let onboarding = if self.onboarding_visible() {
+            Some(views::onboarding::render(self, window, cx))
+        } else {
+            None
+        };
 
         let mut root = div()
             .id("app-root")
@@ -237,6 +249,7 @@ impl Render for App {
             .children(team_member)
             .children(item_modal)
             .children(quit_confirm)
+            .children(onboarding)
     }
 }
 
@@ -892,12 +905,14 @@ impl App {
         // The settings textarea shows the stored global memory right away.
         let chat_global_memory = chat_store.global_memory.clone();
 
-        // 可拖动分栏的状态：开发者侧栏 / 普通模式导航栏 / 工作台 AI 对话面板。
+        // 可拖动分栏的状态：开发者侧栏 / 普通模式导航栏 / 工作台 AI 对话面板 /
+        // 代码页右对话区的对话列表栏。
         // 拖动过程中宽度只存在实体里，松手（`ResizablePanelEvent::Resized`）
         // 时由 `commit_split_width` 写回 `prefs` 落盘。
         let dev_split = cx.new(|_| ResizableState::default());
         let normal_split = cx.new(|_| ResizableState::default());
         let workbench_split = cx.new(|_| ResizableState::default());
+        let ide_chat_split = cx.new(|_| ResizableState::default());
         let browser_split = cx.new(|_| ResizableState::default());
         let preview_split = cx.new(|_| ResizableState::default());
 
@@ -917,19 +932,30 @@ impl App {
             quit_confirm_focus: cx.focus_handle(),
             normal_nav: NormalNav::Generate,
             normal_apps_tab: AppsTab::Mine,
+            apps_state: super::apps::load_apps_state(),
+            apps_list: Vec::new(),
             apps_menu: None,
+            market_items: Vec::new(),
+            market_fetched_at: None,
+            market_loading: false,
+            market_source_open: false,
+            market_filter: MarketFilter::All,
             team_menu_open: false,
             normal_settings_tab: NormalSettingsTab::About,
             normal_search,
             normal_prompt,
             normal_notice: None,
+            onboarding: OnboardingState::default(),
             dev_tab: DevTab::Workbench,
             browser_docs: Vec::new(),
             browser_artifacts: Vec::new(),
             browser_lists_loaded: false,
+            remote_artifacts: None,
+            remote_artifacts_listing: None,
             dev_split,
             normal_split,
             workbench_split,
+            ide_chat_split,
             browser_split,
             preview_split,
             more_menu_open: false,
@@ -977,6 +1003,7 @@ impl App {
             item_tray_title_input,
             item_tray_detail_input,
             item_tray_show_done: Vec::new(),
+            item_tray_scope: ItemTrayScope::default(),
             item_notice_seq: 0,
             team_member_name,
             team_member_role,
@@ -1008,6 +1035,10 @@ impl App {
             chat_edit: None,
             chat_edit_input,
             chat_drafts,
+            chat_attachments: HashMap::new(),
+            chat_drop: None,
+            attachment_uploads: HashMap::new(),
+            deferred_send: None,
             chat_draft_owner: initial_chat_conversation,
             drafts_dirty: false,
             drafts_save_active: false,
@@ -1037,10 +1068,10 @@ impl App {
             chat_turn_seq: 0,
             chat_permission: HashMap::new(),
             chat_turn_message: HashMap::new(),
+            chat_turn_agent: HashMap::new(),
             chat_preview_slots: HashMap::new(),
             chat_retry: HashMap::new(),
             retry_timer_seq: 0,
-            spin_ticking: false,
             chat_save_dirty: false,
             chat_save_timer_active: false,
             chat_save_buf: Vec::new(),
@@ -1076,6 +1107,7 @@ impl App {
             ws,
             lsp: crate::lsp::service::LanguageService::new(),
             lsp_tick_active: false,
+            update: crate::app::update::UpdateState::new(),
             lsp_panel_open: false,
             lsp_install_open: false,
             git: GitState {
@@ -1108,6 +1140,7 @@ impl App {
             preview_server: None,
             preview_url: None,
             browser: None,
+            app_view: None,
             preview_window: None,
             preview_opening: false,
             main_window: Some(window.window_handle().into()),
@@ -1135,6 +1168,11 @@ impl App {
             settings_model_fetch_status: None,
             settings_model_testing: false,
             settings_model_test_status: None,
+            settings_model_probes: HashMap::new(),
+            settings_model_probe_queue: VecDeque::new(),
+            settings_model_probe_active: None,
+            settings_model_probe_progress: None,
+            settings_model_probe_seq: 0,
             settings_model_key_error: None,
             settings_model_key_seq: 0,
             settings_connector_draft: None,
@@ -1163,6 +1201,8 @@ impl App {
         // 多仓库工作区里「打开子项目」入口要靠仓库候选：启动时先扫一次，
         // 之后切项目 / 删项目时刷新。
         app.refresh_repo_candidates(cx);
+        // 应用清单也一样：dock 栏上的应用图标在启动时就要在（不用先进「应用」页）。
+        app.refresh_apps(cx);
         // Reopen the remote project that was active when the app last ran.
         let restored_remote = if let Some(key) = remote_startup {
             if let Some(target) = app.target_for_project_key(&key) {
@@ -1366,7 +1406,8 @@ impl App {
                         return;
                     }
                     let text = state.read(cx).value().to_string();
-                    if text.trim().is_empty() {
+                    // 只带附件（图片 / 文件）不写字也能按回车发出去。
+                    if text.trim().is_empty() && this.pending_attachments().is_empty() {
                         return;
                     }
                     state.update(cx, |state, cx| state.set_value(String::new(), window, cx));

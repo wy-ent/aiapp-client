@@ -81,6 +81,9 @@ pub struct CaptureContext {
     pub existing: Vec<(CapabilityKind, String)>,
     /// 已有的项目技能包：(id, 规范化正文)。
     pub existing_skills: Vec<(String, String)>,
+    /// 这个项目的员工名单：(id, 姓名)。员工记忆工具按 id 或姓名认人，空名单时
+    /// 该工具一律拒收（临时工作区 / 没拉团队的项目）。
+    pub employees: Vec<(String, String)>,
 }
 
 impl CaptureContext {
@@ -366,6 +369,200 @@ fn skill_desc(text: &str) -> String {
     truncate_chars(line, 60)
 }
 
+// ---------------------------------------------------------------- 员工记忆
+
+/// 员工记忆的工具名：模型通过它把一位员工攒下的经验 / 教训记到那位员工名下。
+///
+/// 与 `remember_project_capability` 的分工：那个记**这个项目**的规则与记忆，
+/// 这个记**这位员工**的经验。员工自己（只读的团队成员）没有这个工具 —— 记忆
+/// 由主 agent 在汇总之后写，和人类团队里「员工做复盘、主管决定记进档案」一样。
+pub const EMPLOYEE_MEMORY_TOOL: &str = "remember_employee_memory";
+
+/// `remember_employee_memory` 的工具定义。
+pub fn employee_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": EMPLOYEE_MEMORY_TOOL,
+            "description": "Record one thing an AI team member learned while working (a pitfall it hit, a correction it received, or a working rule for this codebase). This is the member's own memory: it follows that member into later chats and projects. Write it from the lead agent after a teammate was involved — never on behalf of a member that did not take part. One call per item; skip duplicates. Never put secrets (tokens, passwords, connection strings with credentials) in the text: memories are stored in plain text on disk.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "employee": {
+                        "type": "string",
+                        "description": "Which team member learned it: its id or its name as shown in the team roster"
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["rule", "memory", "lesson"],
+                        "description": "rule = a must / must-not for this member, memory = a fact or preference, lesson = a pitfall it hit or a correction it received"
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Short name of the memory, in the user's language"
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "One sentence of what the member should do differently next time"
+                    },
+                    "tags": {
+                        "type": "string",
+                        "description": "Comma-separated trigger words (the words a later request would contain when this memory applies)"
+                    }
+                },
+                "required": ["employee", "kind", "title", "text"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+/// 处理一次 `remember_employee_memory` 调用：返回工具结果（给模型看）。
+///
+/// 落盘去处是那位员工的**用户级**目录（`~/.aiapp/employees/<员工键>/memory/`）：
+/// 自动沉淀永远不往仓库里写，免得把会话里的内部信息提交进公开仓库；项目级的
+/// 那份（`<项目根>/.aiapp/memory/employees/<员工键>/`）用户可以自己放文件进去，
+/// 提示里照样会读到。
+pub fn remember_for_employee(ctx: &CaptureContext, arguments: &str) -> String {
+    let args = match parse_employee_args(arguments) {
+        Ok(args) => args,
+        Err(err) => return rejected_content(&err),
+    };
+    // 自动沉淀关着：记不了，让模型如实说。
+    if !ctx.auto {
+        return rejected_content(tr(
+            "这个项目的自动沉淀是关着的，员工记忆没记下",
+            "Automatic capture is off for this project, so the member's memory was not recorded",
+        ));
+    }
+    let Some(member) = resolve_employee(&ctx.employees, &args.employee) else {
+        let reason = crate::trf!(
+            "团队里没有「{}」这位员工；员工记忆只能记给项目 AI 团队里的成员",
+            "No team member named \"{}\"; a member memory can only be recorded for someone in this project's AI team",
+            args.employee
+        );
+        return rejected_content(&reason);
+    };
+    let key = crate::memory::employee_key(&member);
+    let tags: Vec<String> = args
+        .tags
+        .split([',', '，', ';'])
+        .map(|tag| tag.trim().to_string())
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    let dir = crate::memory::user_memory_dir(&key);
+    match crate::memory::remember_employee(
+        &key,
+        &dir,
+        args.kind,
+        &args.title,
+        &args.text,
+        &tags,
+        &ctx.conversation_id,
+        true,
+        crate::chat::now_ms(),
+    ) {
+        Ok(crate::memory::RememberOutcome::Created(entry)) => json!({
+            "status": "applied",
+            "employee": member,
+            "kind": entry.kind.id(),
+            "id": entry.id,
+            "next": tr(
+                "已记在这位员工名下，下次它参与时会带上；回复里一句话说清记了什么即可",
+                "Recorded under that member and it will be loaded next time it takes part; one line in your reply is enough",
+            ),
+        })
+        .to_string(),
+        Ok(crate::memory::RememberOutcome::Duplicate(id)) => json!({
+            "status": "duplicate",
+            "employee": member,
+            "id": id,
+            "reason": tr(
+                "这位员工已经有同一条记忆了，不要再存一次",
+                "That member already holds the same memory; do not record it again",
+            ),
+        })
+        .to_string(),
+        Err(reason) => rejected_content(&reason),
+    }
+}
+
+/// 员工记忆的参数：`tags` 是一串逗号分隔的触发词（缺省为空）。
+struct EmployeeMemoryArgs {
+    employee: String,
+    kind: crate::memory::MemoryKind,
+    title: String,
+    text: String,
+    tags: String,
+}
+
+fn parse_employee_args(arguments: &str) -> Result<EmployeeMemoryArgs, String> {
+    let value: Value = serde_json::from_str(arguments).map_err(|err| {
+        crate::trf!(
+            "工具参数不是有效 JSON：{err}",
+            "Tool arguments are not valid JSON: {err}"
+        )
+    })?;
+    let field = |key: &str| -> String {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let employee = field("employee");
+    if employee.is_empty() {
+        return Err(tr("缺少 employee 参数", "Missing employee parameter").to_string());
+    }
+    let raw_kind = field("kind");
+    let kind = crate::memory::MemoryKind::from_id(&raw_kind).ok_or_else(|| {
+        crate::trf!(
+            "kind 只能是 rule / memory / lesson，收到的是「{raw_kind}」",
+            "kind must be rule / memory / lesson, got \"{raw_kind}\""
+        )
+    })?;
+    let title = field("title");
+    if title.is_empty() {
+        return Err(tr("缺少 title 参数", "Missing title parameter").to_string());
+    }
+    let text = field("text");
+    if text.is_empty() {
+        return Err(tr("缺少 text 参数", "Missing text parameter").to_string());
+    }
+    Ok(EmployeeMemoryArgs {
+        employee,
+        kind,
+        title: title.chars().take(80).collect(),
+        text,
+        tags: field("tags"),
+    })
+}
+
+/// 按 id 或姓名在员工名单里认人：先比 id（忽略大小写），再比姓名（完全相同优先，
+/// 其次是姓名里含有它，方便模型只写「前端工程师」）。
+fn resolve_employee(employees: &[(String, String)], query: &str) -> Option<String> {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let lower = needle.to_lowercase();
+    employees
+        .iter()
+        .find(|(id, _)| id.to_lowercase() == lower)
+        .or_else(|| {
+            employees
+                .iter()
+                .find(|(_, name)| name.trim() == needle)
+        })
+        .or_else(|| {
+            employees.iter().find(|(id, name)| {
+                id.to_lowercase().contains(&lower) || name.contains(needle)
+            })
+        })
+        .map(|(id, _)| id.clone())
+}
+
 fn is_duplicate(ctx: &CaptureContext, kind: CapabilityKind, text: &str) -> bool {
     let needle = chat::normalize_capture_text(text);
     if needle.is_empty() {
@@ -400,7 +597,9 @@ fn truncate_chars(text: &str, limit: usize) -> String {
 }
 
 /// 一眼就能认出来的敏感信息：命中就整条拒收（不写盘、不出提示条）。
-fn secret_pattern(text: &str) -> Option<&'static str> {
+///
+/// 员工记忆（[`crate::memory`]）用的是同一份判定：两处都是明文落盘，标准必须一致。
+pub(crate) fn secret_pattern(text: &str) -> Option<&'static str> {
     const PATTERNS: &[(&str, &str)] = &[
         ("sk-", "sk-…"),
         ("password=", "password="),
@@ -528,6 +727,59 @@ mod tests {
 
     fn args(kind: &str, title: &str, text: &str, confidence: &str) -> String {
         json!({"kind": kind, "title": title, "text": text, "confidence": confidence}).to_string()
+    }
+
+    fn employee_ctx() -> CaptureContext {
+        let mut ctx = sample_ctx();
+        ctx.employees = vec![
+            ("pm".to_string(), "产品经理".to_string()),
+            ("fe".to_string(), "前端工程师".to_string()),
+        ];
+        ctx
+    }
+
+    #[test]
+    fn resolve_employee_matches_id_then_name() {
+        let employees = employee_ctx().employees;
+        assert_eq!(resolve_employee(&employees, "fe").as_deref(), Some("fe"));
+        assert_eq!(resolve_employee(&employees, "FE").as_deref(), Some("fe"));
+        assert_eq!(resolve_employee(&employees, "前端工程师").as_deref(), Some("fe"));
+        // 只写名字的一半也认得出（模型常常只记得角色名）。
+        assert_eq!(resolve_employee(&employees, "前端").as_deref(), Some("fe"));
+        assert_eq!(resolve_employee(&employees, "财务"), None);
+        assert_eq!(resolve_employee(&employees, ""), None);
+    }
+
+    #[test]
+    fn employee_memory_tool_rejects_strangers_switched_off_capture_and_secrets() {
+        let mut ctx = employee_ctx();
+        // 团队里没有这位员工：拒收，且不落盘。
+        let content = remember_for_employee(
+            &ctx,
+            &json!({"employee": "财务", "kind": "lesson", "title": "t", "text": "x"}).to_string(),
+        );
+        assert!(content.contains("rejected"));
+        // 自动沉淀关着：拒收。
+        ctx.auto = false;
+        let content = remember_for_employee(
+            &ctx,
+            &json!({"employee": "前端工程师", "kind": "lesson", "title": "t", "text": "x"}).to_string(),
+        );
+        assert!(content.contains("rejected"));
+        // 口令一类的敏感信息：拒收。
+        let mut ctx = employee_ctx();
+        let content = remember_for_employee(
+            &ctx,
+            &json!({"employee": "fe", "kind": "memory", "title": "数据库", "text": "password=hunter2"})
+                .to_string(),
+        );
+        assert!(content.contains("rejected"));
+        // 参数不全。
+        let content = remember_for_employee(&ctx, "not json");
+        assert!(content.contains("rejected"));
+        let content =
+            remember_for_employee(&ctx, &json!({"employee": "fe", "kind": "nope", "title": "t", "text": "x"}).to_string());
+        assert!(content.contains("rejected"));
     }
 
     #[test]

@@ -61,7 +61,17 @@ pub(crate) fn build_agent_messages(
     artifacts_dir: Option<&str>,
     project_key: Option<&str>,
 ) -> Vec<serde_json::Value> {
-    build_agent_messages_impl(conv, roster, root_label, None, project_context, artifacts_dir, project_key, None)
+    build_agent_messages_impl(
+        conv,
+        roster,
+        root_label,
+        None,
+        project_context,
+        artifacts_dir,
+        project_key,
+        None,
+        false,
+    )
 }
 
 /// 带「这条对话选的智能体档案」的 [`build_agent_messages`]：档案的说明（系统提示）
@@ -75,7 +85,43 @@ pub(crate) fn build_agent_messages_with_agent(
     project_key: Option<&str>,
     agent: Option<&crate::core::prefs::AgentProfile>,
 ) -> Vec<serde_json::Value> {
-    build_agent_messages_impl(conv, roster, root_label, None, project_context, artifacts_dir, project_key, agent)
+    build_agent_messages_impl(
+        conv,
+        roster,
+        root_label,
+        None,
+        project_context,
+        artifacts_dir,
+        project_key,
+        agent,
+        false,
+    )
+}
+
+/// 带「这条对话的模型支不支持看图」的 [`build_agent_messages_with_agent`]：支持视觉
+/// 的模型会把用户消息里的图片附件按 data URL 一起发过去（多模态 content 数组），
+/// 不支持的只留附件清单（文件名 + 大小 + 落盘路径）。
+pub(crate) fn build_agent_messages_with_agent_vision(
+    conv: &Conversation,
+    roster: &[chat::TeamMember],
+    root_label: &str,
+    project_context: &str,
+    artifacts_dir: Option<&str>,
+    project_key: Option<&str>,
+    agent: Option<&crate::core::prefs::AgentProfile>,
+    vision: bool,
+) -> Vec<serde_json::Value> {
+    build_agent_messages_impl(
+        conv,
+        roster,
+        root_label,
+        None,
+        project_context,
+        artifacts_dir,
+        project_key,
+        agent,
+        vision,
+    )
 }
 
 thread_local! {
@@ -165,7 +211,17 @@ pub(crate) fn build_agent_messages_excluding(
     artifacts_dir: Option<&str>,
     project_key: Option<&str>,
 ) -> Vec<serde_json::Value> {
-    build_agent_messages_impl(conv, roster, root_label, skip_index, project_context, artifacts_dir, project_key, None)
+    build_agent_messages_impl(
+        conv,
+        roster,
+        root_label,
+        skip_index,
+        project_context,
+        artifacts_dir,
+        project_key,
+        None,
+        false,
+    )
 }
 
 /// 带智能体档案的 [`build_agent_messages_excluding`]（重试 / 继续一轮时用）。
@@ -179,7 +235,42 @@ pub(crate) fn build_agent_messages_excluding_with_agent(
     project_key: Option<&str>,
     agent: Option<&crate::core::prefs::AgentProfile>,
 ) -> Vec<serde_json::Value> {
-    build_agent_messages_impl(conv, roster, root_label, skip_index, project_context, artifacts_dir, project_key, agent)
+    build_agent_messages_impl(
+        conv,
+        roster,
+        root_label,
+        skip_index,
+        project_context,
+        artifacts_dir,
+        project_key,
+        agent,
+        false,
+    )
+}
+
+/// 带视觉开关的 [`build_agent_messages_excluding_with_agent`]（重试一轮时用）。
+pub(crate) fn build_agent_messages_excluding_with_agent_vision(
+    conv: &Conversation,
+    roster: &[chat::TeamMember],
+    root_label: &str,
+    skip_index: Option<usize>,
+    project_context: &str,
+    artifacts_dir: Option<&str>,
+    project_key: Option<&str>,
+    agent: Option<&crate::core::prefs::AgentProfile>,
+    vision: bool,
+) -> Vec<serde_json::Value> {
+    build_agent_messages_impl(
+        conv,
+        roster,
+        root_label,
+        skip_index,
+        project_context,
+        artifacts_dir,
+        project_key,
+        agent,
+        vision,
+    )
 }
 
 /// Whether `text` contains any CJK ideograph — enough to tell a Chinese
@@ -281,13 +372,21 @@ pub(crate) fn team_persona_intro(
 /// 清单、预览服务、消息里的产物 chip 都按同一个名字工作，中文名已由 percent-encode
 /// 覆盖）。
 ///
-/// `artifacts_dir` 是当前项目的产物目录绝对路径（远程工作区为 `None`），
-/// `chinese` 是这条对话的用户语言（见 [`reply_language_is_chinese`]）。
+/// `artifacts_dir` 是当前项目的产物目录：本地项目是本机绝对路径，远程工作区是**工作区
+/// 里面**的相对路径（`.aiapp/artifacts`，要改的那个仓库下；见
+/// [`crate::remote::artifacts::ARTIFACTS_REL`]），`chinese` 是这条对话的用户语言
+/// （见 [`reply_language_is_chinese`]）。
 pub(crate) fn design_draft_rule(artifacts_dir: Option<&str>, chinese: bool) -> String {
     let mut rule = String::from(
         "\nDesign drafts (fixed rule): when the request needs a new screen / panel / dialog, a reusable component, or a new module or subsystem, publish a design draft first instead of implementing. A design draft here means a **UI mock**, not a requirements doc: write one single-file `<feature>-vN.html` — a static UI preview page whose sample data is hardcoded in the markup (fake names, titles, times, counts — whatever the real screen shows), with layout and styling hand-written to match the real screens (sizes, colors, font sizes, spacing, states), light and dark variants both, no external assets or network resources (no CDN, no external images / fonts, no `@import`, no fetch). It must read as a picture of the finished screen: only the UI's own labels, values and states, no requirement prose, spec sections, token tables or edge-case lists inside the page. Bump the version (`-v2`, `-v3`…) on later revisions, into this project's artifacts folder",
     );
     match artifacts_dir {
+        // 远程工作区：产物在工作区里面（要改的那个仓库下 `.aiapp/artifacts/`），路径相对
+        // 工作区根写 —— 命令就在工作区根里跑。稿子留在工作区里，文件树直接看得见、
+        // 预览服务按请求走 SSH 就能渲染，不用再往本机拉一份镜像。
+        Some(dir) if dir == crate::remote::artifacts::ARTIFACTS_REL => rule.push_str(&format!(
+            " — on the remote host the draft goes inside the workspace: write it to `{dir}/<feature>-v1.html`, and in a multi-repository workspace into the repository you are changing — `<repo>/{dir}/<feature>-v1.html` (paths are relative to the workspace root; use run_command, e.g. `mkdir -p '{dir}' && cat > '{dir}/<feature>-v1.html' <<'EOF' … EOF`). It stays inside the workspace, so it shows up in the file tree and the user can preview it there"
+        )),
         Some(dir) => rule.push_str(&format!(
             " — the exact path for this project is `{dir}` (it is the one place outside the workspace you may write to: use run_command, e.g. `mkdir -p '{dir}' && cat > '{dir}/<feature>-v1.html' <<'EOF' … EOF`)"
         )),
@@ -295,7 +394,7 @@ pub(crate) fn design_draft_rule(artifacts_dir: Option<&str>, chinese: bool) -> S
     }
     rule.push_str(&draft_file_name_rule(chinese));
     rule.push_str(
-        ". Do not also write a `<feature>-vN.md` requirements doc by default — whether a Markdown requirements note is needed (complex data rules, storage / migration and backward compatibility, prompt changes) is your own call, and it is never a substitute for the html mock. As soon as the preview html exists the app opens it for the user automatically; then, in your next round, call request_confirmation (alone, without any other tool call in the same round) so a confirmation dialog appears for the user: the question names the draft file and what this version solves, and the options are exactly 「开始实现」「确认需求」「不实现」. Then stop: do not write or edit any implementation code in the same turn as the draft — wait for the user's answer before writing implementation code. Act on the answer: 开始实现 means implement the draft now; 确认需求 means keep discussing the requirements with the user and publish a revised `-vN.html` first; 不实现 means change nothing and just acknowledge. Small changes to existing screens (a button, a menu item, a label or icon, a switch, a style tweak, a bug fix) need no design draft: just make them. Only skip the draft-and-wait step when the user explicitly says so (e.g. 「不用出稿，直接做」).",
+        ". Do not also write a `<feature>-vN.md` requirements doc by default — whether a Markdown requirements note is needed (complex data rules, storage / migration and backward compatibility, prompt changes) is your own call, and it is never a substitute for the html mock. The preview is not pushed open: the draft shows up as a link in the chat (「查看设计稿」 on the confirmation card, and inline where you mention the file), and the user opens it when they want to; so, in your next round, call request_confirmation (alone, without any other tool call in the same round) so a confirmation dialog appears for the user: the question names the draft file and what this version solves, and the options are exactly 「开始实现」「确认需求」「不实现」. Then stop: do not write or edit any implementation code in the same turn as the draft — wait for the user's answer before writing implementation code. Act on the answer: 开始实现 means implement the draft now; 确认需求 means keep discussing the requirements with the user and publish a revised `-vN.html` first; 不实现 means change nothing and just acknowledge. Small changes to existing screens (a button, a menu item, a label or icon, a switch, a style tweak, a bug fix) need no design draft: just make them. Only skip the draft-and-wait step when the user explicitly says so (e.g. 「不用出稿，直接做」).",
     );
     rule
 }
@@ -459,6 +558,7 @@ pub(crate) fn build_agent_messages_impl(
     artifacts_dir: Option<&str>,
     project_key: Option<&str>,
     agent: Option<&crate::core::prefs::AgentProfile>,
+    vision: bool,
 ) -> Vec<serde_json::Value> {
     let mode = conv.mode;
     // 问答 is always read-only, so tell the model the effective permission.
@@ -479,7 +579,7 @@ pub(crate) fn build_agent_messages_impl(
          Commands run in the workspace root with stdin closed. \
          Never access paths outside the workspace. Summarise any file changes clearly and answer in the same language as the user's latest message."
     );
-    // 内置固定规则：设计稿先行（先出稿 → 软件自动打开预览页 → 停下来等用户说「实现」）。
+    // 内置固定规则：设计稿先行（先出稿 → 稿子在对话里点开才显示 → 停下来等用户说「实现」）。
     system.push_str(&design_draft_rule(artifacts_dir, reply_language_is_chinese(conv)));
     // 内置固定规则：项目能力沉淀（识别到可复用的做法 / 约束就留给这个项目）。
     system.push_str(&project_capture_rule());
@@ -556,7 +656,8 @@ pub(crate) fn build_agent_messages_impl(
             continue;
         }
         let text = msg.text.trim();
-        if text.is_empty() {
+        // 只有附件、「正文空着」的一条也算一条消息（纯截图很常见）。
+        if text.is_empty() && msg.attachments.is_empty() {
             continue;
         }
         match msg.role {
@@ -570,7 +671,9 @@ pub(crate) fn build_agent_messages_impl(
             // one turn instead of letting the stop look like a real answer.
             Role::User if pending_request => {
                 if let Some(last) = history.last_mut() {
-                    if last["role"] == "user" {
+                    // 已经带了图片的多模态消息（content 是数组）不并进来：并进来的
+                    // 只有文本，会把图片挤掉。
+                    if last["role"] == "user" && last["content"].is_string() {
                         let previous = last["content"].as_str().unwrap_or_default().to_string();
                         last["content"] = serde_json::Value::String(format!(
                             "{previous}\n\n{continue_note}\n{text}"
@@ -614,10 +717,35 @@ pub(crate) fn build_agent_messages_impl(
         } else {
             content
         };
-        history.push(serde_json::json!({
-            "role": role,
-            "content": content,
-        }));
+        // 这条消息带的图片 / 文件（拖进输入框或「+」选进来的）：清单 + 小文本文件
+        // 的开头附在末尾；模型支持视觉时图片再按 data URL 随这条消息一起发过去。
+        let content = if msg.role == Role::User && !msg.attachments.is_empty() {
+            format!("{content}{}", chat::attachments::prompt_note(&msg.attachments))
+        } else {
+            content
+        };
+        let images = if vision && msg.role == Role::User {
+            chat::attachments::image_parts(&msg.attachments)
+        } else {
+            Vec::new()
+        };
+        if images.is_empty() {
+            history.push(serde_json::json!({
+                "role": role,
+                "content": content,
+            }));
+        } else {
+            // 多模态写法：一段文字 + 每张图一段 image_url。
+            let mut parts = vec![serde_json::json!({
+                "type": "text",
+                "text": content,
+            })];
+            parts.extend(images);
+            history.push(serde_json::json!({
+                "role": role,
+                "content": parts,
+            }));
+        }
     }
     let mut messages = vec![serde_json::json!({
         "role": "system",

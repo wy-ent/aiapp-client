@@ -43,23 +43,64 @@ fn artifacts_scan_is_recursive_so_repository_sub_folders_stay_reachable() {
 }
 
 #[test]
-fn a_temp_workspace_chat_gets_file_tools_but_no_project_level_tools() {
-    use super::temp_workspace_tool_whitelist;
+fn a_chat_without_a_project_gets_native_tools_but_no_project_level_tools() {
+    use super::no_project_tool_whitelist;
     use crate::chat::{ChatMode, PermissionMode};
 
-    let tools = temp_workspace_tool_whitelist(PermissionMode::AutoEdit, ChatMode::Edit);
-    // 临时文件夹里的活要能干：读文件 / 写文件的工具照常给。
+    let tools = no_project_tool_whitelist(PermissionMode::AutoEdit, ChatMode::Edit);
+    // 没有项目归属的对话（临时文件夹，或者连文件夹都没选、用对话自己的临时目录）
+    // 照样能干活：读写文件、跑命令（联网也走它）都给。
     assert!(tools.iter().any(|name| name == "read_file"));
     assert!(tools.iter().any(|name| name == "write_file"));
+    assert!(tools.iter().any(|name| name == "run_command"));
     // 问答类工具还在。
     assert!(tools.iter().any(|name| name == crate::agent::CONFIRMATION_TOOL));
-    // 两个落在项目上的工具拿掉：临时工作区不是项目，结果用户无处可看。
+    // 三个落在项目上的工具拿掉：没有项目，结果用户无处可看。
     assert!(!tools
         .iter()
         .any(|name| name == crate::agent::items::ITEMS_TOOL));
     assert!(!tools
         .iter()
         .any(|name| name == crate::agent::capture::CAPTURE_TOOL));
+    // 员工记忆也一样：没有项目就没有 AI 团队，记不到任何人名下。
+    assert!(!tools
+        .iter()
+        .any(|name| name == crate::agent::capture::EMPLOYEE_MEMORY_TOOL));
+    // 问答模式（只读）下命令工具照旧不给 —— 权限判断没被放开。
+    let readonly = no_project_tool_whitelist(PermissionMode::AutoEdit, ChatMode::Ask);
+    assert!(!readonly.iter().any(|name| name == "run_command"));
+}
+
+#[test]
+fn a_chat_without_a_workspace_gets_its_own_scratch_directory() {
+    use crate::core::prefs::{conversation_scratch_dir, scratch_root};
+
+    let first = conversation_scratch_dir("conv-aaa");
+    let second = conversation_scratch_dir("conv-bbb");
+    // 一条对话一个自己的目录，落在 ~/.aiapp/scratch 下面，互不干扰。
+    assert!(first.starts_with(scratch_root()));
+    assert_ne!(first, second);
+    // 同一个对话 id 每次算出同一个目录（重启后文件还在）。
+    assert_eq!(first, conversation_scratch_dir("conv-aaa"));
+}
+
+#[test]
+fn a_temp_chat_keeps_its_drafts_in_its_own_artifacts_folder() {
+    use crate::core::prefs::{conversation_scratch_dir, project_artifacts_dir};
+    use crate::preview::drafts::draft_dir;
+    use crate::workspace::target::WorkspaceTarget;
+
+    // 没绑定项目的对话（连文件夹都没选）：工作目录是它自己的临时目录，产物目录
+    // 跟着它走 —— 与任何项目的产物目录分开，稿子写在那儿，预览面板也去那儿找。
+    let scratch = conversation_scratch_dir("conv-aaa");
+    let target = WorkspaceTarget::local(scratch.clone());
+    let dir = draft_dir(&target).expect("scratch target has a local artifacts folder");
+    assert_eq!(dir, project_artifacts_dir(&target.project_key()));
+    assert!(dir.starts_with(crate::core::prefs::artifacts_root()));
+    let project_dir = project_artifacts_dir(&crate::chat::canonical_key(std::path::Path::new(
+        "/tmp/some-project",
+    )));
+    assert_ne!(dir, project_dir);
 }
 
 #[test]
@@ -138,30 +179,23 @@ fn live_timeline_records_mid_turn_mode_switch_and_plan() {
     assert_eq!(turn.plan.as_deref(), Some(steps.as_slice()));
 }
 
-/// 设计稿固定规则：稿子一写出来就报给 UI，UI 立刻打开预览 —— 不能等到整轮结束
-/// （那时需求确认弹窗已经弹在用户眼前，稿子还没影儿）。
+/// 设计稿固定规则：稿子写出来只在状态行报一句，不自动打开预览 —— 对话不能被切走，
+/// 用户自己点对话里的入口才打开。
 #[test]
-fn live_timeline_opens_the_design_draft_as_soon_as_it_is_published() {
-    use super::{apply_live_progress, snapshot_live, LiveTurn};
+fn live_timeline_reports_the_design_draft_without_taking_over_the_screen() {
+    use super::{apply_live_progress, LiveTurn};
     use crate::agent::Progress;
 
     let mut turn = LiveTurn::default();
-    assert!(snapshot_live(&turn).draft.is_none());
-
     apply_live_progress(
         &mut turn,
         &Progress::DraftPublished {
             name: "导出面板-v1.html".into(),
         },
     );
-    // 快照里带着稿名：UI 那一帧就把它打开（`App::open_design_draft`）。
-    assert_eq!(
-        snapshot_live(&turn).draft.as_deref(),
-        Some("导出面板-v1.html")
-    );
-    // 状态行也说清楚稿子出了、正在打开，不是一句「正在调用模型」。
+    // 状态行说清楚稿子出了，且不提「正在打开预览」。
     assert!(turn.status.contains("导出面板-v1.html"));
-    assert!(turn.status.contains("预览"));
+    assert!(!turn.status.contains("正在为你打开预览"));
 }
 
 #[test]
@@ -1252,6 +1286,55 @@ fn a_stopped_request_is_continued_with_the_next_message() {
 }
 
 #[test]
+fn a_message_that_only_carries_attachments_still_reaches_the_model() {
+    use super::{build_agent_messages, build_agent_messages_with_agent_vision};
+    use crate::chat::{
+        AiMessage, Attachment, AttachmentKind, ChatMode, Conversation, PermissionMode,
+    };
+
+    let image = Attachment {
+        id: "att-1".to_string(),
+        name: "shot.png".to_string(),
+        size: 2048,
+        kind: AttachmentKind::Image,
+        path: "att-1/shot.png".to_string(),
+        remote_path: None,
+    };
+    let log = Attachment {
+        id: "att-2".to_string(),
+        name: "err.log".to_string(),
+        size: 20,
+        kind: AttachmentKind::File,
+        path: "att-2/err.log".to_string(),
+        remote_path: None,
+    };
+    let mut message = AiMessage::user_request("");
+    message.attachments = vec![image, log];
+    let conv = Conversation::new(
+        "conv-attachments",
+        "标题",
+        PermissionMode::Ask,
+        ChatMode::Edit,
+        vec![message],
+        0,
+    );
+
+    // 只有附件、正文空着的一条也不能被当成空消息跳过：附件清单进了这条消息的正文。
+    let messages = build_agent_messages(&conv, &[], "/tmp/ws", "", None, None);
+    assert_eq!(messages.len(), 2);
+    let content = messages[1]["content"].as_str().unwrap();
+    assert!(content.contains("[附件]"), "{content}");
+    assert!(content.contains("- 图片：shot.png"), "{content}");
+    assert!(content.contains("- 文件：err.log"), "{content}");
+
+    // 模型不支持视觉 / 图片文件不在了：正文保持纯文本（图片不按 data URL 发出去）。
+    let plain =
+        build_agent_messages_with_agent_vision(&conv, &[], "/tmp/ws", "", None, None, None, true);
+    assert!(plain[1]["content"].is_string());
+    assert_eq!(crate::chat::message_content_text(&plain[1]), content);
+}
+
+#[test]
 fn design_draft_rule_is_built_in_and_names_the_project_artifacts_folder() {
     use super::{build_agent_messages, design_draft_rule};
     use crate::chat::{AiMessage, ChatMode, Conversation, PermissionMode};
@@ -1300,6 +1383,25 @@ fn design_draft_rule_is_built_in_and_names_the_project_artifacts_folder() {
     assert!(en.contains("for this user that is English"), "{en}");
     assert!(en.contains("export-panel-v1.html"), "{en}");
     assert!(!en.contains("导出面板"), "{en}");
+
+    // 远程工作区：产物在工作区里面（要改的那个仓库下 `.aiapp/artifacts/`），提示里给
+    // 相对工作区根的路径，示例命令也在工作区根里跑 —— 稿子留在工作区里，文件树看得见、
+    // 预览服务能直接渲染，不用往本机镜像。
+    let remote = design_draft_rule(Some(".aiapp/artifacts"), true);
+    assert!(remote.contains("on the remote host"), "{remote}");
+    assert!(remote.contains("inside the workspace"), "{remote}");
+    assert!(remote.contains("`.aiapp/artifacts/<feature>-v1.html`"), "{remote}");
+    assert!(
+        remote.contains("`<repo>/.aiapp/artifacts/<feature>-v1.html`"),
+        "{remote}"
+    );
+    assert!(
+        remote.contains("mkdir -p '.aiapp/artifacts' && cat > '.aiapp/artifacts/<feature>-v1.html'"),
+        "{remote}"
+    );
+    // 稿子在工作区里，不是「唯一允许写到工作区外的目录」那一套。
+    assert!(!remote.contains("$HOME"), "{remote}");
+    assert!(!remote.contains("outside the workspace"), "{remote}");
 }
 
 #[test]
@@ -2309,9 +2411,7 @@ fn live_timeline_pairs_the_main_request_with_the_context_footprint() {
             calls: 1,
         },
     );
-    assert_eq!(turn.paired_prompt, 700);
-    assert_eq!(turn.paired_sent, 600);
-    assert_eq!(turn.paired_full, 2_000);
+    assert_eq!(turn.last_sent_estimate, 600);
     assert_eq!(turn.last_usage.prompt_tokens, 700);
     assert_eq!(turn.model_calls, 1);
 
@@ -2346,7 +2446,7 @@ fn live_timeline_pairs_the_main_request_with_the_context_footprint() {
         },
     );
     assert_eq!(turn.last_usage.prompt_tokens, 700);
-    assert_eq!(turn.paired_prompt, 700);
+    assert_eq!(turn.last_sent_estimate, 600);
     assert_eq!(turn.model_calls, 5);
     assert_eq!(turn.usage.prompt_tokens, 3_740);
 }

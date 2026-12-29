@@ -11,7 +11,7 @@ use gpui_kit::*;
 use crate::chat;
 use crate::core::prefs::{self, ModelConfig, ReasoningEffort};
 use super::shell::set_input;
-use super::state::{App, ModelField};
+use super::state::{App, ModelField, ModelProbe};
 
 pub(crate) fn model_ready(config: &ModelConfig) -> bool {
     let base = config.base_url.trim();
@@ -209,6 +209,7 @@ impl App {
                 self.settings_model_dropdown_open = false;
                 self.settings_model_fetch_status = None;
                 self.settings_model_test_status = None;
+                self.reset_model_probes();
             }
             ModelField::Model => {
                 self.settings_model_test_status = None;
@@ -366,6 +367,7 @@ impl App {
         self.settings_model_fetch_status = None;
         self.settings_model_testing = false;
         self.settings_model_test_status = None;
+        self.reset_model_probes();
         self.settings_model_key_error = None;
         self.sync_model_editor_inputs(&model, window, cx);
         cx.notify();
@@ -396,6 +398,7 @@ impl App {
         self.settings_model_fetch_status = None;
         self.settings_model_testing = false;
         self.settings_model_test_status = None;
+        self.reset_model_probes();
         self.settings_model_key_error = None;
         self.sync_model_editor_inputs(&model, window, cx);
         self.settings_model_name
@@ -416,6 +419,7 @@ impl App {
         self.settings_model_fetch_status = None;
         self.settings_model_testing = false;
         self.settings_model_test_status = None;
+        self.reset_model_probes();
         match self.prefs.active_model_config().cloned() {
             Some(model) => {
                 self.settings_model_selected = model.id.clone();
@@ -429,43 +433,52 @@ impl App {
         cx.notify();
     }
 
-    /// 设置里勾 / 取消勾一个模型（同一个地址 + Key 下可以开多个）：写进当前选中的
-    /// 那份模型配置（`enabled_models`，prefs.json 持久化），对话的模型下拉会把
-    /// 主模型 + 这些开启的模型逐个列出来。
-    pub(crate) fn toggle_model_enabled(&mut self, name: &str, cx: &mut Context<Self>) {
+    /// 想开启「可用模型」里的一个模型：先拿它发一次最小请求，测通了才勾上
+    /// （写进当前选中的那份配置的 `enabled_models`，prefs.json 持久化）；测不通
+    /// 就只留一条「不可用 + 服务端报错」，勾不上。之前已经测通的直接勾上，不重复打请求。
+    pub(crate) fn use_model(&mut self, name: &str, cx: &mut Context<Self>) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let selected = self.settings_model_selected.clone();
+        let Some(model) = self.prefs.models.iter().find(|m| m.id == selected) else {
+            return;
+        };
+        if model.model_enabled(name) {
+            return;
+        }
+        if matches!(self.settings_model_probes.get(name), Some(ModelProbe::Passed)) {
+            self.enable_probed_model(name, cx);
+            return;
+        }
+        self.enqueue_model_probes(vec![name.to_string()], cx);
+    }
+
+    /// 取消勾选一个模型：不用测，直接从 `enabled_models` 里摘掉（默认模型改不了）。
+    pub(crate) fn unuse_model(&mut self, name: &str, cx: &mut Context<Self>) {
         let selected = self.settings_model_selected.clone();
         let Some(model) = self.prefs.models.iter_mut().find(|m| m.id == selected) else {
             return;
         };
-        let on = !model.model_enabled(name);
-        if !model.set_model_enabled(name, on) {
+        if !model.set_model_enabled(name, false) {
             return;
         }
         let _ = prefs::save_prefs(&self.prefs);
         cx.notify();
     }
 
-    /// 「可用模型」下拉底部的「全选」：把获取到的模型列表里还没勾上的都勾上
-    /// （默认模型本来就开着，`set_model_enabled` 会跳过它）。
-    pub(crate) fn enable_all_models(&mut self, cx: &mut Context<Self>) {
+    /// 「可用模型」下拉底部的「全选」：列表里的模型逐个排队去测，测通的自动勾上
+    /// （默认模型本来就开着，已经测通的也不再重复请求）。
+    pub(crate) fn probe_all_models_for_use(&mut self, cx: &mut Context<Self>) {
         let names = self.settings_model_list.clone();
-        let selected = self.settings_model_selected.clone();
-        let Some(model) = self.prefs.models.iter_mut().find(|m| m.id == selected) else {
-            return;
-        };
-        let mut changed = false;
-        for name in &names {
-            changed |= model.set_model_enabled(name, true);
-        }
-        if !changed {
-            return;
-        }
-        let _ = prefs::save_prefs(&self.prefs);
-        cx.notify();
+        self.enqueue_model_probes(names, cx);
     }
 
-    /// 「可用模型」下拉底部的「清空」：把勾上的模型全点掉（默认模型改不了，留在那儿）。
+    /// 「可用模型」下拉底部的「清空」：把勾上的模型全点掉（默认模型改不了，留在那儿），
+    /// 还在排队的探测也一并停掉，免得刚清空又被自动勾回来。
     pub(crate) fn disable_all_models(&mut self, cx: &mut Context<Self>) {
+        self.stop_model_probes(cx);
         let selected = self.settings_model_selected.clone();
         let Some(model) = self.prefs.models.iter_mut().find(|m| m.id == selected) else {
             return;
@@ -474,6 +487,135 @@ impl App {
             return;
         }
         model.enabled_models.clear();
+        let _ = prefs::save_prefs(&self.prefs);
+        cx.notify();
+    }
+
+    /// 停止还没测完的那一批（正在飞的那个请求结果也丢掉），已测通的不动。
+    pub(crate) fn stop_model_probes(&mut self, cx: &mut Context<Self>) {
+        self.settings_model_probe_seq = self.settings_model_probe_seq.wrapping_add(1);
+        self.settings_model_probe_queue.clear();
+        self.settings_model_probe_active = None;
+        self.settings_model_probe_progress = None;
+        // 正在测的那个留在「测试中」会一直转圈，摘掉它。
+        self.settings_model_probes
+            .retain(|_, state| !matches!(state, ModelProbe::Testing));
+        cx.notify();
+    }
+
+    /// 清掉整份探测状态（改地址 / 改 Key / 换配置后，旧的结论不再作数）。
+    fn reset_model_probes(&mut self) {
+        self.settings_model_probe_seq = self.settings_model_probe_seq.wrapping_add(1);
+        self.settings_model_probes.clear();
+        self.settings_model_probe_queue.clear();
+        self.settings_model_probe_active = None;
+        self.settings_model_probe_progress = None;
+    }
+
+    /// 把一批模型排进探测队列（已在队列里、正在测、已测通的跳过），然后开始测。
+    fn enqueue_model_probes(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        let fresh: Vec<String> = names
+            .into_iter()
+            .filter(|name| {
+                let known = matches!(
+                    self.settings_model_probes.get(name),
+                    Some(ModelProbe::Passed | ModelProbe::Testing)
+                );
+                !known
+                    && self.settings_model_probe_active.as_deref() != Some(name.as_str())
+                    && !self.settings_model_probe_queue.iter().any(|queued| queued == name)
+            })
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        match &mut self.settings_model_probe_progress {
+            // 已经在测：接在这一批后面，总数跟着加。
+            Some((_, total)) => *total += fresh.len(),
+            None => self.settings_model_probe_progress = Some((0, fresh.len())),
+        }
+        self.settings_model_probe_queue.extend(fresh);
+        self.pump_model_probe(cx);
+        cx.notify();
+    }
+
+    /// 队列里取下一个来测（同时只测一个，失败了也接着测下一个）。
+    fn pump_model_probe(&mut self, cx: &mut Context<Self>) {
+        if self.settings_model_probe_active.is_some() {
+            return;
+        }
+        let Some(name) = self.settings_model_probe_queue.pop_front() else {
+            self.settings_model_probe_progress = None;
+            cx.notify();
+            return;
+        };
+        let base_url = self.settings_model_base_url.read(cx).value().to_string();
+        let api_key = self.settings_model_api_key.read(cx).value().to_string();
+        let target_id = self.settings_model_selected.clone();
+        let seq = self.settings_model_probe_seq;
+        self.settings_model_probe_active = Some(name.clone());
+        self.settings_model_probes
+            .insert(name.clone(), ModelProbe::Testing);
+        let probe_name = name.clone();
+        let task = cx.background_spawn(async move {
+            crate::model::api::test_connection(&base_url, &api_key, &probe_name)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                // 换过配置 / 改过地址 / 手动停过：这个结果已经不作数了。
+                if this.settings_model_selected != target_id
+                    || this.settings_model_probe_seq != seq
+                {
+                    return;
+                }
+                this.finish_model_probe(name, result, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 一个模型测完了：通过就勾上它，失败就留一条报错；接着测队列里的下一个。
+    fn finish_model_probe(
+        &mut self,
+        name: String,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_model_probe_active = None;
+        if let Some((done, total)) = &mut self.settings_model_probe_progress {
+            *done = (*done + 1).min(*total);
+        }
+        match result {
+            Ok(msg) => {
+                self.settings_model_probes
+                    .insert(name.clone(), ModelProbe::Passed);
+                self.enable_probed_model(&name, cx);
+                self.settings_model_test_status = Some(Ok(msg));
+            }
+            Err(err) => {
+                self.settings_model_probes
+                    .insert(name.clone(), ModelProbe::Failed(err.clone()));
+                self.settings_model_test_status = Some(Err(crate::trf!(
+                    "「{name}」{err}",
+                    "“{name}” {err}"
+                )));
+                cx.notify();
+            }
+        }
+        self.pump_model_probe(cx);
+    }
+
+    /// 测通了的模型真正勾上（`enabled_models` 落盘）。
+    fn enable_probed_model(&mut self, name: &str, cx: &mut Context<Self>) {
+        let selected = self.settings_model_selected.clone();
+        let Some(model) = self.prefs.models.iter_mut().find(|m| m.id == selected) else {
+            return;
+        };
+        if !model.set_model_enabled(name, true) {
+            return;
+        }
         let _ = prefs::save_prefs(&self.prefs);
         cx.notify();
     }

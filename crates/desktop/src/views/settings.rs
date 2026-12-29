@@ -45,13 +45,7 @@ pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
                     .child(editor_card_view(app, cx)),
             )
             .into_any_element(),
-        1 => v_flex()
-            .w_full()
-            .max_w(px(1000.))
-            .gap(px(14.))
-            .child(model_api_view(app, cx))
-            .child(rate_limit_card(app, cx))
-            .into_any_element(),
+        1 => model_api_section(app, cx),
         2 => single_column(simple_card(
             crate::ui::i18n::tr("数据与备份", "Data & backup"),
             Some(crate::ui::i18n::tr("应用、对话与配置都保存在本机。", "Apps, chats and settings are all stored locally.")),
@@ -68,14 +62,7 @@ pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
         3 => single_column(git_card_view(app, cx)),
         4 => single_column(remote_card_view(app, cx)),
         5 => single_column(editor_card_view(app, cx)),
-        6 => single_column(simple_card(
-            crate::ui::i18n::tr("版本与更新", "Version & updates"),
-            Some(crate::ui::i18n::tr("当前版本 1.1.0，已是最新版本。", "Current version 1.1.0, up to date.")),
-            vec![
-                (crate::ui::i18n::tr("当前版本", "Current version"), crate::ui::i18n::tr("1.1.0 · 桌面端", "1.1.0 · Desktop").to_string(), true),
-                (crate::ui::i18n::tr("更新通道", "Update channel"), crate::ui::i18n::tr("稳定版", "Stable").to_string(), false),
-            ],
-        )),
+        6 => crate::views::update::page(app, window, cx),
         7 => single_column(appearance_card(app, window, cx)),
         8 => single_column(global_memory_card(app, window, cx)),
         crate::app::SETTINGS_CONNECTORS => single_column(connectors_card(app, cx)),
@@ -1090,8 +1077,8 @@ fn editor_card_view(app: &App, cx: &mut Context<App>) -> AnyElement {
 // -------------------------------------------------------------------------
 
 /// 设置 → 调试：目前只有「调试模式」一个开关。开启后预览面板工具栏与界面顶栏都
-/// 显示「选择元素」按钮，点一下即可把选中的元素发给对话。
-fn debug_card(app: &App, cx: &mut Context<App>) -> AnyElement {
+/// 显示「选择元素」按钮，点一下即可把选中的元素发给对话。代码页设置与 AI 页设置共用。
+pub(crate) fn debug_card(app: &App, cx: &mut Context<App>) -> AnyElement {
     use crate::ui::i18n::tr;
 
     let on = app.prefs.debug_mode;
@@ -1348,6 +1335,17 @@ pub fn task_alert_card(app: &App, cx: &mut Context<App>) -> AnyElement {
 // -------------------------------------------------------------------------
 // Model API configuration (add / edit / fetch model list / test connection)
 // -------------------------------------------------------------------------
+
+/// 大模型 API 配置区：模型列表 + 编辑器 + 请求限流。代码页设置与 AI 页设置共用。
+pub(crate) fn model_api_section(app: &App, cx: &mut Context<App>) -> AnyElement {
+    v_flex()
+        .w_full()
+        .max_w(px(1000.))
+        .gap(px(14.))
+        .child(model_api_view(app, cx))
+        .child(rate_limit_card(app, cx))
+        .into_any_element()
+}
 
 fn model_api_view(app: &App, cx: &mut Context<App>) -> AnyElement {
     let selected_id = app.settings_model_selected.clone();
@@ -1823,6 +1821,10 @@ fn model_dropdown_panel(app: &App, model: &ModelConfig, cx: &mut Context<App>) -
         let active = model.model_enabled(id);
         // 主模型（「模型」输入框里那个）就是这个配置的默认模型：改不了勾，只标一下。
         let primary = model.model.trim() == id.trim();
+        // 选中前先测一次：正测着就别再点，测通才勾上，没测通标「不可用」（点一下重测）。
+        let probe = app.settings_model_probes.get(id);
+        let testing = matches!(probe, Some(crate::app::ModelProbe::Testing));
+        let failed = matches!(probe, Some(crate::app::ModelProbe::Failed(_)));
         let mut row = h_flex()
             .id(("model-pick", index))
             .w_full()
@@ -1832,10 +1834,14 @@ fn model_dropdown_panel(app: &App, model: &ModelConfig, cx: &mut Context<App>) -
             .items_center()
             .rounded(px(6.))
             .when(active, |s| s.bg(c(theme::BRAND_50)))
-            .when(!primary, |s| {
+            .when(!primary && !testing, |s| {
                 s.cursor_pointer().hover(|h| h.bg(c(theme::SURFACE_SOFT)))
             })
-            .child(check_box(active))
+            .child(if testing {
+                ui::spinning_icon(cx, IconName::LoaderCircle, 13., theme::BRAND_600).into_any_element()
+            } else {
+                check_box(active).into_any_element()
+            })
             .child(
                 div()
                     .flex_1()
@@ -1844,14 +1850,37 @@ fn model_dropdown_panel(app: &App, model: &ModelConfig, cx: &mut Context<App>) -
                     .child(ui::mono(
                         id.clone(),
                         11.5,
-                        if active { theme::INK } else { theme::INK_2 },
+                        if active {
+                            theme::INK
+                        } else if failed {
+                            theme::INK_3
+                        } else {
+                            theme::INK_2
+                        },
                     )),
             );
         if primary {
             row = row.child(ui::t(crate::ui::i18n::tr("默认", "Default"), 9.5, theme::INK_4));
-        } else {
+        } else if testing {
+            row = row.child(ui::t(
+                crate::ui::i18n::tr("测试中…", "Testing…"),
+                9.5,
+                theme::BRAND_600,
+            ));
+        } else if failed {
+            row = row.child(ui::t(
+                crate::ui::i18n::tr("不可用", "Unavailable"),
+                9.5,
+                theme::RED_INK,
+            ));
+        }
+        if !primary && !testing {
             row = row.on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_model_enabled(&id_click, cx);
+                if active {
+                    this.unuse_model(&id_click, cx);
+                } else {
+                    this.use_model(&id_click, cx);
+                }
             }));
         }
         list = list.child(row);
@@ -1899,12 +1928,18 @@ fn model_dropdown_panel(app: &App, model: &ModelConfig, cx: &mut Context<App>) -
                 .border_color(c(theme::LINE_SOFT))
                 .child(
                     footer_link("model-dropdown-all", crate::ui::i18n::tr("全选", "Select all"))
-                        .on_click(cx.listener(|this, _, _, cx| this.enable_all_models(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.probe_all_models_for_use(cx))),
                 )
                 .child(
                     footer_link("model-dropdown-none", crate::ui::i18n::tr("清空", "Clear"))
                         .on_click(cx.listener(|this, _, _, cx| this.disable_all_models(cx))),
                 )
+                .when(app.settings_model_probe_progress.is_some(), |s| {
+                    s.child(
+                        footer_link("model-dropdown-stop", crate::ui::i18n::tr("停止测试", "Stop"))
+                            .on_click(cx.listener(|this, _, _, cx| this.stop_model_probes(cx))),
+                    )
+                })
                 .child(div().flex_1())
                 .child(ui::t(
                     crate::trf!("已选 {count} / {total}", "{count} of {total} selected"),
@@ -2047,6 +2082,31 @@ fn model_editor_card(
             cx,
         ));
     }
+    // 「可用模型」里选了一个就测一个：正在测的这一个 / 这一批都在这儿报进度。
+    if let Some((done, total)) = app.settings_model_probe_progress {
+        let name = app.settings_model_probe_active.clone().unwrap_or_default();
+        let text: SharedString = if total <= 1 {
+            crate::trf!(
+                "正在测试 {name}…（测通后才勾上）",
+                "Testing {name}… (ticked only if it passes)"
+            )
+            .into()
+        } else {
+            crate::trf!(
+                "正在逐个测试模型 {}/{total}：{name}（测通的自动勾上）",
+                "Testing models one by one {}/{total}: {name} (passing ones get ticked)",
+                (done + 1).min(total)
+            )
+            .into()
+        };
+        form = form.child(status_banner(
+            text,
+            theme::BRAND_50,
+            theme::BRAND_600,
+            "model-probe-pending",
+            cx,
+        ));
+    }
     if let Some(status) = &app.settings_model_test_status {
         form = form.child(model_status_view(status, cx));
     }
@@ -2094,7 +2154,7 @@ fn model_editor_card(
                     .hover(|s| s.border_color(c(theme::BRAND_600)).text_color(c(theme::BRAND_600)))
                     .child(ui::icon(IconName::X, 10., theme::INK_4))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_model_enabled(&name_click, cx);
+                        this.unuse_model(&name_click, cx);
                     }));
             }
             row = row.child(chip);

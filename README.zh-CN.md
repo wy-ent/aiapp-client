@@ -190,16 +190,18 @@ docker compose up -d
 发版（GitHub Actions 按标签触发）：
 
 ```bash
-# 开发中的调试版本：只编译打包，zip 留在 Actions 的 artifact 里，不进 Releases
+# 开发中的调试版本：同样建 Release，只是标成 Pre-release（不占 Latest）
 git tag -a v0.1.0-dev -m "aiapp desktop 0.1.0-dev"
 git push origin v0.1.0-dev
 
-# 预发布 / 正式版：编译 macOS(arm64/x64) + Windows，并自动建 GitHub Release
+# 正式版：编译 macOS(arm64/x64) + Windows + Linux，并自动建 GitHub Release
 git tag -a v0.1.0 -m "aiapp desktop 0.1.0"
 git push origin v0.1.0
 ```
 
-标签含 `-dev` 只出 Actions 产物；含 `-alpha` / `-beta` / `-rc` 发布为 Pre-release；不带后缀的版本号标签发布为正式 Release。标签必须打在包含 `.github/workflows/desktop.yml` 的提交上，否则 GitHub 找不到工作流不会跑。
+每个标签都会建 Release，产物直接作为 Release 附件（不套 zip）：macOS 是含 `aiapp.app` 的 dmg，Windows 是 `aiapp-windows-x64.exe`，Linux 是 `aiapp-linux-x64` 二进制 + `aiapp.desktop` + `aiapp.png`。含 `-dev` / `-alpha` / `-beta` / `-rc` 的标签发布为 Pre-release；不带后缀的版本号标签发布为正式 Release。标签必须打在包含 `.github/workflows/desktop.yml` 的提交上，否则 GitHub 找不到工作流不会跑。
+
+CNB 仓库（`https://cnb.cool/wyent/aiapp-client`）与 GitHub 双推：在仓库根跑 `./scripts/setup-cnb-remote.sh`，它给 `origin` 挂上第二个 pushurl，之后 `git push` 会同时推 GitHub 和 CNB（模式、原理见脚本开头注释）。客户端的「设置 › 关于 › 版本与更新」也按这个双推取版本：下载源可选自动 / GitHub / CNB，自动时国内网络走 CNB、国外走 GitHub，一个源不通会换另一个。
 
 ## 环境要求
 

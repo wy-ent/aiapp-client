@@ -5,7 +5,8 @@
 //!
 //! 代码页以前还分 SOLO（聊天列表 + 对话）与 IDE（文件树 + 编辑区 + 对话列）两种
 //! 视图，左上角有两段开关；现在只剩这一套：工作台就是文件树 + 代码编辑 + 右侧
-//! 对话列（整列可以收起），对话界面在 AI 页那边。
+//! 对话区（整列可以收起）。右侧对话区里对话列表与对话界面是并排的两栏，不再
+//! 一栏压一栏；对话界面在 AI 页那边是同一份渲染。
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
@@ -36,6 +37,11 @@ const BROWSER_MAX_W: f32 = 820.;
 /// 右侧对话列的宽度范围：默认宽度沿用 `prefs.ai_panel_width`。
 const CHAT_COL_MIN_W: f32 = 260.;
 const CHAT_COL_MAX_W: f32 = 560.;
+/// 右侧对话区内「对话列表」那一栏的宽度范围：列表在左、当前对话在右，两栏并排，
+/// 不再是列表压在对话上面。宽度可拖动，当前宽度存在 `prefs.ide_chat_list_width`
+/// （默认 216，见 `core::prefs::Prefs::default`）。
+const CHAT_LIST_MIN_W: f32 = 160.;
+const CHAT_LIST_MAX_W: f32 = 360.;
 const TOPBAR_H: f32 = 46.;
 const STATUSBAR_H: f32 = 26.;
 /// 左侧会话列表的标题字号：列表只有标题一行，字比正文略大一点更好认。
@@ -46,9 +52,6 @@ pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
     if app.dev_tab == DevTab::Workbench && app.ide_chat_col_open {
         app.clear_active_conversation_unread(cx);
     }
-    // Every spinner of the shell is drawn below, so this is where the repaints
-    // that turn them are kept coming while one is on screen.
-    app.ensure_spin_ticker(cx);
     // Sidebar width: the drag result while there is one, else the saved
     // preference. It is written back to `prefs` once the drag has ended, so the
     // width survives a restart.
@@ -205,8 +208,9 @@ pub fn render(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyE
 /// The panel is a column inside the shell, not a separate window: it keeps the
 /// width the user dragged it to (`.fixed()`, saved in `prefs.browser_width`) and
 /// stays glued to the window's right edge when the window is resized. The
-/// content column on its left shrinks to leave the room. 面板收起
-/// （`app.right_dock == None`）时原样返回内容区。
+/// content column on its left shrinks to leave the room. 最右那条 52px 的 dock
+/// 栏一直在：面板收起时它带着内置四页与应用图标，展开时它也不收，当前那一格亮
+/// 着（`app.right_dock == None` 时面板本身原样返回内容区）。
 ///
 /// 代码页和 AI 页共用这一列：终端面板只有一份（同一份 `ws.term_sessions`），
 /// 运行输出在 AI 页也是它。
@@ -216,9 +220,17 @@ pub(crate) fn dock_right_panel(
     content: AnyElement,
     cx: &mut Context<App>,
 ) -> AnyElement {
-    let Some(tab) = app.right_dock else {
-        return content;
+    let Some(tab) = app.right_dock.clone() else {
+        // 收起时内容区照旧，右边留一条 52px 的 dock 栏：内置四个页签与应用图标都在
+        // 那条上，有界面的应用因此总有一个入口。
+        return h_flex()
+            .size_full()
+            .min_h_0()
+            .child(div().flex_1().min_w_0().h_full().child(content))
+            .child(dock_strip(app, cx, None))
+            .into_any_element();
     };
+    let tab = resolve_dock_tab(app, tab);
     let dock_w = ui::split::panel_width(
         &app.browser_split,
         1,
@@ -234,38 +246,55 @@ pub(crate) fn dock_right_panel(
         let _ = crate::core::prefs::save_prefs(&app.prefs);
     }
 
-    let column = right_dock_column(app, window, cx, tab);
+    let column = right_dock_column(app, window, cx, tab.clone());
 
-    h_resizable("workbench-right-dock")
-        .with_state(&app.browser_split)
-        .child(resizable_panel().child(content))
+    // dock 栏常驻在最右（微信电脑端那种「图标一直在」）：面板展开时也不收，当前
+    // 页签那一格亮着，点别的格子就是切页签。
+    h_flex()
+        .size_full()
+        .min_h_0()
         .child(
-            resizable_panel()
-                .size(px(dock_w))
-                .size_range(px(BROWSER_MIN_W)..px(BROWSER_MAX_W))
-                // Keeps the dragged width when the window resizes, so the dock
-                // never drifts away from the right edge.
-                .fixed()
-                .child(column),
+            div().flex_1().min_w_0().h_full().child(
+                h_resizable("workbench-right-dock")
+                    .with_state(&app.browser_split)
+                    .child(resizable_panel().child(content))
+                    .child(
+                        resizable_panel()
+                            .size(px(dock_w))
+                            .size_range(px(BROWSER_MIN_W)..px(BROWSER_MAX_W))
+                            // Keeps the dragged width when the window resizes, so the dock
+                            // never drifts away from the right edge.
+                            .fixed()
+                            .child(column),
+                    ),
+            ),
         )
+        .child(dock_strip(app, cx, Some(&tab)))
         .into_any_element()
 }
 
-/// 右侧面板的一列：顶部页签条 + 当前页签的内容。
-///
-/// 「预览」页签需要已经有停靠的浏览器面板（`app.browser`）；面板不在（被关掉、或搬
-/// 到了独立窗口）时退回「终端」，不把面板留成一片空白。
+/// 面板要画的页签：点开的那一页可能已经没有东西可画 ——「预览」的浏览器面板被关
+/// 掉或搬去了独立窗口、应用界面已经释放 —— 这时退回「终端」，不把面板留成一片空白。
+fn resolve_dock_tab(app: &App, tab: RightDockTab) -> RightDockTab {
+    match tab {
+        RightDockTab::Preview if app.browser.is_none() => RightDockTab::Terminal,
+        RightDockTab::App(ref id)
+            if app.app_view.as_ref().map(|view| view.id.as_str()) != Some(id.as_str()) =>
+        {
+            RightDockTab::Terminal
+        }
+        other => other,
+    }
+}
+
+/// 右侧面板的一列：顶部标题条 + 当前页签的内容。
 fn right_dock_column(
     app: &mut App,
     window: &mut Window,
     cx: &mut Context<App>,
     tab: RightDockTab,
 ) -> AnyElement {
-    let tab = match tab {
-        RightDockTab::Preview if app.browser.is_none() => RightDockTab::Terminal,
-        other => other,
-    };
-    let body: AnyElement = match tab {
+    let body: AnyElement = match &tab {
         RightDockTab::Preview => match app.browser.clone() {
             Some(panel) => panel.into_any_element(),
             // 上面的兜底已经排除了这种情形。
@@ -280,6 +309,23 @@ fn right_dock_column(
             .child(crate::views::workbench::explorer_note(app))
             .into_any_element(),
         RightDockTab::Git => crate::views::git_panel::side_panel(app, window, cx),
+        // 应用页签：它自己的 WebView 铺满内容区（没有浏览器的标签条与地址栏）。
+        RightDockTab::App(_) => match app.app_view.as_ref() {
+            Some(view) => v_flex()
+                .size_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(view.webview.clone()),
+                )
+                .into_any_element(),
+            // 上面的兜底已经排除了这种情形。
+            None => div().into_any_element(),
+        },
     };
 
     v_flex()
@@ -288,7 +334,7 @@ fn right_dock_column(
         .bg(c(theme::SURFACE))
         .border_l_1()
         .border_color(c(theme::LINE))
-        .child(right_dock_tabs(tab, cx))
+        .child(right_dock_header(app, &tab, cx))
         // 内容区占满页签条剩下的高度。这里得是横向容器：四个页签的内容根都是
         // `size_full()`，父容器要是纵向的，它们会按整列高度把自己的子块顶出去。
         .child(
@@ -304,102 +350,169 @@ fn right_dock_column(
         .into_any_element()
 }
 
-/// 右侧面板顶部的页签条：「预览」「终端」「文件」「Git」四个页签 + 右侧的关闭「✕」。
-fn right_dock_tabs(current: RightDockTab, cx: &mut Context<App>) -> AnyElement {
-    let tab = |id: &'static str,
-               icon: IconName,
-               label: &'static str,
-               target: RightDockTab,
-               active: bool| {
-        ui::h_flex()
-            .id(id)
-            .h(px(24.))
-            .px(px(7.))
-            .gap(px(5.))
-            .items_center()
-            .flex_shrink_0()
-            .rounded(px(6.))
-            .cursor_pointer()
-            .text_size(px(11.5))
-            .line_height(relative(1.))
-            .text_color(c(if active {
-                theme::INK
+/// dock 栏上一个入口的字形：内置页签用图标，应用 / 插件用它自己的首字方块。
+enum DockGlyph {
+    Icon(IconName),
+    Mark { letter: String, color: u32 },
+}
+
+/// 右键菜单的构造器（页签条与竖条共用同一份菜单）。
+type DockMenu = Box<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static>;
+
+/// 字形本身：图标直接上色，应用是带底色的首字方块（与「我的应用」卡片上的记号
+/// 同一个样子）。
+fn dock_glyph(glyph: &DockGlyph, size: f32, active: bool) -> AnyElement {
+    match glyph {
+        DockGlyph::Icon(icon) => ui::icon(
+            *icon,
+            size,
+            if active {
+                theme::BRAND_600
             } else {
                 theme::INK_3
-            }))
-            .when(active, |s| {
-                s.bg(c(theme::SURFACE)).border_1().border_color(c(theme::LINE))
-            })
-            .when(!active, |s| s.hover(|h| h.bg(c(theme::SURFACE))))
-            .child(ui::icon(
-                icon,
-                11.,
-                if active {
-                    theme::BRAND_600
-                } else {
-                    theme::INK_4
-                },
-            ))
-            .child(label)
-            .on_click(cx.listener(move |this, _, window, cx| match target {
-                // 「预览」页签：停靠面板还在就只是切回去，没有就先开起来。
-                RightDockTab::Preview => {
-                    if this.browser.is_some() {
-                        this.set_right_dock(Some(RightDockTab::Preview));
-                        cx.notify();
-                    } else {
-                        this.open_preview(window, cx);
-                    }
-                }
-                // 「Git」页签：与对话「更多」里的 Git 同一件事（回更改列表 + 刷一次
-                // Git 状态），别让页签里还停在上次看过的差异上。
-                RightDockTab::Git => this.open_right_dock_git(window, cx),
-                other => {
-                    this.set_right_dock(Some(other));
-                    cx.notify();
-                }
-            }))
-    };
+            },
+        )
+        .into_any_element(),
+        DockGlyph::Mark { letter, color } => div()
+            .size(px(size + 5.))
+            .rounded(px((size + 5.) * 0.3))
+            .bg(c(*color))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .text_size(px(size * 0.7))
+            .line_height(relative(1.))
+            .font_weight(ui::ui_semibold())
+            .text_color(c(theme::SURFACE))
+            .child(letter.clone())
+            .into_any_element(),
+    }
+}
 
+/// 一个应用的记号：首字 + 底色（插件紫、自己做的小应用主色）。
+fn app_dock_glyph(entry: &crate::apps::AppEntry) -> DockGlyph {
+    DockGlyph::Mark {
+        letter: entry.panel_title().chars().take(1).collect(),
+        color: match entry.manifest.kind {
+            crate::apps::AppKind::Plugin => theme::VIOLET,
+            crate::apps::AppKind::App => theme::BRAND,
+        },
+    }
+}
+
+/// 点 dock 栏上的一个入口：内置页签切页签，应用图标打开它自己的界面。
+fn open_dock_tab(app: &mut App, target: RightDockTab, window: &mut Window, cx: &mut Context<App>) {
+    match target {
+        // 「预览」页签：停靠面板还在就只是切回去，没有就先开起来。
+        RightDockTab::Preview => {
+            if app.browser.is_some() {
+                app.set_right_dock(Some(RightDockTab::Preview));
+                cx.notify();
+            } else {
+                app.open_preview(window, cx);
+            }
+        }
+        // 「Git」页签：与对话「更多」里的 Git 同一件事（回更改列表 + 刷一次 Git
+        // 状态），别让页签里还停在上次看过的差异上。
+        RightDockTab::Git => app.open_right_dock_git(window, cx),
+        RightDockTab::App(id) => app.open_app(&id, window, cx),
+        other => {
+            app.set_right_dock(Some(other));
+            cx.notify();
+        }
+    }
+}
+
+/// dock 栏上应用图标的右键菜单：添加到对话 / 复制应用名 / —— / 停用这个图标 /
+/// 卸载插件（只有插件才有最后一项）。
+fn dock_app_menu(app: Entity<App>, id: String, name: String, plugin: bool) -> DockMenu {
+    Box::new(move |menu, _, _| {
+        let add_app = app.clone();
+        let copy_app = app.clone();
+        let hide_app = app.clone();
+        let remove_app = app.clone();
+        let add_name = name.clone();
+        let copy_name = name.clone();
+        let copy_id = id.clone();
+        let hide_id = id.clone();
+        let remove_id = id.clone();
+        let menu = menu
+            .item(
+                PopupMenuItem::new(crate::ui::i18n::tr("添加到对话", "Add to conversation"))
+                    .icon(IconName::MessageSquarePlus)
+                    .on_click(move |_, window, cx| {
+                        let block = format!("应用：{add_name}\n");
+                        add_app.update(cx, |this, cx| {
+                            crate::views::git_panel::append_composer_snippet(
+                                this, &block, window, cx,
+                            );
+                            this.normal_nav = crate::app::NormalNav::Generate;
+                            cx.notify();
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(crate::ui::i18n::tr("复制应用名", "Copy app name"))
+                    .icon(IconName::Copy)
+                    .on_click(move |_, _, cx| {
+                        copy_app.update(cx, |this, cx| {
+                            this.copy_with_feedback(
+                                format!("dock-app:{copy_id}"),
+                                copy_name.clone(),
+                                cx,
+                            );
+                        });
+                    }),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(crate::ui::i18n::tr("停用这个图标", "Hide this dock icon"))
+                    .icon(IconName::EyeOff)
+                    .on_click(move |_, _, cx| {
+                        hide_app.update(cx, |this, cx| this.toggle_app_dock_icon(&hide_id, cx));
+                    }),
+            );
+        if plugin {
+            menu.item(
+                PopupMenuItem::new(crate::ui::i18n::tr("卸载插件", "Uninstall plugin"))
+                    .icon(IconName::Trash)
+                    .on_click(move |_, _, cx| {
+                        remove_app.update(cx, |this, cx| this.uninstall_app(&remove_id, cx));
+                    }),
+            )
+        } else {
+            menu
+        }
+    })
+}
+
+/// 右侧面板顶部的标题条：当前页签的字形 + 名字，最右是关闭「✕」。
+///
+/// 切页签的图标在常驻的 dock 栏（[`dock_strip`]）上，这里就不再排一排同样的图标。
+fn right_dock_header(app: &mut App, current: &RightDockTab, cx: &mut Context<App>) -> AnyElement {
+    let (glyph, label) = dock_tab_face(app, current);
     ui::h_flex()
         .h(px(32.))
         .w_full()
         .flex_shrink_0()
-        .px(px(6.))
-        .gap(px(4.))
+        .pl(px(10.))
+        .pr(px(6.))
+        .gap(px(6.))
         .items_center()
         .bg(c(theme::SURFACE_SOFT))
         .border_b_1()
         .border_color(c(theme::LINE))
-        .child(tab(
-            "right-dock-preview",
-            IconName::Globe,
-            crate::ui::i18n::tr("预览", "Preview"),
-            RightDockTab::Preview,
-            current == RightDockTab::Preview,
-        ))
-        .child(tab(
-            "right-dock-terminal",
-            IconName::SquareTerminal,
-            crate::ui::i18n::tr("终端", "Terminal"),
-            RightDockTab::Terminal,
-            current == RightDockTab::Terminal,
-        ))
-        .child(tab(
-            "right-dock-files",
-            IconName::FolderTree,
-            crate::ui::i18n::tr("文件", "Files"),
-            RightDockTab::Files,
-            current == RightDockTab::Files,
-        ))
-        .child(tab(
-            "right-dock-git",
-            IconName::GitBranch,
-            crate::ui::i18n::tr("Git", "Git"),
-            RightDockTab::Git,
-            current == RightDockTab::Git,
-        ))
-        .child(div().flex_1())
+        .child(dock_glyph(&glyph, 12., true))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(11.5))
+                .line_height(relative(1.))
+                .text_color(c(theme::INK))
+                .child(label),
+        )
         .child(
             ui::icon_btn(
                 "right-dock-close",
@@ -411,6 +524,180 @@ fn right_dock_tabs(current: RightDockTab, cx: &mut Context<App>) -> AnyElement {
             .on_click(cx.listener(|this, _, _, cx| this.close_right_dock(cx))),
         )
         .into_any_element()
+}
+
+/// 一个页签的字形与名字：内置四页固定，应用页签取它清单里的名字（清单已经不在了
+/// 就用 id 顶上，不至于空着）。
+fn dock_tab_face(app: &App, tab: &RightDockTab) -> (DockGlyph, String) {
+    let (glyph, label) = match tab {
+        RightDockTab::Preview => (
+            DockGlyph::Icon(IconName::Globe),
+            crate::ui::i18n::tr("预览", "Preview").to_string(),
+        ),
+        RightDockTab::Terminal => (
+            DockGlyph::Icon(IconName::SquareTerminal),
+            crate::ui::i18n::tr("终端", "Terminal").to_string(),
+        ),
+        RightDockTab::Files => (
+            DockGlyph::Icon(IconName::FolderTree),
+            crate::ui::i18n::tr("文件", "Files").to_string(),
+        ),
+        RightDockTab::Git => (
+            DockGlyph::Icon(IconName::GitBranch),
+            crate::ui::i18n::tr("Git", "Git").to_string(),
+        ),
+        RightDockTab::App(id) => match app.apps_list.iter().find(|entry| entry.id() == id) {
+            Some(entry) => (app_dock_glyph(entry), entry.panel_title()),
+            None => (
+                DockGlyph::Mark {
+                    letter: id.chars().take(1).collect(),
+                    color: theme::BRAND,
+                },
+                id.clone(),
+            ),
+        },
+    };
+    (glyph, label)
+}
+
+/// 常驻的 dock 栏：右侧 52px 一条，面板收起与展开都在。上面是内置四页，中间一条
+/// 分隔线，下面是注册表里挂在 dock 栏的应用图标 —— 有界面的应用因此总有一个入口，
+/// 点开就是它（与微信电脑端打开小程序后多出的那个图标同一个意思）。
+///
+/// `active` 是面板正开着的那一页（收起时是 `None`）：那一格亮着，其余是常态。
+fn dock_strip(app: &mut App, cx: &mut Context<App>, active: Option<&RightDockTab>) -> AnyElement {
+    let mut strip = v_flex()
+        .id("right-dock-strip")
+        .w(px(52.))
+        .h_full()
+        .flex_shrink_0()
+        .items_center()
+        .py(px(8.))
+        .gap(px(4.))
+        .bg(c(theme::SURFACE_SOFT))
+        .border_l_1()
+        .border_color(c(theme::LINE))
+        .child(dock_strip_item(
+            SharedString::from("dock-strip-preview"),
+            DockGlyph::Icon(IconName::Globe),
+            SharedString::from(crate::ui::i18n::tr("预览", "Preview")),
+            RightDockTab::Preview,
+            active == Some(&RightDockTab::Preview),
+            None,
+            cx,
+        ))
+        .child(dock_strip_item(
+            SharedString::from("dock-strip-terminal"),
+            DockGlyph::Icon(IconName::SquareTerminal),
+            SharedString::from(crate::ui::i18n::tr("终端", "Terminal")),
+            RightDockTab::Terminal,
+            active == Some(&RightDockTab::Terminal),
+            None,
+            cx,
+        ))
+        .child(dock_strip_item(
+            SharedString::from("dock-strip-files"),
+            DockGlyph::Icon(IconName::FolderTree),
+            SharedString::from(crate::ui::i18n::tr("文件", "Files")),
+            RightDockTab::Files,
+            active == Some(&RightDockTab::Files),
+            None,
+            cx,
+        ))
+        .child(dock_strip_item(
+            SharedString::from("dock-strip-git"),
+            DockGlyph::Icon(IconName::GitBranch),
+            SharedString::from(crate::ui::i18n::tr("Git", "Git")),
+            RightDockTab::Git,
+            active == Some(&RightDockTab::Git),
+            None,
+            cx,
+        ));
+
+    let apps = app.dock_app_icons();
+    if !apps.is_empty() {
+        strip = strip.child(
+            div()
+                .w(px(22.))
+                .h(px(1.))
+                .my(px(4.))
+                .flex_shrink_0()
+                .bg(c(theme::LINE)),
+        );
+        for entry in apps {
+            let id = entry.id().to_string();
+            let name = entry.panel_title();
+            let plugin = entry.manifest.kind == crate::apps::AppKind::Plugin;
+            // 组织内的应用 / 插件：悬浮提示上也带组织 tag（「组织内 · 星辰科技 / 客户同步」）。
+            let hint = match entry.org() {
+                Some(org) => crate::trf!(
+                    "组织内 · {org} / {name}",
+                    "Org · {org} / {name}",
+                    org = org.trim(),
+                    name = name
+                ),
+                None => name.clone(),
+            };
+            let menu = dock_app_menu(cx.entity(), id.clone(), name.clone(), plugin);
+            strip = strip.child(dock_strip_item(
+                SharedString::from(format!("dock-strip-app-{id}")),
+                app_dock_glyph(&entry),
+                SharedString::from(hint),
+                RightDockTab::App(id.clone()),
+                active == Some(&RightDockTab::App(id)),
+                Some(menu),
+                cx,
+            ));
+        }
+    }
+
+    strip.into_any_element()
+}
+
+/// 竖条上的一格：只画字形，名字进悬浮提示（条子只有 52px 宽）。
+fn dock_strip_item(
+    id: SharedString,
+    glyph: DockGlyph,
+    label: SharedString,
+    target: RightDockTab,
+    active: bool,
+    menu: Option<DockMenu>,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let hint = label.clone();
+    let item = v_flex()
+        .id(id)
+        .relative()
+        .size(px(36.))
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .rounded(px(10.))
+        .cursor_pointer()
+        .when(active, |s| {
+            s.bg(c(theme::BRAND_50)).child(
+                div()
+                    .absolute()
+                    .left(px(-9.))
+                    .top(px(10.))
+                    .w(px(3.))
+                    .h(px(16.))
+                    .rounded(px(2.))
+                    .bg(c(theme::BRAND)),
+            )
+        })
+        .when(!active, |s| s.hover(|h| h.bg(c(theme::SURFACE))))
+        .child(dock_glyph(&glyph, 15., active))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(hint.clone()).build(window, cx)
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            open_dock_tab(this, target.clone(), window, cx)
+        }));
+    match menu {
+        Some(menu) => item.context_menu(menu).into_any_element(),
+        None => item.into_any_element(),
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -596,19 +883,21 @@ fn conv_avatar(
 /// Status icon drawn to the right of the chat title: a spinning loader while a
 /// turn is running, or a green dot once a reply finished and the conversation
 /// has not been opened since.
-fn conv_status_indicator(responding: bool, unread: bool) -> impl IntoElement {
+fn conv_status_indicator(
+    responding: bool,
+    unread: bool,
+    cx: &mut Context<App>,
+) -> impl IntoElement {
+    // 转圈图标自带重绘（见 `ui::Spinner`），只在真的要画它时才建这个实体。
+    let spinner = responding.then(|| {
+        ui::spinning_icon(cx, IconName::LoaderCircle, 12., theme::BRAND_600)
+    });
     div()
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .when(responding, |s| {
-            s.child(ui::spinning_icon(
-                IconName::LoaderCircle,
-                12.,
-                theme::BRAND_600,
-            ))
-        })
+        .when_some(spinner, |s, spinner| s.child(spinner))
         .when(!responding && unread, |s| {
             s.child(
                 div()
@@ -714,7 +1003,7 @@ fn conversation_row(
                     ))
                 })
                 .when(conv.responding || conv.unread, |s| {
-                    s.child(conv_status_indicator(conv.responding, conv.unread))
+                    s.child(conv_status_indicator(conv.responding, conv.unread, cx))
                 })
                 .child(div().flex_1())
                 .when(conv.pending, |s| {
@@ -869,44 +1158,85 @@ fn ide_sidebar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> Any
         .into_any_element()
 }
 
-/// 代码页工作台：中间代码编辑区（底部贴状态栏）+ 右侧对话列（可隐藏）。
+/// 代码页工作台：中间代码编辑区（底部贴状态栏）+ 右侧对话区（可隐藏）。
+///
+/// 右侧对话区是「对话列表 | 当前对话」两栏并排：`prefs.ai_panel_width` 记的是
+/// 对话那一栏的宽度，`prefs.ide_chat_list_width` 记列表栏的宽度，分栏里这块面板
+/// 实际占的宽度是两栏之和。
 fn ide_workbench(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
     let center = crate::views::workbench::ide_center(app, window, cx);
     if !app.ide_chat_col_open {
         return center;
     }
-    // 右侧对话列的宽度：拖出来的结果优先，否则用 prefs 里记的（默认 292）。
-    let chat_w = ui::split::panel_width(
+    // 列表栏的宽度：拖动结果优先，其次偏好。列表收起时这一栏不渲染，但面板里仍然
+    // 留着它的宽度，多出来的宽度给对话栏。
+    let list_w = ui::split::panel_width(
+        &app.ide_chat_split,
+        0,
+        app.prefs
+            .ide_chat_list_width
+            .clamp(CHAT_LIST_MIN_W, CHAT_LIST_MAX_W),
+        cx,
+    );
+    if !ui::split::is_resizing(&app.ide_chat_split, cx)
+        && (list_w - app.prefs.ide_chat_list_width).abs() > 0.5
+    {
+        app.prefs.ide_chat_list_width = list_w;
+        let _ = crate::core::prefs::save_prefs(&app.prefs);
+    }
+    let min_w = CHAT_COL_MIN_W + list_w;
+    let max_w = CHAT_COL_MAX_W + list_w;
+    // 列表面板占的宽度：不管列表收没收起，这一块面板都留着列表栏的宽度，收起时
+    // 多出来的宽度给对话栏，这样来回开关列表不会把面板宽度越撑越大。
+    let total_w = ui::split::panel_width(
         &app.workbench_split,
         1,
         app.prefs
             .ai_panel_width
-            .clamp(CHAT_COL_MIN_W, CHAT_COL_MAX_W),
+            .clamp(CHAT_COL_MIN_W, CHAT_COL_MAX_W)
+            + list_w,
         cx,
     );
+    // 面板总宽减去列表栏才是对话栏：写回 prefs 的也只记对话栏。
+    let chat_w = total_w - list_w;
     if !ui::split::is_resizing(&app.workbench_split, cx)
         && (chat_w - app.prefs.ai_panel_width).abs() > 0.5
     {
-        app.prefs.ai_panel_width = chat_w;
+        app.prefs.ai_panel_width = chat_w.clamp(CHAT_COL_MIN_W, CHAT_COL_MAX_W);
         let _ = crate::core::prefs::save_prefs(&app.prefs);
     }
-    let chat = ide_chat_column(app, window, cx);
+    // 列表栏最多拖到给对话栏留下最小宽度的位置。
+    let list_max = chat_list_max_width(total_w);
+    let chat = ide_chat_column(app, window, list_w, list_max, cx);
     h_resizable("ide-workbench")
         .with_state(&app.workbench_split)
         .child(resizable_panel().child(center))
         .child(
             resizable_panel()
-                .size(px(chat_w))
-                .size_range(px(CHAT_COL_MIN_W)..px(CHAT_COL_MAX_W))
+                .size(px(total_w))
+                .size_range(px(min_w)..px(max_w))
                 .fixed()
                 .child(chat),
         )
         .into_any_element()
 }
 
-/// 右侧的对话列：标题条（对话列表开关 / 整列隐藏）+ 对话列表（可收起）+
-/// 当前对话。对话列表收起来后只剩一条「对话列表」窄条。
-fn ide_chat_column(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElement {
+/// 右侧对话区里列表栏最宽能拖到哪：给对话栏留下 `CHAT_COL_MIN_W`，再夹到列表栏
+/// 自己的范围内。面板被拖窄时上限跟着收，列表拖不宽也挤不到对话栏。
+fn chat_list_max_width(total_w: f32) -> f32 {
+    (total_w - CHAT_COL_MIN_W).clamp(CHAT_LIST_MIN_W, CHAT_LIST_MAX_W)
+}
+
+/// 右侧的对话区：对话列表与当前对话是并排的两栏 —— 左边列表栏（可收起、可拖动
+/// 调宽），右边对话栏（标题条上「对话列表」开关 / 整列隐藏）。列表栏与 AI 页的
+/// 对话列表是同一份渲染（`project_sidebar_body`）。
+fn ide_chat_column(
+    app: &mut App,
+    window: &mut Window,
+    list_w: f32,
+    list_max: f32,
+    cx: &mut Context<App>,
+) -> AnyElement {
     let list_open = app.ide_chat_list_open;
     let header = ui::h_flex()
         .h(px(40.))
@@ -959,55 +1289,48 @@ fn ide_chat_column(app: &mut App, window: &mut Window, cx: &mut Context<App>) ->
             })),
         );
 
-    let mut column = v_flex()
-        .size_full()
+    let chat = v_flex()
+        .flex_1()
         .min_w_0()
+        .h_full()
         .bg(c(theme::SURFACE))
-        .border_l_1()
-        .border_color(c(theme::LINE))
-        .child(header);
-    if list_open {
-        column = column.child(
-            div()
-                .h(px(212.))
-                .w_full()
-                .flex_shrink_0()
-                .overflow_hidden()
-                .border_b_1()
-                .border_color(c(theme::LINE))
-                .child(project_sidebar_body(app, window, cx)),
-        );
-    } else {
-        column = column.child(
-            ui::h_flex()
-                .id("ide-chat-list-collapsed")
-                .h(px(30.))
-                .w_full()
-                .flex_shrink_0()
-                .px(px(12.))
-                .gap(px(6.))
-                .items_center()
-                .cursor_pointer()
-                .border_b_1()
-                .border_color(c(theme::LINE))
-                .text_size(px(11.5))
-                .text_color(c(theme::INK_3))
-                .hover(|h| h.bg(c(theme::SURFACE_SOFT)))
-                .child(ui::icon(IconName::List, 11., theme::INK_4))
-                .child(crate::ui::i18n::tr("对话列表", "Chat list"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.ide_chat_list_open = true;
-                    cx.notify();
-                })),
-        );
-    }
-    column
+        .child(header)
         .child(
             div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .child(chat_page(app, window, cx, false)),
+        );
+
+    let column = v_flex()
+        .size_full()
+        .min_w_0()
+        .border_l_1()
+        .border_color(c(theme::LINE));
+    // 列表收起时对话栏占满整块，不再建分栏。
+    if !list_open {
+        return column.child(chat).into_any_element();
+    }
+    column
+        .child(
+            h_resizable("ide-chat-split")
+                .with_state(&app.ide_chat_split)
+                .child(
+                    resizable_panel()
+                        .size(px(list_w))
+                        .size_range(px(CHAT_LIST_MIN_W)..px(list_max))
+                        .fixed()
+                        .child(
+                            v_flex()
+                                .size_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .bg(c(theme::SURFACE_SOFT))
+                                .child(project_sidebar_body(app, window, cx)),
+                        ),
+                )
+                .child(resizable_panel().child(chat)),
         )
         .into_any_element()
 }
@@ -1331,7 +1654,122 @@ pub(crate) fn project_sidebar_body(
         )),
     );
 
-    body.child(list).into_any_element()
+    body.child(list)
+        .child(team_roster_section(app, window, cx))
+        .into_any_element()
+}
+
+/// 对话列表底部的「团队 · N 位员工」：当前项目员工名单一人一行，点一下就是和这位
+/// 员工的单聊（没有建过就新建一条，见 `App::open_direct_chat`）。名单是项目级的
+/// 数据，所以只有打开了项目才有这一节；没员工时整节不画，省下高度。
+///
+/// 钉在列表下面（不随对话记录滚动）：员工单聊入口要在任何滚动位置都看得见。
+fn team_roster_section(
+    app: &mut App,
+    window: &mut Window,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let roster: Vec<chat::TeamMember> = app.active_roster().to_vec();
+    if roster.is_empty() {
+        return div().into_any_element();
+    }
+    let path = app.active_project.clone();
+    let active_conv = app.chat.active_conversation.clone();
+    let active_member: Option<String> = active_conv
+        .as_deref()
+        .and_then(|id| app.chat.conversation(id))
+        .and_then(|conv| match &conv.kind {
+            chat::TeamChatKind::Direct { member } => Some(member.clone()),
+            _ => None,
+        });
+
+    let mut section = v_flex()
+        .w_full()
+        .flex_shrink_0()
+        .border_t_1()
+        .border_color(c(theme::LINE_SOFT))
+        .pb(px(6.))
+        .child(
+            ui::h_flex()
+                .w_full()
+                .px(px(14.))
+                .pt(px(8.))
+                .pb(px(4.))
+                .gap(px(5.))
+                .items_center()
+                .child(ui::icon(IconName::Users, 11., theme::INK_4))
+                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(
+                    ui::t(
+                        crate::trf!(
+                            "团队 · {} 位员工",
+                            "Team · {} members",
+                            roster.len()
+                        ),
+                        10.,
+                        theme::INK_4,
+                    ),
+                )),
+        );
+
+    for (index, member) in roster.iter().enumerate() {
+        let member_id = member.id.clone();
+        let path_for_click = path.clone();
+        let active = active_member.as_deref() == Some(member.id.as_str());
+        section = section.child(
+            ui::h_flex()
+                .id(("sidebar-team-member", index))
+                .flex_shrink_0()
+                .mx(px(6.))
+                .px(px(8.))
+                .py(px(6.))
+                .gap(px(8.))
+                .items_center()
+                .rounded(px(8.))
+                .cursor_pointer()
+                .when(active, |s| s.bg(c(theme::BRAND_50)))
+                .when(!active, |s| s.hover(|h| h.bg(c(theme::SURFACE))))
+                .child(ui::avatar(
+                    member.initial(),
+                    20.,
+                    member.hue,
+                    theme::SURFACE,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(ui::tb(
+                            member.name(),
+                            12.,
+                            if active {
+                                theme::BRAND_600
+                            } else {
+                                theme::INK
+                            },
+                            if active {
+                                ui::ui_semibold()
+                            } else {
+                                ui::ui_medium()
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(px(84.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(ui::t(member.role(), 10., theme::INK_4)),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_direct_chat(&path_for_click, &member_id, window, cx);
+                })),
+        );
+    }
+
+    section.into_any_element()
 }
 
 /// 侧栏里一个项目分组的表头：顶层项目（`nested == false`）或缩进挂在总项目
@@ -2074,8 +2512,8 @@ pub(crate) fn chat_page(
     match active_title {
         Some(title) => {
             // 未绑定项目的对话（侧栏顶部「新对话」开出来、还没选工作区）：页头不显示
-            // 项目名，改说「还没有工作区」；临时选过文件夹的，写那个文件夹的名字与
-            // 路径，并标一个「临时工作区」。
+            // 项目名；临时选过文件夹的写那个文件夹的名字与路径，没选的写这条对话自己
+            // 的临时目录（文件与命令都落在那里）。
             let unbound = chat::is_unbound_key(&app.active_project);
             let temp_workspace: Option<String> = app
                 .chat
@@ -2197,11 +2635,20 @@ pub(crate) fn chat_page(
                     if unbound {
                         match &temp_workspace {
                             Some(dir) => format!("{temp_workspace_name} · {dir}"),
-                            None => crate::ui::i18n::tr(
-                                "还没有工作区 · 这条对话不读写任何文件",
-                                "No workspace yet · this chat does not read or write files",
-                            )
-                            .to_string(),
+                            None => {
+                                // 没选工作区的对话：工作目录是它自己的临时目录。
+                                let scratch = app
+                                    .chat
+                                    .active_conversation
+                                    .as_deref()
+                                    .map(crate::core::prefs::conversation_scratch_dir)
+                                    .map(|dir| dir.display().to_string())
+                                    .unwrap_or_default();
+                                format!(
+                                    "{} · {scratch}",
+                                    crate::ui::i18n::tr("临时目录", "Scratch")
+                                )
+                            }
                         }
                     } else {
                         format!("{project_label} · {project_path}")
@@ -2242,7 +2689,6 @@ pub(crate) fn chat_page(
                 .child(avatar)
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_chat_info_panel(cx)));
             let more_open = app.chat_more_menu_open;
-            let bind_open = app.chat_bind_menu_open && unbound;
             let header = ui::h_flex()
                 .relative()
                 .h(px(46.))
@@ -2316,35 +2762,10 @@ pub(crate) fn chat_page(
                                 .child(ui::t(subtitle, 10.5, theme::INK_4)),
                         ),
                 )
-                // 未绑定项目的对话：页头一个「选择工作区」入口（最近项目 + 选择
-                // 文件夹…）。选中的文件夹有项目记录就归入那个项目，没有记录就当这条
-                // 对话的临时工作区（见 `App::choose_conversation_workspace_folder`）。
-                .when(unbound, |s| {
-                    let label = if temp_workspace.is_some() {
-                        crate::ui::i18n::tr("更换工作区", "Change workspace")
-                    } else {
-                        crate::ui::i18n::tr("选择工作区", "Choose workspace")
-                    };
-                    s.child(
-                        ui::btn_outline("chat-bind-project", label)
-                            .h(px(28.))
-                            .px(px(10.))
-                            .when(bind_open, |s| {
-                                s.bg(c(theme::BRAND_50))
-                                    .border_color(c(theme::BRAND_600))
-                                    .text_color(c(theme::BRAND_600))
-                            })
-                            .child(ui::icon(IconName::Folder, 11., theme::INK_3))
-                            .child(ui::icon(IconName::ChevronDown, 10., theme::INK_3))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.chat_bind_menu_open = !this.chat_bind_menu_open;
-                                this.chat_more_menu_open = false;
-                                this.more_menu_open = false;
-                                this.project_menu = None;
-                                this.theme_menu_open = false;
-                                cx.notify();
-                            })),
-                    )
+                // 调试模式的「选择元素」：AI 页页头的右上角（代码页的对话列不重复，
+                // 那个按钮在代码页顶栏里）。
+                .when(ai_page, |s| {
+                    s.children(select_element_slot(app, window, cx))
                 })
                 // 「搜索」文字按钮：排在「运行」左边（展开对话内查找栏时高亮）。
                 .child(
@@ -2418,8 +2839,6 @@ pub(crate) fn chat_page(
                     0
                 };
                 header.child(deferred(chat_actions_menu(git_changed, cx)))
-            } else if bind_open {
-                header.child(deferred(bind_project_menu(app, cx)))
             } else {
                 header
             };
@@ -2913,7 +3332,22 @@ fn dock_top_button(app: &App, cx: &mut Context<App>) -> AnyElement {
     )
 }
 
-/// 「选择元素」文字按钮：只在设置里开了「调试模式」时出现（顶栏与 AI 页页头都放它）。
+/// 「选择元素」在页头 / 顶栏右上角的位置（见 [`select_element_button`]）：只在设置
+/// 里开了「调试模式」时出现，否则这一格留空。
+pub(crate) fn select_element_slot(
+    app: &App,
+    window: &Window,
+    cx: &mut Context<App>,
+) -> Option<AnyElement> {
+    if !app.prefs.debug_mode {
+        return None;
+    }
+    let picking = app.app_element_picking(window, cx);
+    Some(select_element_button(picking, cx))
+}
+
+/// 「选择元素」文字按钮：只在设置里开了「调试模式」时出现，摆在页头 / 顶栏的右上角
+/// 按钮组里（AI 页页头、AI 新对话首页顶栏、代码页顶栏各一处）。
 ///
 /// 点了之后进入拾取模式（界面上鼠标扫过的控件会高亮），再点一下控件就把它的位置与
 /// 代码行发给对话；拾取期间按钮保持高亮。
@@ -2997,15 +3431,19 @@ fn top_bar(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyElem
                 ))
                 .child(div().flex_1());
             // 右上角的「启动预览」统一成「运行」：点开列出自动检测出的运行目标
-            // （Rust / Node / Java / 小程序预览），跑起来的显示运行中胶囊。
+            // （Rust / Node / Java / 应用预览），跑起来的显示运行中胶囊。
             if let Some(chip) = crate::views::run_panel::running_chip(app, cx) {
                 bar = bar.child(chip);
             }
+            bar = bar.child(crate::views::run_panel::top_button(
+                app.run_menu_open,
+                cx,
+            ));
+            // 调试模式的「选择元素」：摆在右上角这一组里（原来在输入框右下角）。
+            if let Some(slot) = select_element_slot(app, window, cx) {
+                bar = bar.child(slot);
+            }
             bar = bar
-                .child(crate::views::run_panel::top_button(
-                    app.run_menu_open,
-                    cx,
-                ))
                 // 运行旁边的「功能面板」按钮：一个按钮统一显示 / 收起右侧面板
                 // （预览 / 终端 / 文件 / Git 共用那一列）。
                 .child(dock_top_button(app, cx));
@@ -3531,18 +3969,83 @@ fn menu_item_with_badge(
         }))
 }
 
-/// 未绑定项目的对话页头「选择工作区」下拉：列出已有项目（按侧栏顺序），末尾
-/// 「选择文件夹…」与「远程开发（SSH）…」。选已有项目直接归入；选文件夹时按它
-/// 自己的情况落地 —— 有项目记录就归入那个项目，没有记录就当这条对话的临时工作区
-/// （见 `App::choose_conversation_workspace_folder`）。已经有临时工作区的对话在最上面
-/// 多一个「保存为项目」，把那个文件夹记成项目条目。
-fn bind_project_menu(app: &App, cx: &mut Context<App>) -> AnyElement {
+/// 「选择工作区」下拉里的一行项目：文件夹图标 + 项目名 + 路径 + 对话数，点一下把这
+/// 条对话归入那个项目（见 `App::bind_conversation_to_project`）。`current` 是这条对话
+/// 现在就归着的那个项目，行尾打勾标出来。行按 SURFACE 底的菜单设计（悬停
+/// SURFACE_SOFT），与 `bind_project_menu` 同一底色。
+fn bind_project_row(
+    index: usize,
+    key: &str,
+    name: &str,
+    count: usize,
+    current: bool,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let path_for_click = key.to_string();
+    ui::h_flex()
+        .id(("chat-bind-project-row", index))
+        .h(px(34.))
+        .px(px(8.))
+        .gap(px(8.))
+        .items_center()
+        .flex_shrink_0()
+        .rounded(px(7.))
+        .cursor_pointer()
+        .hover(|h| h.bg(c(theme::SURFACE_SOFT)))
+        .child(ui::icon(
+            IconName::Folder,
+            13.,
+            if current {
+                theme::BRAND_600
+            } else {
+                theme::INK_3
+            },
+        ))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(1.))
+                .child(ui::tb(name.to_string(), 12., theme::INK, ui::ui_medium()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(ui::t(key.to_string(), 10., theme::INK_4)),
+                ),
+        )
+        .when(current, |s| {
+            s.child(ui::icon(IconName::Check, 12., theme::BRAND_600))
+        })
+        .child(ui::t(
+            crate::trf!("{count} 条对话", "{count} chats", count = count),
+            10.,
+            theme::INK_4,
+        ))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.chat_bind_menu_open = false;
+            this.chat_tray = None;
+            this.bind_conversation_to_project(&path_for_click, window, cx);
+        }))
+        .into_any_element()
+}
+
+/// 输入框左下角「选择工作区」的下拉（入口见 `views::chat::workspace_chip`；菜单本身由
+/// `render_bottom` 排在输入框上方、左对齐）：列出已有项目（按侧栏顺序，当前这条对话
+/// 所属的项目打勾），末尾「选择文件夹…」与「远程开发（SSH）…」。选已有项目直接归入；
+/// 选文件夹时按它自己的情况落地 —— 有项目记录就归入那个项目，没有记录就当这条对话的
+/// 临时工作区（见 `App::choose_conversation_workspace_folder`）。已经有临时工作区的对话
+/// 在最上面多一个「保存为项目」，把那个文件夹记成项目条目。
+///
+/// 已经归入项目的对话也能开这个下拉（换工作区就是换项目）：那种对话的工作目录由项目
+/// 决定，所以不出现「选择文件夹…」「远程开发（SSH）…」两行。
+pub(crate) fn bind_project_menu(app: &App, cx: &mut Context<App>) -> AnyElement {
     let mut menu = v_flex()
         .id("chat-bind-menu")
-        .absolute()
-        .top(px(40.))
-        .right(px(96.))
         .w(px(286.))
+        .max_h(px(340.))
+        .overflow_y_scroll()
         .p(px(6.))
         .rounded(px(10.))
         .bg(c(theme::SURFACE))
@@ -3559,6 +4062,13 @@ fn bind_project_menu(app: &App, cx: &mut Context<App>) -> AnyElement {
             11.,
             theme::INK_4,
         )));
+    let active_id = app.chat.active_conversation.as_deref();
+    // 这条对话还是没归入项目的（未绑定桶里）：只有这种对话才给「选择文件夹…」与
+    // 「远程开发（SSH）…」—— 归入项目之后工作目录由项目决定。
+    let active_unbound = active_id.is_some_and(|id| app.chat.conversation_is_unbound(id));
+    // 这条对话已经归入的项目（未归入项目时是未绑定桶的 key，不在下面的项目列表里）：
+    // 在下拉里打勾标出当前工作区。
+    let current_key: Option<String> = active_id.and_then(|id| app.chat.find_conversation_project(id));
     // 这条对话有临时工作区（挑了一个没有项目记录的文件夹）：给一个「保存为项目」，
     // 把那个文件夹记成项目条目、对话归入其中（见
     // `App::save_conversation_workspace_as_project`）。
@@ -3638,47 +4148,14 @@ fn bind_project_menu(app: &App, cx: &mut Context<App>) -> AnyElement {
         )));
     }
     for (index, (key, name, count)) in projects.into_iter().enumerate() {
-        let path_for_click = key.clone();
-        menu = menu.child(
-            ui::h_flex()
-                .id(("chat-bind-project-row", index))
-                .h(px(34.))
-                .px(px(8.))
-                .gap(px(8.))
-                .items_center()
-                .flex_shrink_0()
-                .rounded(px(7.))
-                .cursor_pointer()
-                .hover(|h| h.bg(c(theme::SURFACE_SOFT)))
-                .child(ui::icon(IconName::Folder, 13., theme::INK_3))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(1.))
-                        .child(ui::tb(
-                            name,
-                            12.,
-                            theme::INK,
-                            ui::ui_medium(),
-                        ))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(ui::t(key, 10., theme::INK_4)),
-                        ),
-                )
-                .child(ui::t(crate::trf!("{count} 条对话", "{count} chats", count = count), 10., theme::INK_4))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.chat_bind_menu_open = false;
-                    this.bind_conversation_to_project(&path_for_click, window, cx);
-                })),
-        );
+        let current = current_key.as_deref() == Some(key.as_str());
+        menu = menu.child(bind_project_row(index, &key, &name, count, current, cx));
     }
-    menu.child(ui::hline(theme::LINE_SOFT))
-        .child(
+    let menu = menu.child(ui::hline(theme::LINE_SOFT));
+    // 「选择文件夹…」与「远程开发（SSH）…」只给还没归入项目的对话：已经归入项目的
+    // 对话，工作目录由项目决定（换工作区就是换项目，从上面那列项目里挑）。
+    let menu = if active_unbound {
+        menu.child(
             ui::h_flex()
                 .id("chat-bind-open-folder")
                 .h(px(36.))
@@ -3763,6 +4240,14 @@ fn bind_project_menu(app: &App, cx: &mut Context<App>) -> AnyElement {
                     this.choose_conversation_workspace_remote_dialog(window, cx);
                 })),
         )
+    } else {
+        menu
+    };
+    // 整行的容器：让菜单贴在输入框左边（在 v_flex 里固定宽度会横向拉伸居中）。
+    ui::h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .child(menu)
         .into_any_element()
 }
 
@@ -4288,7 +4773,7 @@ fn project_menu_archived_row(conv: &ConvSnapshot, now: u64, cx: &mut Context<App
                 .child(conv.title.clone()),
         )
         .when(conv.responding || conv.unread, |s| {
-            s.child(conv_status_indicator(conv.responding, conv.unread))
+            s.child(conv_status_indicator(conv.responding, conv.unread, cx))
         })
         .child(ui::t(time, 10., theme::INK_4))
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -4432,6 +4917,7 @@ pub fn render_quit_confirm_modal(app: &mut App, cx: &mut Context<App>) -> AnyEle
                 .gap(px(8.))
                 .items_center()
                 .child(ui::spinning_icon(
+                    cx,
                     IconName::LoaderCircle,
                     12.,
                     theme::AMBER_INK,
@@ -4980,4 +5466,22 @@ fn more_menu(app: &mut App, _window: &mut Window, cx: &mut Context<App>) -> AnyE
             }),
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{chat_list_max_width, CHAT_LIST_MAX_W, CHAT_LIST_MIN_W};
+
+    #[test]
+    fn chat_list_max_leaves_the_chat_column_its_minimum() {
+        // 面板最窄时（对话栏正好在下限 260）列表保得住自己的默认宽度 216，但撑不宽。
+        assert_eq!(chat_list_max_width(216. + 260.), 216.);
+        // 面板够宽时上限就是列表栏自己的上限。
+        assert_eq!(chat_list_max_width(1000.), CHAT_LIST_MAX_W);
+        // 中间地带：列表栏拖到顶，对话栏刚好剩下最小宽度。
+        let total = 560.;
+        assert_eq!(chat_list_max_width(total) + 260., total);
+        // 面板比两栏下限还窄时，上限不塌到列表栏自己的下限以下。
+        assert_eq!(chat_list_max_width(300.), CHAT_LIST_MIN_W);
+    }
 }

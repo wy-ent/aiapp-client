@@ -5,6 +5,8 @@
 //! `crate::app::*` 使用。
 //!
 //! 各子模块：
+//! * `apps`：应用与插件：装 / 卸 / 启用 / 禁用 / 升级 / 改打开位置与列表刷新
+//! * `attachments`：对话附件：拖进来 / 选进来的图片与文件挂到输入框，文件夹当工作区
 //! * `capture`：项目能力沉淀：快照、落盘记账、撤销与项目详情页的「能力」tab 动作
 //! * `chat`：会话与消息输入：列表、草稿、搜索、删除
 //! * `confirm`：待批准写操作与需求确认
@@ -16,6 +18,7 @@
 //! * `lsp`：语言服务（LSP）：起停、文档同步、诊断上屏与一键安装
 //! * `menu`：菜单栏（文件 / 编辑 / 视图 / 窗口 / 帮助）与菜单动作
 //! * `models`：模型配置与凭据
+//! * `onboarding`：初始引导：职业问卷与按职业挑的快捷内容
 //! * `preview`：预览服务与内置浏览器面板
 //! * `project`：项目详情页与项目级动作
 //! * `prompt`：模型请求上下文与消息拼装
@@ -27,9 +30,12 @@
 //! * `team`：团队协作与群聊
 //! * `team_login`：团队登录模式：组织服务连通检测、登录 / 退出与账号授权状态
 //! * `turn`：模型回合生命周期：启动、进度、收尾、自动重试
+//! * `update`：版本与更新：检查更新、下载安装包与下载源 / 通道开关
 //! * `workspace`：工作区、文件树、标签页、终端与打开目录弹窗
 
 mod agents;
+mod apps;
+mod attachments;
 mod capture;
 mod chat;
 mod confirm;
@@ -41,6 +47,7 @@ mod items;
 mod lsp;
 mod menu;
 mod models;
+mod onboarding;
 mod preview;
 mod project;
 mod prompt;
@@ -52,12 +59,15 @@ mod state;
 mod team;
 mod team_login;
 mod turn;
+mod update;
 mod workspace;
 #[cfg(test)]
 mod tests;
 
 // 出口保持不变：`crate::app::*` 仍能看到状态类型与全部自由函数。
 pub(crate) use self::agents::*;
+pub(crate) use self::apps::*;
+pub(crate) use self::attachments::*;
 pub(crate) use self::capture::*;
 pub(crate) use self::chat::*;
 pub(crate) use self::confirm::*;
@@ -69,6 +79,7 @@ pub(crate) use self::items::*;
 pub(crate) use self::lsp::*;
 pub(crate) use self::menu::*;
 pub(crate) use self::models::*;
+pub(crate) use self::onboarding::*;
 pub(crate) use self::preview::*;
 pub(crate) use self::project::*;
 pub(crate) use self::prompt::*;
@@ -80,4 +91,5 @@ pub(crate) use self::state::*;
 pub(crate) use self::team::*;
 pub(crate) use self::team_login::*;
 pub(crate) use self::turn::*;
+pub(crate) use self::update::*;
 pub(crate) use self::workspace::*;

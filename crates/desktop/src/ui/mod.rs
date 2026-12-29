@@ -10,6 +10,7 @@
 //! * [`file_icon`]：文件名 → 文件树里的图标与类型色
 //! * [`split`]：可拖动分栏的宽度读取与保存
 
+pub mod app_icon;
 pub mod file_icon;
 pub mod highlight;
 pub mod i18n;
@@ -121,16 +122,69 @@ pub fn spin_turns(now_ms: u64) -> f32 {
     (now_ms % SPIN_PERIOD_MS) as f32 / SPIN_PERIOD_MS as f32
 }
 
-/// An icon that turns clockwise, one full turn per [`SPIN_PERIOD_MS`].
+/// 转圈图标两帧之间的间隔：约 60fps。一圈 [`SPIN_PERIOD_MS`]，一帧转 6°。
+pub const SPIN_FRAME_MS: u64 = 16;
+
+/// 一个自己会转的转圈图标。
 ///
-/// The angle is read from the wall clock, so the icon advances every time the
-/// window repaints, and `App::ensure_spin_ticker` keeps repaints coming while a
-/// spinner is on screen. A `with_animation` element was tried first: it asks
-/// for an animation frame, but the icon stayed frozen in the running app.
+/// 它自成一个视图实体，只在「自己」这一小块上重绘换角度：整棵界面（对话列表、
+/// 长对话、卡片）不跟着重画。之前是 App 每 100ms `cx.notify()` 一次整窗口重绘，
+/// 一圈只有 10 帧，再叠上重绘本身的耗时变成十几帧跳一下，看着就是卡顿。
+///
+/// 重绘循环跟着实体走：图标不再画在界面上、实体被丢掉之后 `this.update` 会失败，
+/// 循环自然退出，没有常驻定时器。
+pub struct Spinner {
+    name: IconName,
+    size: f32,
+    hex: u32,
+    ticking: bool,
+}
+
+impl Spinner {
+    /// 起重绘循环（只起一次）。
+    fn ensure_tick(&mut self, cx: &mut Context<Self>) {
+        if self.ticking {
+            return;
+        }
+        self.ticking = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(SPIN_FRAME_MS))
+                .await;
+            // 角度取自时钟，掉帧时也是按真实时间追上去，不会越转越慢。
+            let alive = this.update(cx, |_, cx| cx.notify()).is_ok();
+            if !alive {
+                break;
+            }
+        })
+        .detach();
+    }
+}
+
+impl Render for Spinner {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_tick(cx);
+        let turns = spin_turns(crate::chat::now_ms());
+        icon(self.name, self.size, self.hex)
+            .transform(Transformation::rotate(percentage(turns)))
+    }
+}
+
+/// 转圈图标：顺时针转，一圈 [`SPIN_PERIOD_MS`]。调用方只需传进渲染用的 `cx`，
+/// 怎么转由图标自己管（见 [`Spinner`]）。
 #[track_caller]
-pub fn spinning_icon(name: IconName, size: f32, hex: u32) -> impl IntoElement {
-    let turns = spin_turns(crate::chat::now_ms());
-    icon(name, size, hex).transform(Transformation::rotate(percentage(turns)))
+pub fn spinning_icon<T: 'static>(
+    cx: &mut Context<T>,
+    name: IconName,
+    size: f32,
+    hex: u32,
+) -> Entity<Spinner> {
+    cx.new(|_| Spinner {
+        name,
+        size,
+        hex,
+        ticking: false,
+    })
 }
 
 /// Rounded status pill.
@@ -408,7 +462,8 @@ mod tests {
     // No `use super::*` here: the parent glob-imports `gpui_kit::*`, whose
     // `test` macro would shadow the built-in `#[test]` attribute.
     use super::{
-        SPIN_PERIOD_MS, chat_font_size, chat_text_size, set_chat_font_size, spin_turns,
+        SPIN_FRAME_MS, SPIN_PERIOD_MS, chat_font_size, chat_text_size, set_chat_font_size,
+        spin_turns,
     };
     use crate::core::prefs::{CHAT_FONT_SIZE_DEFAULT, CHAT_FONT_SIZE_MAX, CHAT_FONT_SIZE_MIN};
 
@@ -434,6 +489,12 @@ mod tests {
         assert_eq!(chat_font_size(), CHAT_FONT_SIZE_DEFAULT);
         // 用例之间共享同一份进程级状态，用完放回默认值。
         set_chat_font_size(CHAT_FONT_SIZE_DEFAULT);
+    }
+
+    #[test]
+    fn a_turn_takes_enough_frames_to_look_smooth() {
+        // 一圈至少 50 帧（20ms 一帧以内）：帧数太少时一圈只有几格角度，看着就是卡顿。
+        assert!(SPIN_PERIOD_MS / SPIN_FRAME_MS >= 50);
     }
 
     #[test]

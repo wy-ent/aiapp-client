@@ -2,13 +2,17 @@ name: desktop
 
 # 桌面客户端（crates/desktop，GPUI 原生外壳）在 macOS + Windows + Linux 上的自动编译。
 #
-#   - 推正式版本标签（v0.1.0 / 1.2.3，不带后缀）：编译 + 打包，并自动创建 GitHub
-#     Release 附上各平台的 zip
+#   - 推正式版本标签（v0.1.0 / 1.2.3，不带后缀）：编译，并自动创建 GitHub Release，
+#     各平台产物直接作为 Release 附件（不套 zip）
 #   - 推预发布标签（-alpha / -beta / -rc）：同样发布，但标记成 Pre-release，
 #     不占「Latest」
-#   - 推开发标签（带 -dev，如 v0.1.0-dev / v0.1.0-dev.3）：只编译 + 打包，
-#     产物留在 Actions 的 artifact 里，不创建 Release（dev 阶段还没有到对外发布）
-#   - pull_request / 手动触发：只编译 + 打包，产物存在 Actions 的 artifact 里
+#   - 推开发标签（带 -dev，如 v0.1.0-dev / v0.1.0-dev.3）：同样建 Release 并挂附件，
+#     标记成 Pre-release（不占「Latest」），别人能直接下，也看得出是调试版
+#   - pull_request / 手动触发：只编译，产物存在 Actions 的 artifact 里
+#
+# 产物形态（都不打 zip）：macOS 是含 aiapp.app 的 dmg（.app 是目录，当不了 Release
+# 附件），Windows 是 aiapp-windows-x64.exe，Linux 是 aiapp-linux-x64 二进制 +
+# aiapp.desktop + aiapp.png。
 #
 # 注意：标签必须打在已经包含本文件的提交上（即 ce2f192 之后的提交）。打在更早的
 # 提交上，那个提交里根本没有 .github/workflows，GitHub 找不到工作流就不会跑。
@@ -81,8 +85,12 @@ jobs:
       # --locked：crates/desktop/Cargo.lock 在版本库里，依赖版本与本机逐一对得上；
       # 不加的话 CI 会去 crates.io 解析出今天最新的兼容版本，本机能编、CI 编不过是
       # 家常便饭，出问题也无从对照。
+      # AIAPP_VERSION：把这次编出来的标签名（v0.1.0 / v0.1.0-dev）写进二进制，
+      # 客户端的「版本与更新」用它和发行版比新旧。非标签构建留空 → 回落到 Cargo.toml 的版本。
       - name: 构建 release
         working-directory: crates/desktop
+        env:
+          AIAPP_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
         run: cargo build --release --locked
 
       - name: 组装 aiapp.app
@@ -134,18 +142,23 @@ jobs:
           xcrun stapler staple "$APP"
           xcrun stapler validate "$APP"
 
-      - name: 打包 zip
+      # 不套 zip：.app 是目录，当不了 Release 附件，所以用磁盘映像（.dmg）承载它。
+      # 映像里放 .app + 一个指向 /Applications 的软链接，用户挂载后直接拖过去即可。
+      - name: 生成 dmg
         run: |
           set -euo pipefail
-          mkdir -p dist
-          ditto -c -k --keepParent \
-            crates/desktop/target/release/aiapp.app \
-            "dist/${{ matrix.artifact }}.zip"
+          STAGE="$RUNNER_TEMP/dmg"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE" dist
+          cp -R crates/desktop/target/release/aiapp.app "$STAGE/aiapp.app"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname aiapp -srcfolder "$STAGE" -ov -format UDZO \
+            "dist/${{ matrix.artifact }}.dmg"
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}.zip
+          path: dist/${{ matrix.artifact }}.dmg
           if-no-files-found: error
 
   windows:
@@ -170,22 +183,26 @@ jobs:
           save-if: "${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/') }}"
 
       # --locked：锁文件在版本库里，Windows 与 macOS 解析出同一批依赖版本。
+      # AIAPP_VERSION：把这次编出来的标签名（v0.1.0 / v0.1.0-dev）写进二进制，
+      # 客户端的「版本与更新」用它和发行版比新旧。非标签构建留空 → 回落到 Cargo.toml 的版本。
       - name: 构建 release
         working-directory: crates/desktop
+        env:
+          AIAPP_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
         run: cargo build --release --locked
 
-      - name: 打包 zip
+      # 不套 zip：直接把编好的 exe 当产物，文件名带平台后缀，Release 里一眼能认出。
+      - name: 准备产物
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist/aiapp-windows-x64 | Out-Null
-          Copy-Item crates/desktop/target/release/aiapp-desktop.exe dist/aiapp-windows-x64/
-          Compress-Archive -Path dist/aiapp-windows-x64/* `
-            -DestinationPath dist/aiapp-windows-x64.zip -Force
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item crates/desktop/target/release/aiapp-desktop.exe `
+            dist/aiapp-windows-x64.exe
 
       - uses: actions/upload-artifact@v4
         with:
           name: aiapp-windows-x64
-          path: dist/aiapp-windows-x64.zip
+          path: dist/aiapp-windows-x64.exe
           if-no-files-found: error
 
   linux:
@@ -233,44 +250,52 @@ jobs:
           save-if: "${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/') }}"
 
       # --locked：锁文件在版本库里，三个平台解析出同一批依赖版本。
+      # AIAPP_VERSION：把这次编出来的标签名（v0.1.0 / v0.1.0-dev）写进二进制，
+      # 客户端的「版本与更新」用它和发行版比新旧。非标签构建留空 → 回落到 Cargo.toml 的版本。
       - name: 构建 release
         working-directory: crates/desktop
+        env:
+          AIAPP_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
         run: cargo build --release --locked
 
-      # 包里放二进制 + 桌面入口 + 图标：解压后 `./aiapp-desktop` 直接跑，
-      # 想进应用菜单的把 aiapp.desktop 和图标拷到 ~/.local/share 下。
-      - name: 打包 zip
+      # 不套 zip：三个文件各自当产物（二进制 + 桌面入口 + 图标）。拿到后
+      # `chmod +x aiapp-linux-x64 && ./aiapp-linux-x64` 直接跑；想进应用菜单的把
+      # aiapp-linux-x64 放进 PATH（~/.local/bin 之类），再把 aiapp.desktop 和
+      # aiapp.png 拷到 ~/.local/share/applications 与 ~/.local/share/icons 下。
+      - name: 准备产物
         run: |
           set -euo pipefail
-          mkdir -p dist/aiapp-linux-x64
-          cp crates/desktop/target/release/aiapp-desktop dist/aiapp-linux-x64/
-          cp crates/desktop/assets/icon.png dist/aiapp-linux-x64/aiapp.png
-          cat > dist/aiapp-linux-x64/aiapp.desktop <<'EOF'
+          mkdir -p dist
+          cp crates/desktop/target/release/aiapp-desktop dist/aiapp-linux-x64
+          cp crates/desktop/assets/icon.png dist/aiapp.png
+          cat > dist/aiapp.desktop <<'EOF'
           [Desktop Entry]
           Type=Application
           Name=aiapp
           Comment=aiapp AI 智能中心
-          Exec=aiapp-desktop
+          Exec=aiapp-linux-x64
           Icon=aiapp
           Terminal=false
           Categories=Development;
           EOF
-          (cd dist && zip -r aiapp-linux-x64.zip aiapp-linux-x64)
 
       - uses: actions/upload-artifact@v4
         with:
           name: aiapp-linux-x64
-          path: dist/aiapp-linux-x64.zip
+          path: |
+            dist/aiapp-linux-x64
+            dist/aiapp.desktop
+            dist/aiapp.png
           if-no-files-found: error
 
   release:
-    # 只对「非 dev」的标签建 Release：带 -dev 的标签表示开发中的调试版本，编译好的
-    # zip 留在 Actions 的 artifact 里自己下，不进 Releases 页面，免得外人以为能装。
+    # 每个标签都建 Release（带 -dev 的也建，只是标成 Pre-release，见下面的
+    # prerelease）。附件就是各平台编好的产物本身，不再套一层 zip。
     #
     # 三个平台里有一个失败也照样发：`!cancelled()` 让本 job 不被 needs 的失败拦住，
     # 已编好的平台产物先挂上去（少一个平台总比 Releases 空着好）；全部失败时下面
     # 下载不到任何产物会自然报错。
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-dev') }}
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') }}
     needs: [macos, windows, linux]
     runs-on: ubuntu-latest
     permissions:
@@ -284,8 +309,7 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.zip
+          files: dist/*
           generate_release_notes: true
-          # -alpha / -beta / -rc 这类标签标记成预发布，不占「Latest」。
-          # （带 -dev 的标签在上面就被拦掉了，走不到这里。）
+          # 带后缀的标签（-dev / -alpha / -beta / -rc）一律标成预发布，不占「Latest」。
           prerelease: ${{ contains(github.ref_name, '-') }}

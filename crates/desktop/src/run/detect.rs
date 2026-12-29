@@ -236,7 +236,7 @@ pub(crate) fn detect_targets(root: &Path, node_pm: NodePackageManager) -> Detect
     } else {
         detect.walk(root, 0, MAX_DEPTH);
     }
-    // 工作区根有小程序（`index.html` / `aiapp.json`）时，最后追加一条「预览小应用」。
+    // 工作区根有应用（`index.html` / `aiapp.json`）时，最后追加一条「预览小应用」。
     detect.push_mini_app();
     detect.finish()
 }
@@ -391,7 +391,7 @@ impl Detect<'_> {
         }
     }
 
-    /// 「预览小应用」：不是进程，动作是打开内置浏览器的小程序页（原「启动预览」）。
+    /// 「预览小应用」：不是进程，动作是打开内置浏览器的应用页（原「启动预览」）。
     fn push_mini_app(&mut self) {
         let source = self.source.as_ref();
         let has_mini_app = source.path_exists("index.html")
@@ -897,10 +897,10 @@ mod tests {
             .targets
             .iter()
             .find(|t| t.kind == RunTargetKind::MiniApp)
-            .expect("小程序预览目标");
+            .expect("应用预览目标");
         assert!(mini.command.is_empty());
         assert_eq!(mini.rel_dir, "");
-        // 小程序目标排在最后。
+        // 应用目标排在最后。
         assert_eq!(outcome.targets.last().map(|t| t.kind), Some(RunTargetKind::MiniApp));
 
         let _ = fs::remove_dir_all(&root);

@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -20,8 +20,8 @@ use super::chat::{append_rounds, apply_turn_to_message, last_user_text};
 use super::confirm::confirmation_highlights;
 use super::models::is_model_error_text;
 use super::prompt::{
-    build_agent_messages_excluding_with_agent, build_agent_messages_with_agent, group_transcript,
-    reply_language_is_chinese,
+    build_agent_messages_excluding_with_agent_vision, build_agent_messages_with_agent_vision,
+    group_transcript, reply_language_is_chinese,
 };
 use super::state::{
     AiMessage, App, ChatMode, PendingQuestion, PendingWrites, PermissionMode,
@@ -79,11 +79,6 @@ pub(crate) fn retry_delay_secs(attempt: u32, error: &str) -> u32 {
     }
     delay
 }
-
-/// Interval between the repaints that turn a spinner while one is on screen.
-/// A spinner turns once per second (`ui::SPIN_PERIOD_MS`), so this is 10
-/// frames per turn: smooth enough and far cheaper than a 60 fps tick.
-pub(crate) const SPIN_TICK_MS: u64 = 100;
 
 /// A failed model turn waiting for an automatic countdown or a manual retry.
 #[derive(Clone, Debug)]
@@ -163,6 +158,21 @@ impl LiveOutput {
         self.current_content.trim().to_string()
     }
 
+    /// 这一轮已经流出多少 token（按文本估算）：已收尾轮次的思考 + 正文，加上正在
+    /// 流出的这一轮的思考 + 正文。输出速度（见 [`chat::OutputSpeed`]）拿它当计数。
+    pub(crate) fn streamed_tokens(&self) -> u64 {
+        let finished: u64 = self
+            .rounds
+            .iter()
+            .map(|round| {
+                chat::estimate_tokens(&round.reasoning) + chat::estimate_tokens(&round.content)
+            })
+            .sum();
+        finished
+            + chat::estimate_tokens(&self.current_reasoning)
+            + chat::estimate_tokens(&self.current_content)
+    }
+
     /// Every tool trace recorded so far (used when the turn is stopped).
     pub(crate) fn all_traces(&self) -> Vec<ToolTrace> {
         let mut traces: Vec<ToolTrace> = self
@@ -192,6 +202,9 @@ pub(crate) struct LiveView {
     /// 现在这一轮是谁在说话（员工 id）：状态行的头像据此换成那位员工。普通对话与
     /// 还没声明发言人的时候是 `None`。
     pub speaker_id: Option<String>,
+    /// 当前输出速度（token/s），模型停下来（思考完了在跑工具）就是 `None`：
+    /// 输入框下方那行「输出 200 token/s」按它显示。
+    pub speed_tps: Option<f32>,
 }
 
 /// Take ownership of the live output behind a shared snapshot, cloning only
@@ -210,8 +223,6 @@ pub(crate) struct LiveSnapshot {
     pub(super) context: Option<chat::ContextFootprint>,
     /// 当前发言人（员工 id），状态行的头像跟着它。
     pub(super) speaker_id: Option<String>,
-    /// 这一轮新出的设计稿预览页（相对产物目录的路径）：有值就自动打开预览。
-    pub(super) draft: Option<String>,
 }
 
 pub(crate) fn snapshot_live(turn: &LiveTurn) -> LiveSnapshot {
@@ -222,7 +233,6 @@ pub(crate) fn snapshot_live(turn: &LiveTurn) -> LiveSnapshot {
         mode: turn.mode,
         context: turn.context,
         speaker_id: turn.speaker_id.clone(),
-        draft: turn.draft.clone(),
     }
 }
 
@@ -267,11 +277,9 @@ pub(crate) struct LiveTurn {
     /// Latest context report of the agent loop: the request it sent and the
     /// complete request that was cut down from it.
     pub(super) context: Option<chat::ContextFootprint>,
-    /// Provider prompt tokens of the last main request, paired with the sent /
-    /// complete estimates of that same round — the anchor of the occupancy.
-    pub(super) paired_prompt: u64,
-    pub(super) paired_sent: u64,
-    pub(super) paired_full: u64,
+    /// 与 `last_usage` 同一次请求的本地估算（见
+    /// `chat::ConversationStats::last_prompt_estimate`）。
+    pub(super) last_sent_estimate: u64,
     /// Tokens of earlier history that compaction left out of this turn's
     /// requests.
     pub(super) compacted_tokens: u64,
@@ -280,10 +288,6 @@ pub(crate) struct LiveTurn {
     pub(super) summarized: usize,
     /// Messages that were dropped without a summary (the summary call failed).
     pub(super) dropped: usize,
-    /// 设计稿固定规则：这一轮最新写出（或更新过）的设计稿预览页（相对产物目录的
-    /// 路径）。UI 每帧看到它就自动打开预览，于是稿子在需求确认弹窗之前就已经在
-    /// 用户眼前了。
-    pub(super) draft: Option<String>,
 }
 
 /// Provider usage and context info of one finished turn, handed to
@@ -294,9 +298,7 @@ pub(crate) struct TurnStats {
     pub(super) last_usage: crate::model::api::Usage,
     pub(super) model_calls: u64,
     pub(super) context: Option<chat::ContextFootprint>,
-    pub(super) paired_prompt: u64,
-    pub(super) paired_sent: u64,
-    pub(super) paired_full: u64,
+    pub(super) last_sent_estimate: u64,
     pub(super) summarized: usize,
     pub(super) dropped: usize,
 }
@@ -443,9 +445,7 @@ pub(crate) fn apply_live_progress(turn: &mut LiveTurn, event: &crate::agent::Pro
                 turn.last_usage = usage.clone();
                 if usage.prompt_tokens > 0 {
                     if let Some(footprint) = turn.context {
-                        turn.paired_prompt = usage.prompt_tokens;
-                        turn.paired_sent = footprint.sent.total;
-                        turn.paired_full = footprint.full.total;
+                        turn.last_sent_estimate = footprint.sent.total;
                     }
                 }
             }
@@ -497,10 +497,9 @@ pub(crate) fn apply_live_progress(turn: &mut LiveTurn, event: &crate::agent::Pro
             turn.dropped = turn.dropped.saturating_add(*dropped);
             turn.compacted_tokens = turn.compacted_tokens.max(*removed_tokens);
         }
-        crate::agent::Progress::DraftPublished { name } => {
-            // 设计稿固定规则：这一轮刚出完设计稿，UI 下一帧就把预览打开给用户看。
-            turn.draft = Some(name.clone());
-        }
+        // 设计稿固定规则：稿子落在对话里，用户点开才显示 —— 这里不动活状态，
+        // 只由状态行报一句「已生成设计稿 …」。
+        crate::agent::Progress::DraftPublished { .. } => {}
     }
     let status = progress_text(event, turn.speaker.as_deref());
     if !status.is_empty() {
@@ -636,8 +635,8 @@ pub(crate) fn progress_text(
         crate::agent::Progress::DraftPublished { name } => with_speaker(
             speaker,
             crate::trf!(
-                "已生成设计稿 {name}，正在为你打开预览…",
-                "Design draft {name} published, opening the preview…"
+                "已生成设计稿 {name}，在对话里点一下就打开",
+                "Design draft {name} published — click it in the chat to open"
             ),
         ),
         // Streamed fragments are collected by the agent and shown once the
@@ -1056,6 +1055,12 @@ impl App {
                 self.chat_turn_message.remove(&conversation_id);
             }
         }
+        // 这一轮由哪个智能体作答：轮开始时取一次快照，收尾时写进回复（`AiMessage::agent`）
+        // 与实时行的署名。中途在对话里换智能体只影响下一条消息，不会把正在跑的这一轮
+        // 挂到新智能体名下。
+        let turn_agent = chat::AgentStamp::of(&self.effective_agent(&conversation_id));
+        self.chat_turn_agent
+            .insert(conversation_id.clone(), turn_agent.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         self.chat_cancel
             .insert(conversation_id.clone(), cancel.clone());
@@ -1114,9 +1119,7 @@ impl App {
                             last_usage: guard.last_usage.clone(),
                             model_calls: guard.model_calls,
                             context: guard.context,
-                            paired_prompt: guard.paired_prompt,
-                            paired_sent: guard.paired_sent,
-                            paired_full: guard.paired_full,
+                            last_sent_estimate: guard.last_sent_estimate,
                             summarized: guard.summarized,
                             dropped: guard.dropped,
                         },
@@ -1141,10 +1144,13 @@ impl App {
             // and repaints nothing.
             let mut last_revision = u64::MAX;
             let mut pending = false;
-            // 这一轮已经自动打开过的设计稿预览页：同一张只打开一次，换了新的
-            // 一版（v2）才再打开。
-            let mut draft_opened: Option<String> = None;
-            let draft_target = target.clone();
+            // 输出速度（token/s）：每帧把「这一轮已经流出的 token」喂进滑动窗口，
+            // 界面手上那一份记在 `shown_speed`，没变就不重画。显示的数字按
+            // `SpeedTicker` 每秒才换一次（33ms 一帧地换数字只会抖得看不清）。
+            let mut meter = chat::OutputSpeed::default();
+            let mut ticker = chat::SpeedTicker::default();
+            let started = Instant::now();
+            let mut shown_speed: Option<f32> = None;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(crate::chat::live::REVEAL_TICK_MS))
@@ -1160,21 +1166,54 @@ impl App {
                     }
                     _ => None,
                 };
+                let now_secs = started.elapsed().as_secs_f64();
                 let live = match fresh {
-                    Some(live) => live,
+                    Some(live) => {
+                        meter.record(now_secs, live.output.streamed_tokens());
+                        Some(live)
+                    }
                     None => {
                         if pending {
                             // Still revealing text that already arrived: re-read
                             // it (bounded by MAX_FLUSH_FRAMES once the turn ends).
                             match live_slot.lock() {
-                                Ok(guard) => snapshot_live(&guard),
+                                Ok(guard) => Some(snapshot_live(&guard)),
                                 Err(_) => break,
                             }
                         } else if is_done {
                             break;
                         } else {
-                            continue;
+                            None
                         }
+                    }
+                };
+                // 停下来（模型想完了在跑工具）速度就没了：记下这一帧该显示的数字。
+                // 节拍没到就沿用上一次的数字：界面上的速度每秒变一次。
+                let speed_tps = if ticker.due(now_secs) {
+                    meter.speed(now_secs)
+                } else {
+                    shown_speed
+                };
+                let live = match live {
+                    Some(live) => live,
+                    None => {
+                        // 没有新的过程要画，但速度可能刚淡出：只把数字收起来。
+                        if shown_speed != speed_tps {
+                            shown_speed = speed_tps;
+                            let cid = conversation_id.clone();
+                            let _ = this.update_in(cx, move |this, _window, cx| {
+                                if this.chat_turn.get(&cid).copied() != Some(turn) {
+                                    return;
+                                }
+                                if let Some(view) = this.chat_live.get_mut(&cid) {
+                                    if view.speed_tps != speed_tps {
+                                        view.speed_tps = speed_tps;
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        }
+                        continue;
                     }
                 };
                 // Typewriter: only the visible prefix lengths are computed here,
@@ -1183,17 +1222,11 @@ impl App {
                     reveal.frame(&live.output);
                 pending = still_pending;
                 let context = live.context;
-                // 设计稿固定规则：这一轮刚写出（或更新过）设计稿预览页，立刻打开给
-                // 用户看 —— 不要等到整轮结束，那时模型的需求确认弹窗早就弹出来了。
-                let draft = live
-                    .draft
-                    .filter(|name| draft_opened.as_deref() != Some(name.as_str()));
                 if !live.status.is_empty()
                     || !live.output.is_empty()
                     || live.plan.is_some()
                     || live.mode.is_some()
                     || context.is_some()
-                    || draft.is_some()
                 {
                     let cid = conversation_id.clone();
                     let status = live.status;
@@ -1201,18 +1234,10 @@ impl App {
                     let switched_mode = live.mode;
                     let output = live.output;
                     let speaker_id = live.speaker_id;
-                    let draft_target = draft_target.clone();
-                    if let Some(name) = draft.as_ref() {
-                        draft_opened = Some(name.clone());
-                    }
+                    shown_speed = speed_tps;
                     let _ = this.update_in(cx, move |this, window, cx| {
                         if this.chat_turn.get(&cid).copied() != Some(turn) {
                             return;
-                        }
-                        // 设计稿固定规则：稿子一出来就打开预览，用户先看到稿子，
-                        // 之后才轮到模型弹出需求确认弹窗。
-                        if let Some(name) = draft.as_deref() {
-                            this.open_design_draft(&draft_target, name, window, cx);
                         }
                         let mut changed = false;
                         if !status.is_empty()
@@ -1274,6 +1299,7 @@ impl App {
                             content_shown,
                             reasoning_shown,
                             speaker_id,
+                            speed_tps,
                         };
                         let live_changed = match this.chat_live.get(&cid) {
                             Some(prev) => {
@@ -1281,6 +1307,7 @@ impl App {
                                     || prev.content_shown != view.content_shown
                                     || prev.reasoning_shown != view.reasoning_shown
                                     || prev.speaker_id != view.speaker_id
+                                    || prev.speed_tps != view.speed_tps
                             }
                             None => true,
                         };
@@ -1468,6 +1495,8 @@ impl App {
         self.chat_context_live.remove(conversation_id);
         self.chat_turn.remove(conversation_id);
         self.chat_turn_message.remove(conversation_id);
+        // 停下时补的这条也署这一轮作答的智能体，和正常收尾的消息一致。
+        let turn_agent = self.chat_turn_agent.remove(conversation_id);
         self.chat_retry.remove(conversation_id);
         // Keep whatever the model already streamed; only fall back to the
         // placeholder when nothing visible had arrived yet.
@@ -1479,7 +1508,7 @@ impl App {
                 } else {
                     partial
                 };
-                let mut msg = AiMessage::ai_interrupted(text);
+                let mut msg = AiMessage::ai_interrupted(text).with_agent(turn_agent);
                 msg.rounds = output.into_rounds();
                 conv.messages.push(msg);
                 conv.updated_at = chat::now_ms();
@@ -1509,57 +1538,6 @@ impl App {
         cx.notify();
     }
 
-    /// Whether a spinner is on screen: a chat turn in flight, a failed turn
-    /// waiting for its automatic retry, a remote connection being tested, or a
-    /// Git panel action / AI commit message still on its way.
-    pub(crate) fn spinner_running(&self) -> bool {
-        self.has_running_chat_turn()
-            || self.remote.testing
-            || self
-                .git
-                .repo_ui
-                .values()
-                .any(|ui| ui.busy || ui.message_pending)
-    }
-
-    /// Keep the window repainting while a spinner is on screen.
-    ///
-    /// [`crate::ui::spinning_icon`] takes its angle from the wall clock, so the
-    /// icon only turns when the window repaints. gpui's own `with_animation`
-    /// was tried first: it asks for an animation frame, yet the icon stayed
-    /// still in the running app, so the repaints are driven here instead.
-    /// Called while rendering the developer shell, which draws every spinner;
-    /// the ticker stops as soon as nothing is spinning and the next render
-    /// starts it again.
-    pub(crate) fn ensure_spin_ticker(&mut self, cx: &mut Context<Self>) {
-        if self.spin_ticking || !self.spinner_running() {
-            return;
-        }
-        self.spin_ticking = true;
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(SPIN_TICK_MS))
-                    .await;
-                let keep_going = this
-                    .update(cx, |this, cx| {
-                        if this.spinner_running() {
-                            cx.notify();
-                            true
-                        } else {
-                            this.spin_ticking = false;
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_agent_turn(
         &mut self,
@@ -1581,7 +1559,10 @@ impl App {
             if let Some(conv) = self.chat.conversation_mut(&conversation_id) {
                 conv.stats
                     .record_usage(turn_stats.model_calls, &turn_stats.usage);
-                conv.stats.record_last_request(&turn_stats.last_usage);
+                conv.stats.record_last_request(
+                    &turn_stats.last_usage,
+                    turn_stats.last_sent_estimate,
+                );
             }
         }
         // 一轮结束的簿记（检查点落盘 + 影分支提交）：放在「这一轮是否被顶掉」的
@@ -1612,6 +1593,14 @@ impl App {
         self.publish_active_chats();
         self.chat_live.remove(&conversation_id);
         self.chat_context_live.remove(&conversation_id);
+        // 远程工作区：这一轮可能出了新稿子，写在远端工作区的仓库里（`.aiapp/artifacts/…`）。
+        // 收尾时把远端产物清单重列一次 —— 对话里的产物列表与消息 chip 才跟得上。稿子常
+        // 是用 `run_command` 写的（不算 `wrote_files`），所以这里不按它判断。
+        if ws_target.is_remote()
+            && self.active_workspace_target().project_key() == ws_target.project_key()
+        {
+            self.spawn_remote_artifacts_list(cx);
+        }
         // 这一轮开始前产物目录里的 HTML 预览页快照：收尾时对比用，用完就从内存里删掉。
         let preview_before = self
             .chat_preview_slots
@@ -1622,6 +1611,8 @@ impl App {
         // the output is merged into that message instead of showing up as a
         // brand-new reply.
         let target = self.chat_turn_message.remove(&conversation_id);
+        // 这一轮作答的智能体快照：这条回复（以及失败 / 停下时补的那条）都署它的名。
+        let turn_agent = self.chat_turn_agent.remove(&conversation_id);
         // A retry attempt keeps its state while in flight; keep the attempt
         // counter across the turn so a repeated failure knows when automatic
         // retries are exhausted.
@@ -1674,14 +1665,10 @@ impl App {
                 if let Some(question) = outcome.pending_question {
                     let question_text = question.question.clone();
                     let options = question.options.clone();
-                    // 设计稿固定规则：需求确认弹窗弹出来之前，先把这一轮新出的设计稿
-                    // 打开给用户看（轮次进行中已经打开过一次就不再抢焦点），并把这张
-                    // 稿子挂到确认卡片上 —— 卡片上有「查看设计稿」的入口，用户不会
-                    // 找不到稿子在哪儿。
-                    let draft = self.fresh_design_draft(&ws_target, &preview_before);
-                    if let Some(name) = draft.as_deref() {
-                        self.open_design_draft(&ws_target, name, window, cx);
-                    }
+                    // 设计稿固定规则：这一轮新出的设计稿挂到确认卡片上 —— 卡片上有
+                    // 「查看设计稿」的入口，用户点一下才打开（不自动抢界面）。
+                    let draft =
+                        self.fresh_design_draft(&conversation_id, &ws_target, &preview_before);
                     // 确认卡片跟着两张确认走（已有回复的续问、新起一条回复），所以
                     // 先拼好再分别用，`draft` 的入口不会漏掉任何一边。
                     let confirmation = || {
@@ -1709,7 +1696,9 @@ impl App {
                                 conv.updated_at = chat::now_ms();
                             }
                             _ => {
-                                let mut msg = AiMessage::ai(outcome.text).with_speaker(speaker.clone());
+                                let mut msg = AiMessage::ai(outcome.text)
+                                    .with_speaker(speaker.clone())
+                                    .with_agent(turn_agent.clone());
                                 append_rounds(&mut msg, rounds, &outcome.reasoning);
                                 msg.set_pending_confirmation(confirmation());
                                 conv.messages.push(msg);
@@ -1877,7 +1866,9 @@ impl App {
                                 conv.updated_at = chat::now_ms();
                             }
                             _ => {
-                                let mut msg = AiMessage::ai(outcome.text).with_speaker(speaker.clone());
+                                let mut msg = AiMessage::ai(outcome.text)
+                                    .with_speaker(speaker.clone())
+                                    .with_agent(turn_agent.clone());
                                 append_rounds(&mut msg, rounds, &outcome.reasoning);
                                 msg.set_pending_confirmation(confirmation.clone());
                                 conv.messages.push(msg);
@@ -1951,7 +1942,9 @@ impl App {
                             conv.updated_at = chat::now_ms();
                         }
                         _ => {
-                            let mut msg = AiMessage::ai(outcome.text).with_speaker(speaker.clone());
+                            let mut msg = AiMessage::ai(outcome.text)
+                                .with_speaker(speaker.clone())
+                                .with_agent(turn_agent.clone());
                             append_rounds(&mut msg, rounds, &outcome.reasoning);
                             conv.messages.push(msg);
                             conv.updated_at = chat::now_ms();
@@ -1972,6 +1965,12 @@ impl App {
                 self.record_turn_context(&conversation_id, &turn_stats);
                 self.mark_chat_dirty(cx);
                 if wrote_files {
+                    // 这一轮可能刚出了新稿子：重扫当前对话的产物清单（产物目录跟着
+                    // 这条对话的工作区目标走，见 `active_artifacts_dir`），产物面板与
+                    // 正文里的产物 chip 才跟得上；不在当前对话上跑的轮次不碰它。
+                    if self.chat.active_conversation.as_deref() == Some(conversation_id.as_str()) {
+                        self.rescan_artifacts_deferred(cx);
+                    }
                     if self.ws.target() == ws_target {
                         // Refresh the explorer / Git panel **off the UI thread**
                         // and hand the per-file change summary to the reply that
@@ -1991,13 +1990,6 @@ impl App {
                             cx,
                         );
                     }
-                }
-                // 设计稿固定规则：这一轮在项目产物目录写出了新的（或更新过）HTML
-                // 预览页，就在浏览器面板里自动打开给用户看 —— 出完稿就停在这里等
-                // 用户说「实现」（agent 那一侧的守卫同时拦住了实现代码的修改）。
-                // 轮次进行中已经打开过一次的稿子不会重复打开（不抢用户的焦点）。
-                if let Some(name) = self.fresh_design_draft(&ws_target, &preview_before) {
-                    self.open_design_draft(&ws_target, &name, window, cx);
                 }
                 cx.notify();
             }
@@ -2039,7 +2031,8 @@ impl App {
                                 AiMessage::ai_interrupted(text)
                             } else {
                                 AiMessage::ai(text)
-                            };
+                            }
+                            .with_agent(turn_agent.clone());
                             append_rounds(&mut msg, rounds, "");
                             conv.messages.push(msg);
                             conv.updated_at = chat::now_ms();
@@ -2110,12 +2103,6 @@ impl App {
     /// messages the turn had to summarize away or drop to fit the model window
     /// (so the composer can warn that the context was insufficient).
     pub(crate) fn record_turn_context(&mut self, conversation_id: &str, stats: &TurnStats) {
-        // Size of the conversation text as it stands now: the growth that is
-        // added on top of the provider anchor later is measured from here.
-        let local_estimate = self
-            .estimate_conversation_context(conversation_id)
-            .map(|estimate| estimate.total)
-            .unwrap_or(0);
         let Some(conv) = self.chat.conversation_mut(conversation_id) else {
             return;
         };
@@ -2126,13 +2113,6 @@ impl App {
         }
         conv.stats.last_summarized = stats.summarized;
         conv.stats.last_dropped = stats.dropped;
-        conv.stats.record_context_anchor(
-            stats.paired_prompt,
-            stats.paired_sent,
-            stats.paired_full,
-            local_estimate,
-            conv.messages.len(),
-        );
     }
 
     /// Retry the failed model call of the active conversation right away.
@@ -2279,7 +2259,7 @@ impl App {
             let mode = conv.mode;
             // Leave the failed error message out of the history so the model
             // does not see its own error text as an assistant reply.
-            let messages = build_agent_messages_excluding_with_agent(
+            let messages = build_agent_messages_excluding_with_agent_vision(
                 conv,
                 &roster_for_prompt,
                 &root_label,
@@ -2288,6 +2268,7 @@ impl App {
                 artifacts_label.as_deref(),
                 prompt_root.as_deref(),
                 agent_for_prompt.as_ref(),
+                config.vision,
             );
             (permission, mode, messages)
         };
@@ -2398,7 +2379,7 @@ impl App {
             conv.updated_at = chat::now_ms();
             let permission = conv.permission;
             let mode = conv.mode;
-            let messages = build_agent_messages_with_agent(
+            let messages = build_agent_messages_with_agent_vision(
                 conv,
                 &roster_for_prompt,
                 &root_label,
@@ -2406,6 +2387,7 @@ impl App {
                 artifacts_label.as_deref(),
                 prompt_root.as_deref(),
                 agent_for_prompt.as_ref(),
+                config.vision,
             );
             (permission, mode, messages)
         };

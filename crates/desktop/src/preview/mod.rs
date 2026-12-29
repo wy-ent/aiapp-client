@@ -1,6 +1,10 @@
 //! On-demand preview / browser: a tiny local static HTTP server for the
 //! workspace plus the GPUI panel that hosts the WebView.
 //!
+//! 工作区的文件来自 [`WorkspaceSource`]：本地项目直接读盘，远程工作区按请求走 SSH
+//! 现取（服务仍在本机 127.0.0.1 上），所以远程项目的文件树里点一张设计稿，也一样在
+//! 预览面板里渲染，而不是退回代码页编辑器看 HTML 源码。
+//!
 //! The panel is docked inside the main window by default (the right-hand column
 //! of the developer shell): the WebView is an ordinary element of the shell's
 //! layout, so it follows the window when it is resized. The same panel can also
@@ -10,7 +14,7 @@
 //! resources.
 //!
 //! The panel doubles as a small tabbed browser:
-//! * `[小程序]` – the workspace `index.html`
+//! * `[应用]` – the workspace `index.html`
 //! * `[产物]`   – files from the per-project artifacts folder
 //! * `[文档]`   – documents inside the workspace (PDF, Excel, CSV…)
 //! * `[网页]`   – any external URL typed in the address bar
@@ -21,7 +25,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -34,6 +38,7 @@ use gpui_kit::*;
 
 use crate::ui::theme;
 use crate::ui::{self, c};
+use crate::workspace::target::RemoteTarget;
 
 /// 项目产物目录里的设计稿预览页（`*.html`）快照与「设计稿固定规则」的判断。
 pub mod drafts;
@@ -59,22 +64,32 @@ pub use window::{DetachedPreview, PreviewWindow, PreviewWindowEvent};
 ///
 /// Routes:
 /// * `/__preview/app`      – workspace `index.html` (the mini app)
+/// * `/__preview/apps/<id>/<rel>` – an installed app / plugin (`app.json` 所在目录)
 /// * `/__preview/file`     – `?path=<rel>` inside the workspace
 /// * `/__preview/artifact` – `?path=<rel>` inside the artifacts folder
 /// * anything else         – served relative to the workspace root
+///
+/// 工作区里的文件由 [`WorkspaceSource`] 决定从哪儿取：本地项目直接读盘，远程工作区
+/// 按请求走 SSH 现取。产物目录与应用界面目录始终是本机盘上的路径。
 pub struct StaticServer {
     pub port: u16,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    /// 产物目录：跟着当前对话的工作区目标走（临时对话的稿子写在它自己的产物目录
+    /// 里），换对话时要能改，所以与请求线程共享同一份路径。
+    artifacts: Arc<RwLock<PathBuf>>,
 }
 
 impl StaticServer {
-    pub fn start(root: PathBuf, artifacts: PathBuf) -> std::io::Result<Self> {
+    /// 起一个本地静态服务。`source` 决定工作区中的文件从哪儿取，见 [`WorkspaceSource`]。
+    pub fn start(source: WorkspaceSource, artifacts: PathBuf) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
+        let artifacts = Arc::new(RwLock::new(artifacts));
+        let artifacts_thread = artifacts.clone();
         let handle = std::thread::spawn(move || {
             while !stop_thread.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -82,7 +97,13 @@ impl StaticServer {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
                         let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
-                        handle_connection(&mut stream, &root, &artifacts);
+                        // 一次请求读一次产物目录：换对话后下一次请求就落到新目录，
+                        // 已开着标签页的地址不变。
+                        let dir = artifacts_thread
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone();
+                        handle_connection(&mut stream, &source, &dir);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(12));
@@ -95,7 +116,16 @@ impl StaticServer {
             port,
             stop,
             handle: Some(handle),
+            artifacts,
         })
+    }
+
+    /// 换产物目录（换对话 / 换工作区）：`/__preview/artifact` 之后从新目录端文件。
+    pub fn set_artifacts(&self, dir: PathBuf) {
+        *self
+            .artifacts
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = dir;
     }
 
     /// Base URL, e.g. `http://127.0.0.1:54321`.
@@ -117,7 +147,89 @@ impl Drop for StaticServer {
     }
 }
 
-fn handle_connection(stream: &mut TcpStream, root: &Path, artifacts: &Path) {
+/// 预览服务的工作区来源：本地项目直接读盘，远程工作区按请求走 SSH 现取。
+///
+/// 远程工作区没有本地目录可读，但预览服务照样起在本机 127.0.0.1 上：只有「工作区
+/// 里的文件」这一部分来自远程主机（`cat` 取回内容），产物目录与应用界面目录仍是
+/// 本机盘上的路径。于是文件树里点一张远程设计稿，和在本地一样在预览面板里打开。
+#[derive(Clone, Debug)]
+pub enum WorkspaceSource {
+    Local(PathBuf),
+    Remote(RemoteTarget),
+}
+
+/// 一个预览请求落在哪儿：工作区（跟着 [`WorkspaceSource`] 走），还是本机盘上的
+/// 某个目录（产物目录 / 应用界面目录）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Base {
+    Workspace,
+    Local(PathBuf),
+}
+
+/// 一个预览请求落到哪个目录、哪个相对路径：`Err` 是状态码 + 一句说明。
+///
+/// 应用 / 插件的界面走 `/__preview/apps/<id>/<rel>`：目录取自注册表（项目级优先，
+/// 其次用户级），所以装在 `~/.aiapp/apps/` 里、不在工作区内的应用也能被预览服务
+/// 端上来。路径是「目录 + 相对路径」而不是查询参数，页面里的相对引用（`./main.js`）
+/// 才会跟着落在同一个应用目录下。
+fn resolve_target(
+    source: &WorkspaceSource,
+    artifacts: &Path,
+    decoded: &str,
+    query: &str,
+) -> Result<(Base, String), (u16, &'static str)> {
+    match decoded {
+        "/__preview/app" => Ok((Base::Workspace, "index.html".to_string())),
+        "/__preview/file" => match query_param(query, "path") {
+            Some(p) if !p.trim().is_empty() => Ok((Base::Workspace, p)),
+            _ => Err((400, "Missing path")),
+        },
+        "/__preview/artifact" => match query_param(query, "path") {
+            Some(p) if !p.trim().is_empty() => Ok((Base::Local(artifacts.to_path_buf()), p)),
+            _ => Err((400, "Missing path")),
+        },
+        _ => {
+            if let Some(rest) = decoded.strip_prefix("/__preview/apps/") {
+                let Some((id, rel)) = rest.split_once('/') else {
+                    return Err((404, "Unknown app"));
+                };
+                if id.is_empty() {
+                    return Err((404, "Unknown app"));
+                }
+                let Some(dir) = app_dir_for(source, id) else {
+                    return Err((404, "Unknown app"));
+                };
+                let rel = if rel.is_empty() {
+                    "index.html".to_string()
+                } else {
+                    rel.to_string()
+                };
+                return Ok((Base::Local(dir), rel));
+            }
+            let rel = decoded.trim_start_matches('/').to_string();
+            let rel = if rel.is_empty() {
+                "index.html".to_string()
+            } else {
+                rel
+            };
+            Ok((Base::Workspace, rel))
+        }
+    }
+}
+
+/// 应用 / 插件的界面目录：本地工作区走注册表（项目级优先、其次用户级）；远程工作区
+/// 没有本地工作区根，项目级 `.aiapp/apps` 读不到，只能找用户级装好的那些。
+fn app_dir_for(source: &WorkspaceSource, id: &str) -> Option<PathBuf> {
+    match source {
+        WorkspaceSource::Local(root) => crate::apps::dir_of(root, id),
+        WorkspaceSource::Remote(_) => crate::apps::scan(None)
+            .into_iter()
+            .find(|manifest| manifest.id == id)
+            .map(|manifest| manifest.dir),
+    }
+}
+
+fn handle_connection(stream: &mut TcpStream, source: &WorkspaceSource, artifacts: &Path) {
     let mut buf = [0u8; 4096];
     let Ok(n) = stream.read(&mut buf) else {
         return;
@@ -141,34 +253,26 @@ fn handle_connection(stream: &mut TcpStream, root: &Path, artifacts: &Path) {
         None => (target, ""),
     };
     let decoded = percent_decode(path_part);
-    let (base_dir, rel) = match decoded.as_str() {
-        "/__preview/app" => (root.to_path_buf(), "index.html".to_string()),
-        "/__preview/file" => match query_param(query, "path") {
-            Some(p) if !p.trim().is_empty() => (root.to_path_buf(), p),
-            _ => {
-                let _ = write_response(stream, 400, "text/plain; charset=utf-8", b"Missing path");
-                return;
-            }
-        },
-        "/__preview/artifact" => match query_param(query, "path") {
-            Some(p) if !p.trim().is_empty() => (artifacts.to_path_buf(), p),
-            _ => {
-                let _ = write_response(stream, 400, "text/plain; charset=utf-8", b"Missing path");
-                return;
-            }
-        },
-        _ => {
-            let rel = decoded.trim_start_matches('/').to_string();
-            let rel = if rel.is_empty() {
-                "index.html".to_string()
-            } else {
-                rel
-            };
-            (root.to_path_buf(), rel)
+    let (base, rel) = match resolve_target(source, artifacts, &decoded, query) {
+        Ok(target) => target,
+        Err((status, body)) => {
+            let _ = write_response(stream, status, "text/plain; charset=utf-8", body.as_bytes());
+            return;
         }
     };
+    match base {
+        Base::Local(dir) => serve_local(stream, method, &dir, &rel),
+        Base::Workspace => match source {
+            WorkspaceSource::Local(root) => serve_local(stream, method, root, &rel),
+            WorkspaceSource::Remote(remote) => serve_remote(stream, method, remote, &rel),
+        },
+    }
+    let _ = stream.flush();
+}
 
-    let candidate = match crate::workspace::safe_join(&base_dir, &rel) {
+/// 本机盘上一个目录里的文件：越界 403，目录补 `index.html`，再按类型端出去。
+fn serve_local(stream: &mut TcpStream, method: &str, dir: &Path, rel: &str) {
+    let candidate = match crate::workspace::safe_join(dir, rel) {
         Ok(path) => path,
         Err(_) => {
             let _ = write_response(stream, 403, "text/plain; charset=utf-8", b"Forbidden");
@@ -181,24 +285,19 @@ fn handle_connection(stream: &mut TcpStream, root: &Path, artifacts: &Path) {
         candidate
     };
 
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let ext = extension_of(&path);
 
     // Spreadsheets and CSV become a styled HTML table the WebView can paint.
-    if matches!(ext.as_str(), "xlsx" | "xls" | "xlsb" | "xlsm" | "ods") {
+    if is_spreadsheet(&ext) {
         match spreadsheet_to_html(&path) {
             Ok(html) => {
                 let _ = write_body(stream, method, 200, "text/html; charset=utf-8", html.as_bytes());
             }
             Err(err) => {
-                let page = error_page(&path, &err);
+                let page = error_page(&file_label(&path), &err);
                 let _ = write_body(stream, method, 200, "text/html; charset=utf-8", page.as_bytes());
             }
         }
-        let _ = stream.flush();
         return;
     }
     if ext == "csv" {
@@ -208,26 +307,15 @@ fn handle_connection(stream: &mut TcpStream, root: &Path, artifacts: &Path) {
                 let _ = write_body(stream, method, 200, "text/html; charset=utf-8", html.as_bytes());
             }
             Err(err) => {
-                let page = error_page(&path, &err.to_string());
+                let page = error_page(&file_label(&path), &err.to_string());
                 let _ = write_body(stream, method, 200, "text/html; charset=utf-8", page.as_bytes());
             }
         }
-        let _ = stream.flush();
         return;
     }
 
     match fs::read(&path) {
-        Ok(bytes) => {
-            // 未知扩展名（`Makefile` / `LICENSE` / `.env`…）本来是 octet-stream，WebView
-            // 只会弹下载或显示一片空白；内容其实是文本的按纯文本给，预览页签才有东西看。
-            let mime = match content_type(&path) {
-                "application/octet-stream" if looks_like_text(&bytes) => {
-                    "text/plain; charset=utf-8"
-                }
-                other => other,
-            };
-            let _ = write_body(stream, method, 200, mime, &bytes);
-        }
+        Ok(bytes) => write_file_body(stream, method, &path, &bytes),
         Err(_) => {
             // 缺文件（删了 / 改名了 / 项目里本来就没有这个页面）：给一张说人话的说明页，
             // 而不是一行裸的 `404 Not Found: <路径>`。
@@ -235,7 +323,124 @@ fn handle_connection(stream: &mut TcpStream, root: &Path, artifacts: &Path) {
             let _ = write_response(stream, 404, "text/html; charset=utf-8", page.as_bytes());
         }
     }
-    let _ = stream.flush();
+}
+
+/// 远程工作区里的文件：按请求走 SSH 取回内容，再按扩展名端出去。取不到时都给一张
+/// 说明页 —— 文件没了是 404 页，SSH 本身出错就把原因写在页面上，免得预览里只剩
+/// 一片空白（远程文件读盘的那点延迟由服务自己的线程承担，不卡界面）。
+fn serve_remote(stream: &mut TcpStream, method: &str, remote: &RemoteTarget, rel: &str) {
+    // 远程没有本地路径可 `safe_join`：相对路径在这里自己挡一次越界与绝对路径，
+    // 免得 `cat ../../etc/passwd` 被从预览地址里读出来。
+    if !within_remote_workspace(rel) {
+        let _ = write_response(stream, 403, "text/plain; charset=utf-8", b"Forbidden");
+        return;
+    }
+    let shown = remote_shown_path(remote, rel);
+    let bytes = match read_remote_bytes(remote, rel) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let page = if is_missing_remote_file(&err) {
+                missing_page_at(&shown)
+            } else {
+                error_page(&shown, &err)
+            };
+            let _ = write_response(stream, 404, "text/html; charset=utf-8", page.as_bytes());
+            return;
+        }
+    };
+    let label = Path::new(rel);
+    let ext = extension_of(label);
+    if is_spreadsheet(&ext) {
+        match spreadsheet_to_html_temp(label, &bytes) {
+            Ok(html) => {
+                let _ = write_body(stream, method, 200, "text/html; charset=utf-8", html.as_bytes());
+            }
+            Err(err) => {
+                let page = error_page(&file_label(label), &err);
+                let _ = write_body(stream, method, 200, "text/html; charset=utf-8", page.as_bytes());
+            }
+        }
+        return;
+    }
+    if ext == "csv" {
+        let text = String::from_utf8_lossy(&bytes);
+        let html = csv_to_html(&file_label(label), &text);
+        let _ = write_body(stream, method, 200, "text/html; charset=utf-8", html.as_bytes());
+        return;
+    }
+    write_file_body(stream, method, label, &bytes);
+}
+
+/// 把文件内容按扩展名端出去。未知扩展名（`Makefile` / `LICENSE` / `.env`…）本来是
+/// octet-stream，WebView 只会弹下载或显示一片空白；内容其实是文本的按纯文本给，
+/// 预览页签才有东西看。
+fn write_file_body(stream: &mut TcpStream, method: &str, label: &Path, bytes: &[u8]) {
+    let mime = match content_type(label) {
+        "application/octet-stream" if looks_like_text(bytes) => "text/plain; charset=utf-8",
+        other => other,
+    };
+    let _ = write_body(stream, method, 200, mime, bytes);
+}
+
+/// 文件扩展名（小写，没有就是空串）。
+fn extension_of(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// 表格（Excel / ODS）不直接端原始字节：转成网页表格再给 WebView。
+fn is_spreadsheet(ext: &str) -> bool {
+    matches!(ext, "xlsx" | "xls" | "xlsb" | "xlsm" | "ods")
+}
+
+/// 远程工作区的请求路径是不是在本工作区之内：不许空、不许绝对路径、不许 `..`。
+fn within_remote_workspace(rel: &str) -> bool {
+    !rel.trim().is_empty() && !rel.starts_with('/') && !rel.split('/').any(|segment| segment == "..")
+}
+
+/// 远程文件在说明页上的写法：`user@host:/dir/rel`，一眼看出不是本机盘上的路径。
+fn remote_shown_path(remote: &RemoteTarget, rel: &str) -> String {
+    format!(
+        "{}:{}/{}",
+        remote.host.endpoint(),
+        remote.dir.trim_end_matches('/'),
+        rel
+    )
+}
+
+/// 从远程工作区取一个文件。`cat` 不会像本地那样替目录补 `index.html`：拿到
+/// 「Is a directory」，或者路径最后一段根本不像文件名时，按本地同一条规则再试一次。
+fn read_remote_bytes(remote: &RemoteTarget, rel: &str) -> Result<Vec<u8>, String> {
+    let password = remote.password.as_deref();
+    let read = |path: &str| {
+        crate::remote::ssh::read_remote_file_bytes(&remote.host, password, &remote.dir, path)
+    };
+    match read(rel) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) => {
+            let last_segment = rel.rsplit('/').next().unwrap_or(rel);
+            let looks_like_dir = err.to_ascii_lowercase().contains("is a directory")
+                || !last_segment.contains('.');
+            let index = format!("{}/index.html", rel.trim_end_matches('/'));
+            if looks_like_dir && index != rel {
+                if let Ok(bytes) = read(&index) {
+                    return Ok(bytes);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+/// 远程 `cat` 的报错是不是「文件不存在」：是就给和本地一样的 404 说明页，别的
+/// （SSH 连不上、权限不够）照原因写在页面上。
+fn is_missing_remote_file(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("no such file")
+        || lower.contains("is a directory")
+        || lower.contains("not a directory")
 }
 
 fn write_body(
@@ -409,9 +614,9 @@ fn html_document(title: &str, body: &str) -> String {
     )
 }
 
-fn error_page(path: &Path, err: &str) -> String {
+fn error_page(name: &str, err: &str) -> String {
     html_document(
-        &file_label(path),
+        name,
         &format!(
             "<p class=\"empty\">无法预览该文件：{}</p>",
             escape_html(err)
@@ -421,7 +626,12 @@ fn error_page(path: &Path, err: &str) -> String {
 
 /// 预览服务找不到文件时的说明页：点名的文件 / 目录 + 一句「可能的原因与下一步」。
 fn missing_page(path: &Path) -> String {
-    let shown = path.display();
+    missing_page_at(&path.display().to_string())
+}
+
+/// [`missing_page`] 的字符串路径版：远程工作区的文件不在本机盘上，点名的是
+/// `user@host:/dir/rel` 这种远程位置。
+fn missing_page_at(shown: &str) -> String {
     let missing = crate::trf!(
         "预览服务在这个位置没找到文件：{shown}",
         "The preview server found no file at: {shown}"
@@ -473,6 +683,23 @@ fn spreadsheet_to_html(path: &Path) -> Result<String, String> {
         body.push_str("<p class=\"empty\">工作簿里没有可显示的表格。</p>");
     }
     Ok(html_document(&file_label(path), &body))
+}
+
+/// calamine 只认盘上的文件：远程工作区的表格先落一份临时文件再转，转完删掉。
+fn spreadsheet_to_html_temp(label: &Path, bytes: &[u8]) -> Result<String, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "aiapp-preview-{}-{stamp}-{}",
+        std::process::id(),
+        file_label(label)
+    ));
+    fs::write(&path, bytes).map_err(|err| err.to_string())?;
+    let html = spreadsheet_to_html(&path);
+    let _ = fs::remove_file(&path);
+    html
 }
 
 fn parse_csv_line(line: &str) -> Vec<String> {
@@ -601,7 +828,7 @@ impl TabSpec {
     pub fn mini_app(base: &str) -> Self {
         Self {
             kind: TabKind::MiniApp,
-            title: crate::ui::i18n::tr("小程序", "Mini app").to_string(),
+            title: crate::ui::i18n::tr("应用", "Mini app").to_string(),
             url: format!("{base}/__preview/app"),
             address: "mini-app://app".to_string(),
         }
@@ -1648,8 +1875,10 @@ mod tests {
     // No `use super::*` here: the parent glob-imports `gpui_kit::*`, whose
     // `test` macro would shadow the built-in `#[test]` attribute.
     use super::{
-        csv_to_html, friendly_address, missing_page, percent_decode, percent_encode,
-        resolve_address, reusable_tab_index, scan_documents, BrowserTab, TabKind,
+        csv_to_html, friendly_address, missing_page, missing_page_at, percent_decode,
+        percent_encode, remote_shown_path, resolve_address, resolve_target, reusable_tab_index,
+        scan_documents, within_remote_workspace, Base, BrowserTab, StaticServer, TabKind,
+        WorkspaceSource,
     };
     use std::path::Path;
 
@@ -1793,5 +2022,166 @@ mod tests {
         assert!(!found.iter().any(|rel| rel.contains("node_modules")));
         assert!(!found.iter().any(|rel| rel.contains(".hidden")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_routes_resolve_to_the_manifest_directory() {
+        // 应用装在工作区里（`<root>/.aiapp/apps/<id>/`）也要能被预览服务端出来：
+        // `/__preview/apps/<id>/<rel>` 落到清单目录，而不是工作区根。
+        let root = std::env::temp_dir().join(format!(
+            "aiapp-app-route-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let app_dir = root.join(".aiapp").join("apps").join("weekly-preview-test");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            app_dir.join("app.json"),
+            r#"{ "name": "每周看板", "kind": "app" }"#,
+        )
+        .unwrap();
+        let artifacts = root.join(".aiapp").join("artifacts");
+        let source = WorkspaceSource::Local(root.clone());
+
+        let (base, rel) = resolve_target(
+            &source,
+            &artifacts,
+            "/__preview/apps/weekly-preview-test/index.html",
+            "",
+        )
+        .unwrap();
+        assert_eq!(base, Base::Local(app_dir.clone()));
+        assert_eq!(rel, "index.html");
+        // 页面里的相对引用（`./assets/app.js`）跟着落在同一个应用目录下。
+        let (base, rel) = resolve_target(
+            &source,
+            &artifacts,
+            "/__preview/apps/weekly-preview-test/assets/app.js",
+            "",
+        )
+        .unwrap();
+        assert_eq!(base, Base::Local(app_dir.clone()));
+        assert_eq!(rel, "assets/app.js");
+        // 没装的应用：404，不拿工作区里的同名文件顶上。
+        assert_eq!(
+            resolve_target(&source, &artifacts, "/__preview/apps/nope/index.html", "")
+                .unwrap_err()
+                .0,
+            404
+        );
+        // 工作区里的普通请求照旧落在工作区根。
+        let (base, rel) = resolve_target(&source, &artifacts, "/index.html", "").unwrap();
+        assert_eq!(base, Base::Workspace);
+        assert_eq!(rel, "index.html");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_artifacts_switches_where_artifact_requests_are_served_from() {
+        // 产物目录跟着当前对话的工作区目标走：换对话之后同一个预览服务要按新目录
+        // 端产物（临时对话的稿子写在它自己的产物目录里），已有地址不变。
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpStream;
+        use std::time::Duration;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "aiapp-artifact-switch-test-{}-{stamp}",
+            std::process::id()
+        ));
+        let project_split = root.join("project");
+        let chat_split = root.join("chat");
+        std::fs::create_dir_all(&project_split).unwrap();
+        std::fs::create_dir_all(&chat_split).unwrap();
+        std::fs::write(project_split.join("稿子.html"), "<html>project</html>").unwrap();
+        std::fs::write(chat_split.join("稿子.html"), "<html>chat</html>").unwrap();
+        std::fs::write(chat_split.join("临时对话-v1.html"), "<html>temp</html>").unwrap();
+
+        let server = StaticServer::start(
+            WorkspaceSource::Local(root.clone()),
+            project_split.clone(),
+        )
+        .unwrap();
+        let fetch = |name: &str| -> String {
+            use std::io::Read;
+            let url = format!(
+                "{}/__preview/artifact?path={}",
+                server.base_url(),
+                percent_encode(name)
+            );
+            let rest = url.strip_prefix("http://").unwrap();
+            let (addr, path) = rest.split_once('/').unwrap();
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let request =
+                format!("GET /{path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut body = String::new();
+            stream.read_to_string(&mut body).unwrap();
+            body
+        };
+
+        assert!(fetch("稿子.html").contains("<html>project</html>"));
+        // 临时对话的稿子还不在这个目录里：404。
+        assert!(!fetch("临时对话-v1.html").contains("<html>temp</html>"));
+
+        // 换到临时对话：服务按它的产物目录端文件。
+        server.set_artifacts(chat_split.clone());
+        assert!(fetch("临时对话-v1.html").contains("<html>temp</html>"));
+        assert!(fetch("稿子.html").contains("<html>chat</html>"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_workspace_requests_resolve_like_local_ones() {
+        // 远程工作区的请求照旧落到「工作区」这个根上（取文件时再走 SSH），产物目录
+        // 与应用目录仍是本机盘上的路径。
+        let remote = crate::workspace::target::RemoteTarget {
+            host_name: "dev".into(),
+            host: crate::core::prefs::HostConfig {
+                name: "dev".into(),
+                host: "example.com".into(),
+                user: "me".into(),
+                remote_dir: "/srv/app".into(),
+                ..Default::default()
+            },
+            dir: "/srv/app".into(),
+            password: None,
+        };
+        let source = WorkspaceSource::Remote(remote.clone());
+        let artifacts = Path::new("/local/artifacts");
+
+        let (base, rel) = resolve_target(
+            &source,
+            artifacts,
+            "/__preview/file",
+            &format!("path={}", percent_encode("design/导出面板-v1.html")),
+        )
+        .unwrap();
+        assert_eq!(base, Base::Workspace);
+        assert_eq!(rel, "design/导出面板-v1.html");
+
+        let (base, rel) = resolve_target(&source, artifacts, "/__preview/artifact", "path=稿子.html").unwrap();
+        assert_eq!(base, Base::Local(artifacts.to_path_buf()));
+        assert_eq!(rel, "稿子.html");
+
+        // 说明页与越界检查：远程文件不在本机盘上，点名的是 `user@host:/dir/rel`。
+        assert_eq!(
+            remote_shown_path(&remote, "design/导出面板-v1.html"),
+            "me@example.com:/srv/app/design/导出面板-v1.html"
+        );
+        assert!(within_remote_workspace("design/导出面板-v1.html"));
+        assert!(!within_remote_workspace("../别处.html"));
+        assert!(!within_remote_workspace("/etc/passwd"));
+        assert!(!within_remote_workspace(""));
+        let page = missing_page_at("me@example.com:/srv/app/<gone>.html");
+        assert!(page.contains("me@example.com:/srv/app/&lt;gone&gt;.html"));
     }
 }

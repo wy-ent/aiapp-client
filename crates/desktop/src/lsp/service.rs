@@ -19,8 +19,8 @@ use super::client::{LspClient, Reply};
 use super::install::InstallRun;
 use super::servers::{ServerSpec, SERVERS};
 
-/// 状态栏日志留多少行。
-const MAX_LOG_LINES: usize = 120;
+/// 时间线上留多少行日志：四门服务共用一条时间线，按服务单独看时别被别的门挤没了。
+const MAX_LOG_LINES: usize = 400;
 
 /// 一门语言服务现在是什么状态：界面上的圆点颜色与文案都按它来。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +82,14 @@ impl ServiceRoot {
     }
 }
 
+/// 一条语言服务日志：哪门服务写的、写了什么。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LspLogLine {
+    /// 写这条日志的服务名（`ServerSpec::id`）。
+    pub server: &'static str,
+    pub text: String,
+}
+
 /// `initialize` / 探测的结果，由后台线程送回 UI 线程。
 pub(crate) enum StartOutcome {
     Started {
@@ -91,6 +99,8 @@ pub(crate) enum StartOutcome {
     },
     /// 没装这个 server（本地找不到二进制 / 远端 `command -v` 没结果）。
     NotInstalled,
+    /// 二进制找得到但跑不起来（rustup 代理缺组件这类）：界面给「安装」，不是「重启」。
+    Broken(String),
     Failed(String),
 }
 
@@ -125,6 +135,9 @@ pub(crate) struct ServerRuntime {
     init: Option<mpsc::Receiver<Reply>>,
     /// 已 `didOpen` 的文档版本号：rel → version。
     docs: HashMap<String, i32>,
+    /// 这门服务的二进制得靠一键安装补上（没装，或者找得到但跑不起来）。详情面板
+    /// 据此给「安装」；二进制在、只是起不来的给「重启」，不再挂个「安装」。
+    pub needs_install: bool,
     /// 正在后台探测 / 起进程（`StartOutcome` 从这条通道回来）。
     start_rx: Option<mpsc::Receiver<StartOutcome>>,
     /// server 进程的内存占用，由监控线程写、ticker 读。
@@ -146,6 +159,7 @@ impl ServerRuntime {
             tried: false,
             manual: false,
             exit_seen_at: None,
+            needs_install: false,
             client: None,
             init: None,
             docs: HashMap::new(),
@@ -341,8 +355,8 @@ pub(crate) struct LanguageService {
     pub root: Option<ServiceRoot>,
     /// 每门 server 的运行状态，顺序与 [`SERVERS`] 一致（详情面板就按这个顺序列）。
     pub servers: Vec<ServerRuntime>,
-    /// 日志（所有 server 共用一条时间线）。
-    pub log: VecDeque<String>,
+    /// 日志（所有 server 共用一条时间线，每条记着自己出自哪门服务）。
+    pub log: VecDeque<LspLogLine>,
     /// 编辑器上已装载的 provider 身份：`(server id, 文档 URI)`。`None` = 没装载。
     pub providers: Option<(String, String)>,
     /// 编辑器上一次画上去的诊断（按 rel 记）：没变就不必重画。
@@ -360,11 +374,14 @@ impl LanguageService {
         }
     }
 
-    pub(crate) fn push_log(&mut self, line: impl Into<String>) {
+    pub(crate) fn push_log(&mut self, server: &'static str, line: impl Into<String>) {
         if self.log.len() >= MAX_LOG_LINES {
             self.log.pop_front();
         }
-        self.log.push_back(line.into());
+        self.log.push_back(LspLogLine {
+            server,
+            text: line.into(),
+        });
     }
 
     /// 按 server id 找它的运行状态。
@@ -407,7 +424,7 @@ impl LanguageService {
 /// `ps -o rss= -p <pid>`：进程常驻内存（KB）。拿不到就返回 `None`。
 #[cfg(unix)]
 fn process_rss_kb(pid: u32) -> Option<u64> {
-    let output = std::process::Command::new("ps")
+    let output = crate::core::process::command("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
         .ok()?;

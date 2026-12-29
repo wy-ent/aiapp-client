@@ -247,7 +247,7 @@ pub(crate) fn command_for(runner: &InstallRunner, script: &str) -> Result<Comman
     match runner {
         InstallRunner::Local => {
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-            let mut command = Command::new(shell);
+            let mut command = crate::core::process::command(shell);
             command.arg("-lc").arg(script);
             Ok(command)
         }

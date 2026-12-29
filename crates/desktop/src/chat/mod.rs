@@ -8,10 +8,13 @@
 //! 可落盘的会话数据都在本文件；只活在内存里的流式渲染状态（思考 / 工具面板
 //! 展开与否、每个对话的滚动句柄、打字机揭示进度）见 [`live`]。
 
+pub mod attachments;
 pub mod live;
 
+pub use attachments::{Attachment, AttachmentKind};
+
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -80,6 +83,17 @@ impl PermissionMode {
             PermissionMode::Ask => tr("每次询问", "Ask every time"),
             PermissionMode::AutoEdit => tr("自动编辑", "Auto edit"),
             PermissionMode::FullAccess => tr("完全访问", "Full access"),
+        }
+    }
+
+    /// 两个字的短名：输入框里那一格 chip 只放得下 3 个字（完整名字与说明在下拉里）。
+    pub fn short_label(self) -> &'static str {
+        use crate::ui::i18n::tr;
+        match self {
+            PermissionMode::ReadOnly => tr("只读", "Read"),
+            PermissionMode::Ask => tr("询问", "Ask"),
+            PermissionMode::AutoEdit => tr("自动", "Auto"),
+            PermissionMode::FullAccess => tr("完全", "Full"),
         }
     }
 
@@ -1289,6 +1303,38 @@ pub struct AgentRound {
     pub confirmation: Option<RequirementConfirmation>,
 }
 
+/// 一条回复署名的智能体快照：这一轮作答时这条对话在用的智能体（内置通用助手 /
+/// 自定义档案 / 外部 CLI）的名称、头像首字与标识色。
+///
+/// 对话里可以中途换智能体（切换只影响下一条消息），档案也可能被改名或删掉，所以
+/// 署名跟着消息一起落盘：渲染时不查这条对话「现在」用哪个，老消息才不会挂上后来
+/// 那位智能体的名字。员工发言不走这里（见 [`AiMessage::speaker`]）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStamp {
+    /// 档案 id（内置通用助手是空串）：只用于比对与排查，不参与渲染。
+    #[serde(default)]
+    pub id: String,
+    /// 展示名（[`crate::core::prefs::AgentProfile::display_name`] 的结果，不会是空串）。
+    pub name: String,
+    /// 头像首字（同 `AgentProfile::initial`）。
+    pub initial: String,
+    /// 标识色（档案的 `hue`）。
+    #[serde(default)]
+    pub hue: u32,
+}
+
+impl AgentStamp {
+    /// 从一份智能体档案取快照（名称已按「空名退回通用助手」处理过）。
+    pub fn of(agent: &crate::core::prefs::AgentProfile) -> Self {
+        Self {
+            id: agent.id.clone(),
+            name: agent.display_name(),
+            initial: agent.initial(),
+            hue: agent.hue,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct AiMessage {
     pub role: Role,
@@ -1320,6 +1366,11 @@ pub struct AiMessage {
     /// 回复为 `None`。渲染时据此显示员工头像与「姓名 · 角色」。
     #[serde(default)]
     pub speaker: Option<String>,
+    /// 这条回复由哪个智能体作答（内置通用助手 / 自定义档案 / 外部 CLI 的快照）。
+    /// 随消息落盘，对话中途换智能体也不会改写前面已收尾的回复；老消息没有这个
+    /// 字段，渲染时退回这条对话现在在用的智能体。员工发言（`speaker`）优先。
+    #[serde(default)]
+    pub agent: Option<AgentStamp>,
     /// 用户在消息里用 `@` 提到的文件 / 文件夹（工作区相对路径，见
     /// [`extract_mentions`]）。随消息一起落盘，请求时作为「用户点名的路径」交给模型。
     #[serde(default)]
@@ -1335,6 +1386,10 @@ pub struct AiMessage {
     /// 用户在输入框上方勾选、随这条消息带给模型的需求 / 待办（发送那一刻的快照）。
     #[serde(default)]
     pub items: Vec<PickedItem>,
+    /// 这条消息带的图片 / 文件（输入框里拖进来或「+」选进来的，见
+    /// [`attachments`]）。发送那一刻从输入框快照到消息上，之后跟着消息落盘。
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
     /// 这条回复由 AI 记入项目的需求 / 待办与提示条，最多 [`MAX_ITEM_NOTICES`] 条。
     #[serde(default)]
     pub item_notices: Vec<ItemNotice>,
@@ -1363,6 +1418,8 @@ struct AiMessageWire {
     #[serde(default)]
     speaker: Option<String>,
     #[serde(default)]
+    agent: Option<AgentStamp>,
+    #[serde(default)]
     mentions: Vec<String>,
     #[serde(default)]
     skills: Vec<String>,
@@ -1372,6 +1429,8 @@ struct AiMessageWire {
     items: Vec<PickedItem>,
     #[serde(default)]
     item_notices: Vec<ItemNotice>,
+    #[serde(default)]
+    attachments: Vec<Attachment>,
     #[serde(default)]
     confirmation: Option<RequirementConfirmation>,
     #[serde(default)]
@@ -1407,10 +1466,12 @@ impl<'de> Deserialize<'de> for AiMessage {
             applied: wire.applied,
             interrupted: wire.interrupted,
             speaker: wire.speaker,
+            agent: wire.agent,
             mentions: wire.mentions,
             skills: wire.skills,
             captures: wire.captures,
             items: wire.items,
+            attachments: wire.attachments,
             item_notices: wire.item_notices,
         })
     }
@@ -1433,10 +1494,12 @@ impl AiMessage {
             applied: false,
             interrupted: false,
             speaker: None,
+            agent: None,
             mentions,
             skills,
             captures: Vec::new(),
             items: Vec::new(),
+            attachments: Vec::new(),
             item_notices: Vec::new(),
         }
     }
@@ -1452,12 +1515,20 @@ impl AiMessage {
             applied: false,
             interrupted: false,
             speaker: None,
+            agent: None,
             mentions: Vec::new(),
             skills: Vec::new(),
             captures: Vec::new(),
             items: Vec::new(),
+            attachments: Vec::new(),
             item_notices: Vec::new(),
         }
+    }
+
+    /// 给消息打上作答的智能体（`None` 表示没记过，渲染时退回对话在用的智能体）。
+    pub fn with_agent(mut self, agent: Option<AgentStamp>) -> Self {
+        self.agent = agent;
+        self
     }
 
     /// 由某位 AI 员工说出的消息（与员工单聊 / 员工群聊里的一条发言）。
@@ -1866,6 +1937,13 @@ impl Conversation {
         !self.messages.iter().any(|message| message.role == Role::User)
     }
 
+    /// 这条对话是不是一条**还没动过的新对话**：没有用户消息，也不是员工会话
+    /// （单聊 / 群聊 / 拉了团队成员协作）或已归档的对话。再点「新对话」时切回
+    /// 这一条就好，不必另开一条空的（见 [`ChatStore::untouched_unbound_conversation`]）。
+    pub fn is_untouched_new_chat(&self) -> bool {
+        self.is_fresh() && self.kind.is_agent() && self.team_pick().is_empty() && !self.archived
+    }
+
     /// 这条对话的团队类型。
     pub fn kind(&self) -> &TeamChatKind {
         &self.kind
@@ -1893,15 +1971,16 @@ impl Conversation {
         }
     }
 
-    /// 聊天区是否只显示大模型完成后的最终输出（隐藏思考、工具调用与中间轮文本）。
+    /// 聊天区的发言是否按聊天气泡（飞书 / 企微式）展示，而不是正文直排。
     ///
-    /// * 员工单聊 / 员工群聊：飞书 / 企微式聊天，过程一律不上屏，一条发言就是一个
-    ///   气泡；
+    /// * 员工单聊 / 员工群聊：一条发言就是一颗气泡，头像用这位员工的；
     /// * 点名了团队成员协作的对话（普通 / 开发者模式里点「拉群协作」点进 1–2 位
-    ///   员工，见 [`Conversation::team_pick`]）：几个员工在一起干活，聊天区同样只
-    ///   留结论，过程留给产物与工具面板；
-    /// * AI 团队模式（全员参与）与没点名的普通编程对话：保留原来的过程时间线。
-    pub fn shows_final_output_only(&self) -> bool {
+    ///   员工，见 [`Conversation::team_pick`]）：同上，谁说了什么一眼分得清；
+    /// * AI 团队模式（全员参与）与没点名的普通编程对话：正文直排。
+    ///
+    /// 只决定样式：思考与工具调用（过程时间线）在这些对话里同样保留，只是收在
+    /// 气泡顶部那条「思考与执行过程」后面，点一下展开（见 `views::chat::render_messages`）。
+    pub fn uses_chat_bubble(&self) -> bool {
         self.is_team_chat() || !self.team_pick().is_empty()
     }
 
@@ -2229,8 +2308,12 @@ impl Conversation {
             // 不能拿它来比；起过一次名字之后就交给 `title_auto` 守住。
             return true;
         }
-        self.title_is_placeholder()
-            || (!self.title_auto && self.title.trim() == provisional.trim())
+        // 占位名、或者上一轮没推成（只剩临时标题，`title_auto` 为假）：都允许再推一次。
+        // 首条消息只有一句「hi」时模型给不出标题，标题会退回临时名 —— 那时的临时名
+        // 跟后面几轮算出来的 provisional 不一样，只比字符串会永远错过重推的机会，
+        // 这条对话就再没有名字了。模型推成功一次之后（`title_auto`）就不再改写，
+        // 用户手动改过的标题同样不动。
+        self.title_is_placeholder() || !self.title_auto
     }
 
     pub fn pending_confirmation_index(&self) -> Option<usize> {
@@ -2408,6 +2491,71 @@ fn short_text(text: &str, max_chars: usize) -> String {
 /// Placeholder shown while the model is asked for a conversation title.
 pub fn title_pending() -> String {
     crate::ui::i18n::tr("生成标题中…", "Naming chat…").to_string()
+}
+
+/// 推不出话题的那几句话：`hi`、`你好`、`在吗`…… 首条消息只是寒暄时不能拿它去
+/// 让模型起标题，否则名字会定死在一句招呼上。
+fn is_small_talk(text: &str) -> bool {
+    let cleaned: String = text
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !"，。,.!?！？~～…、；;：:".contains(*ch))
+        .collect();
+    if cleaned.is_empty() {
+        return true;
+    }
+    let lower = cleaned.to_lowercase();
+    matches!(
+        lower.as_str(),
+        "hi" | "hello" | "hey" | "hai" | "yo" | "ok" | "okay" | "test" | "测试" | "你好" | "您好"
+            | "在吗" | "在么" | "在" | "嗨" | "哈喽" | "哈罗" | "喂" | "嗯" | "早上好" | "早"
+            | "早安" | "中午好" | "下午好" | "晚上好" | "晚安" | "谢谢" | "好的"
+    )
+}
+
+/// 给标题生成用的原文：这条对话里用户说过的、有话题的那几句话（跳过寒暄），最多
+/// 三段、1200 字。
+///
+/// 首条消息常常只是一句「hi」——那时推不出标题，先留着占位名；等用户说到正题，
+/// 这里会把后面的话带上，模型就能补出一个真正的标题（见
+/// [`Conversation::accepts_auto_title`] 的「临时标题可以再推一次」）。
+pub fn title_source(conv: &Conversation) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut chars = 0usize;
+    for msg in conv.messages.iter().filter(|msg| msg.role == Role::User) {
+        let text = msg.text.trim();
+        if text.is_empty() {
+            // 只有附件的一条（图片 / 文件）：拿文件名当话题线索。
+            if msg.attachments.is_empty() {
+                continue;
+            }
+            let names: Vec<String> = msg
+                .attachments
+                .iter()
+                .map(|attachment| attachment.name.clone())
+                .collect();
+            let take: String = names.join("、").chars().take(400).collect();
+            chars += take.chars().count();
+            parts.push(take);
+            if parts.len() >= 3 || chars >= 1200 {
+                break;
+            }
+            continue;
+        }
+        if is_small_talk(text) {
+            continue;
+        }
+        let take: String = text.chars().take(400).collect();
+        chars += take.chars().count();
+        parts.push(take);
+        if parts.len() >= 3 || chars >= 1200 {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
 }
 
 pub fn title_from_text(text: &str) -> String {
@@ -3332,6 +3480,11 @@ pub struct ProjectRequirement {
     /// 谁建的：`None` = 用户；`Some(员工 id)` = 这位 AI 员工（`"ai"` 是主助手）。
     #[serde(default)]
     pub created_by: Option<String>,
+    /// 这条需求是哪条对话记下来的（对话 id）。`None` = 直接在项目详情里建的，
+    /// 属项目级的条目：对话下拉的「本对话」里不列它，「本项目」里照常列出。
+    /// 老数据缺字段按项目级处理。
+    #[serde(default)]
+    pub conversation_id: Option<String>,
     #[serde(default)]
     pub created_at: u64,
 }
@@ -3349,6 +3502,9 @@ pub struct ProjectTodo {
     pub requirement_id: Option<String>,
     #[serde(default)]
     pub created_by: Option<String>,
+    /// 这条待办是哪条对话记下来的（对话 id）。`None` = 项目级（项目详情里建的）。
+    #[serde(default)]
+    pub conversation_id: Option<String>,
     #[serde(default)]
     pub created_at: u64,
 }
@@ -3505,12 +3661,14 @@ impl Project {
     }
 
     /// 新建一条需求。返回新条目的 id；标题为空（截断后）时返回 `None`。
+    /// `conversation_id` 是记下这条需求的那条对话（`None` = 项目级，在项目详情里建的）。
     pub fn add_requirement(
         &mut self,
         title: &str,
         detail: &str,
         priority: ItemPriority,
         created_by: Option<&str>,
+        conversation_id: Option<&str>,
         now: u64,
     ) -> Option<String> {
         let title = truncate_item_text(title, ITEM_TITLE_CHAR_LIMIT);
@@ -3527,6 +3685,7 @@ impl Project {
             status: RequirementStatus::Open,
             priority,
             created_by: created_by.map(str::to_string),
+            conversation_id: conversation_id.map(str::to_string),
             created_at: now,
         });
         while self.requirements.len() > MAX_PROJECT_REQUIREMENTS {
@@ -3536,11 +3695,13 @@ impl Project {
     }
 
     /// 新建一条待办。`requirement_id` 指向不存在的需求时忽略这层关联。
+    /// `conversation_id` 是记下这条待办的那条对话（`None` = 项目级）。
     pub fn add_todo(
         &mut self,
         text: &str,
         requirement_id: Option<&str>,
         created_by: Option<&str>,
+        conversation_id: Option<&str>,
         now: u64,
     ) -> Option<String> {
         let text = truncate_item_text(text, ITEM_TITLE_CHAR_LIMIT);
@@ -3558,6 +3719,7 @@ impl Project {
             done: false,
             requirement_id,
             created_by: created_by.map(str::to_string),
+            conversation_id: conversation_id.map(str::to_string),
             created_at: now,
         });
         while self.todos.len() > MAX_PROJECT_TODOS {
@@ -3729,6 +3891,24 @@ impl Project {
         }
         out.push_str("Use the project_items tool to add a requirement / to-do here when the user asks for something to be tracked, or when a chat produces follow-up work worth tracking.\n");
         out
+    }
+
+    /// 这个项目里属于某条对话、还没做完的条目数（对话下拉「本对话」与角标用）。
+    pub fn open_item_count_in_conversation(&self, conversation_id: &str) -> usize {
+        self.requirements
+            .iter()
+            .filter(|req| {
+                req.status != RequirementStatus::Done
+                    && req.conversation_id.as_deref() == Some(conversation_id)
+            })
+            .count()
+            + self
+                .todos
+                .iter()
+                .filter(|todo| {
+                    !todo.done && todo.conversation_id.as_deref() == Some(conversation_id)
+                })
+                .count()
     }
 
     /// 项目里还没做完的条目数（项目详情 tab 的计数与对话下拉的计数用）。
@@ -4162,6 +4342,25 @@ impl ChatStore {
             Some(bucket) => bucket.sorted_conversations(),
             None => Vec::new(),
         }
+    }
+
+    /// 未绑定桶里那条还没动过的新对话（多条时取最近更新的那条）：侧栏「新对话」
+    /// 按钮看到它就切回去，不重复开空对话。
+    pub fn untouched_unbound_conversation(&self) -> Option<&Conversation> {
+        let bucket = self.projects.iter().find(|project| project.is_unbound())?;
+        bucket
+            .sorted_conversations()
+            .into_iter()
+            .find(|conv| conv.is_untouched_new_chat())
+    }
+
+    /// `project_index` 指向的项目里还没动过的新对话（多条时取最近更新的那条）。
+    pub fn untouched_conversation_in(&self, project_index: usize) -> Option<&Conversation> {
+        let project = self.projects.get(project_index)?;
+        project
+            .sorted_conversations()
+            .into_iter()
+            .find(|conv| conv.is_untouched_new_chat())
     }
 
     /// 一条对话是不是还没有绑定项目。
@@ -5361,21 +5560,11 @@ pub struct ConversationStats {
     /// (the summary call failed, so they were dropped instead).
     #[serde(default)]
     pub last_dropped: usize,
-    /// Provider-calibrated size of the whole conversation: what the complete
-    /// history (every message plus the tool results of past turns) costs when
-    /// one request carries all of it. It is the anchor the context occupancy is
-    /// measured from — the provider number, scaled by how far the complete
-    /// request was from the one it actually served.
+    /// 本地估算的「最近一次请求」大小，和 `last_prompt_tokens` 配对记下来：本轮
+    /// 正在跑时，用这一轮的估算和它的差算出涨了多少（本地按字折 token，中文会高
+    /// 估几倍，所以只有差值能用）。
     #[serde(default)]
-    pub anchor_tokens: u64,
-    /// Local estimate of the conversation text when `anchor_tokens` was
-    /// recorded, so later growth of the history can be added on top of it.
-    #[serde(default)]
-    pub anchor_estimate: u64,
-    /// Message count when `anchor_tokens` was recorded: a conversation that
-    /// lost messages since no longer matches the anchor.
-    #[serde(default)]
-    pub anchor_message_count: usize,
+    pub last_prompt_estimate: u64,
     /// Context split of the complete request (tool results included) of the
     /// last finished turn.
     #[serde(default)]
@@ -5404,12 +5593,17 @@ impl ConversationStats {
     /// Record the usage of the latest single request. It drives the context
     /// occupancy and the cache hit rate: a turn can make several model calls,
     /// and the sum of their prompt tokens is not the size of one request.
-    pub fn record_last_request(&mut self, usage: &crate::model::api::Usage) {
+    ///
+    /// `sent_estimate` is our own estimate of that same request; it is stored
+    /// next to the provider's count so later growth of the request can be
+    /// measured from it (see [`Self::context_occupancy`]).
+    pub fn record_last_request(&mut self, usage: &crate::model::api::Usage, sent_estimate: u64) {
         if usage.prompt_tokens == 0 {
             return;
         }
         self.has_usage = true;
         self.last_prompt_tokens = usage.prompt_tokens;
+        self.last_prompt_estimate = sent_estimate;
         self.last_cached_tokens = usage.cached_tokens;
         self.last_completion_tokens = usage.completion_tokens;
         self.last_reasoning_tokens = usage.reasoning_tokens;
@@ -5435,51 +5629,25 @@ impl ConversationStats {
         !self.last_breakdown.is_zero() && self.last_message_count == message_count
     }
 
-    /// Record the anchor the context occupancy is measured from.
+    /// 上下文占用：装进模型窗口的体积，就取提供方为最近一次请求数出来的输入
+    /// token（`last_prompt_tokens`）—— 那是模型真正收到的那份请求。
     ///
-    /// `provider_prompt` is what the provider counted for the request it really
-    /// served, `sent_estimate` our estimate of that same request and
-    /// `full_estimate` our estimate of the complete request it was cut down
-    /// from (the whole history plus this turn's tool results). Scaling the real
-    /// provider count by `full_estimate / sent_estimate` turns it into the size
-    /// the whole conversation would occupy — a number no provider reports once
-    /// the request has to be compacted.
+    /// `local_live` 是本轮正在跑时 agent 报的「即将发出的这次请求」的本地估算，
+    /// 它和 `last_prompt_estimate`（上一轮被提供方数过的请求的本地估算）是同一
+    /// 把尺子，差值就是这一轮涨出来的体积，加在提供方的数字上。差值只会往上加，
+    /// 本地估算偏高不会把占用推高。
     ///
-    /// `local_estimate` / `message_count` describe the conversation text after
-    /// the turn, so growth of the history afterwards can be added on top.
-    pub fn record_context_anchor(
-        &mut self,
-        provider_prompt: u64,
-        sent_estimate: u64,
-        full_estimate: u64,
-        local_estimate: u64,
-        message_count: usize,
-    ) {
-        if provider_prompt == 0 || sent_estimate == 0 || full_estimate == 0 {
-            return;
+    /// 一次 usage 都没收到过（`last_prompt_tokens == 0`）才退回本地估算
+    /// `local_estimate`。
+    pub fn context_occupancy(&self, local_live: Option<u64>, local_estimate: u64) -> u64 {
+        if self.last_prompt_tokens == 0 {
+            return local_estimate;
         }
-        let scaled = provider_prompt.saturating_mul(full_estimate) / sent_estimate;
-        self.anchor_tokens = scaled.max(full_estimate);
-        self.anchor_estimate = local_estimate;
-        self.anchor_message_count = message_count;
-    }
-
-    /// Size of the whole conversation in tokens, for a conversation whose
-    /// current local (text-only) estimate is `local_estimate` and which has
-    /// `message_count` messages.
-    ///
-    /// The anchor is the only provider-numbered floor there is; from there the
-    /// history only grows, so the growth of the local estimate since the anchor
-    /// is added on top. A conversation that lost messages since (the anchor no
-    /// longer describes it) falls back to the local estimate alone.
-    pub fn context_occupancy(&self, local_estimate: u64, message_count: usize) -> u64 {
-        let anchored = if self.anchor_tokens > 0 && message_count >= self.anchor_message_count {
-            self.anchor_tokens
-                .saturating_add(local_estimate.saturating_sub(self.anchor_estimate))
-        } else {
-            0
-        };
-        local_estimate.max(anchored)
+        let growth = local_live
+            .filter(|_| self.last_prompt_estimate > 0)
+            .map(|live| live.saturating_sub(self.last_prompt_estimate))
+            .unwrap_or(0);
+        self.last_prompt_tokens.saturating_add(growth)
     }
 }
 
@@ -5499,11 +5667,20 @@ pub fn estimate_messages_tokens(
             .get("role")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
-        let content = message
-            .get("content")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let content_tokens = estimate_tokens(content) + 4;
+        // `content` 可能是字符串，也可能是带图片的多模态数组（见
+        // `app::prompt`）：数组只算文字段，图片本身不按字符折 token。
+        let content_tokens = match message.get("content") {
+            Some(serde_json::Value::String(text)) => estimate_tokens(text) + 4,
+            Some(serde_json::Value::Array(parts)) => {
+                parts
+                    .iter()
+                    .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+                    .map(estimate_tokens)
+                    .sum::<u64>()
+                    + 4
+            }
+            _ => 4,
+        };
         match role {
             "system" => breakdown.system += content_tokens,
             "tool" => breakdown.tool_results += content_tokens,
@@ -5524,9 +5701,29 @@ pub fn estimate_messages_tokens(
     breakdown
 }
 
+/// 一条请求消息的正文：`content` 是字符串就用它，是多模态数组（文字段 + 图片段）就
+/// 把文字段拼起来。历史压缩与摘要都按这一份文字走。
+pub fn message_content_text(message: &serde_json::Value) -> String {
+    match message.get("content") {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 /// `0.64` → `"64%"`.
 pub fn format_percent(fraction: f32) -> String {
     format!("{:.0}%", (fraction.clamp(0.0, 1.0) * 100.0).round())
+}
+
+/// `0.997` → `"99.7%"`：缓存命中率这种「99.x 和 100 混在一起就看不出来」的比值用
+/// 一位小数，避免 99.7% 被四舍五入成「100%」。
+pub fn format_percent_tenth(fraction: f32) -> String {
+    format!("{:.1}%", fraction.clamp(0.0, 1.0) * 100.0)
 }
 
 /// Rough token usage of a persisted conversation (message text, thinking,
@@ -5573,6 +5770,99 @@ pub fn format_token_count(tokens: u64) -> String {
         }
     } else {
         tokens.to_string()
+    }
+}
+
+/// 输出速度的滑动窗口（秒）：只看最近这么长时间里流出的 token。
+pub const SPEED_WINDOW_SECS: f64 = 2.0;
+/// 至少要观察这么久才给数字：刚开头的半秒里窗口太短，算出来的速度会乱跳。
+const SPEED_MIN_SPAN_SECS: f64 = 0.5;
+/// 样本上限（33ms 一帧时，2 秒窗口只有 60 个样本；放宽只是防异常调用把内存撑大）。
+const MAX_SPEED_SAMPLES: usize = 512;
+
+/// 模型输出速度（token/s）：滑动窗口内的平均，供输入框下方的「输出 200 token/s」。
+///
+/// 观测由界面按帧喂进来（`now` 秒 + 这一轮已经流出的 token 总数）：窗口外的样本
+/// 滑掉，但留一个落在窗口左边缘之前的样本当基准，所以数字覆盖的是整段窗口，而不是
+/// 最后一帧的抖动。
+#[derive(Debug, Default)]
+pub struct OutputSpeed {
+    samples: VecDeque<(f64, u64)>,
+}
+
+impl OutputSpeed {
+    /// 喂一次观测：`now` 是这一刻（秒，同一轮内单调递增），`tokens` 是这一轮已经
+    /// 流出的 token 总数。
+    pub fn record(&mut self, now: f64, tokens: u64) {
+        // 同一时刻 / 时间回退的样本直接盖掉：算速度要时间差。
+        while self.samples.back().is_some_and(|&(t, _)| t >= now) {
+            self.samples.pop_back();
+        }
+        self.samples.push_back((now, tokens));
+        self.trim(now);
+    }
+
+    /// 当前速度（token/s）。窗口里没有新流出的 token（模型在思考、在跑工具）就是
+    /// `None` —— 界面据此把数字收起来，不留一个过期的速度挂在那儿。
+    pub fn speed(&mut self, now: f64) -> Option<f32> {
+        self.trim(now);
+        let &(start, tokens_at_start) = self.samples.front()?;
+        let &(last, tokens) = self.samples.back()?;
+        // 最后一次观测已经过了窗口：这段时间什么都没流出来。
+        if now - last > SPEED_WINDOW_SECS {
+            return None;
+        }
+        let span = now - start;
+        if span < SPEED_MIN_SPAN_SECS || tokens <= tokens_at_start {
+            return None;
+        }
+        let rate = (tokens - tokens_at_start) as f32 / span as f32;
+        (rate >= 0.5).then_some(rate)
+    }
+
+    /// 丢掉窗口外的样本，保留窗口左边缘之前的第一个样本当基准。
+    fn trim(&mut self, now: f64) {
+        while self.samples.len() > 2 && now - self.samples[1].0 > SPEED_WINDOW_SECS {
+            self.samples.pop_front();
+        }
+        while self.samples.len() > MAX_SPEED_SAMPLES {
+            self.samples.pop_front();
+        }
+    }
+}
+
+/// 界面上的速度刷新间隔（秒）：这个数字每秒才变一次。
+///
+/// 界面是 33ms 一帧地刷的，逐帧换数字只会抖得看不清；中间的帧沿用上一次算出来的
+/// 速度，等满一秒再换。
+pub const SPEED_REFRESH_SECS: f64 = 1.0;
+
+/// 速度刷新的节拍：`due(now)` 说这一刻该不该重新算速度，并排下一次的刷新时刻。
+///
+/// 第一次调用立刻触发（刚出字就干等一秒不合适），之后每隔 [`SPEED_REFRESH_SECS`]
+/// 触发一次。
+#[derive(Debug, Default)]
+pub struct SpeedTicker {
+    next_at: f64,
+}
+
+impl SpeedTicker {
+    /// 这一刻要不要刷新速度显示。
+    pub fn due(&mut self, now: f64) -> bool {
+        if now < self.next_at {
+            return false;
+        }
+        self.next_at = now + SPEED_REFRESH_SECS;
+        true
+    }
+}
+
+/// 输出速度的显示文本：`200 token/s`、`6.5 token/s`。
+pub fn format_token_speed(tps: f32) -> String {
+    if tps >= 10.0 {
+        format!("{} token/s", tps.round() as u64)
+    } else {
+        format!("{tps:.1} token/s")
     }
 }
 
@@ -6086,7 +6376,7 @@ mod tests {
             reasoning_tokens: 0,
         };
         stats.record_usage(2, &usage);
-        stats.record_last_request(&usage);
+        stats.record_last_request(&usage, 800);
         assert_eq!(stats.model_calls, 2);
         assert_eq!(stats.prompt_tokens, 1000);
         assert_eq!(stats.total_tokens, 1200);
@@ -6102,7 +6392,7 @@ mod tests {
             reasoning_tokens: 30,
         };
         stats.record_usage(1, &usage2);
-        stats.record_last_request(&usage2);
+        stats.record_last_request(&usage2, 1200);
         assert_eq!(stats.model_calls, 3);
         assert_eq!(stats.prompt_tokens, 2500);
         assert_eq!(stats.cached_tokens, 1800);
@@ -6121,14 +6411,14 @@ mod tests {
             reasoning_tokens: 0,
         };
         stats.record_usage(3, &summed);
-        stats.record_last_request(&usage2);
+        stats.record_last_request(&usage2, 1200);
         assert_eq!(stats.model_calls, 6);
         assert_eq!(stats.last_prompt_tokens, 1500);
         assert!((stats.cache_hit_rate().unwrap() - 0.8).abs() < 0.001);
         // Zero usage still counts the call but records nothing else.
         let before = stats.clone();
         stats.record_usage(1, &crate::model::api::Usage::default());
-        stats.record_last_request(&crate::model::api::Usage::default());
+        stats.record_last_request(&crate::model::api::Usage::default(), 0);
         assert_eq!(stats.model_calls, before.model_calls + 1);
         assert_eq!(stats.total_tokens, before.total_tokens);
         assert_eq!(stats.last_prompt_tokens, before.last_prompt_tokens);
@@ -6151,32 +6441,29 @@ mod tests {
     }
 
     #[test]
-    fn context_occupancy_keeps_the_provider_watermark_and_adds_growth() {
+    fn context_occupancy_is_the_provider_count_plus_the_live_growth() {
         let mut stats = ConversationStats::default();
-        // Nothing measured yet: the local estimate is all there is.
-        assert_eq!(stats.context_occupancy(30_000, 4), 30_000);
-        // A compaction turn: the provider counted 50k for the request our
-        // estimate put at 14k, while the complete request would have been 30k.
-        // The whole conversation is thus 50k * 30k / 14k ≈ 107k, not 50k — and
-        // certainly not the 14k the compacted request looked like.
-        stats.record_context_anchor(50_000, 14_000, 30_000, 12_000, 4);
-        assert_eq!(stats.anchor_tokens, 107_142);
-        let after_compaction = stats.context_occupancy(12_000, 4);
-        assert_eq!(after_compaction, 107_142);
-        // Two messages later the history has grown by 5k of text: the anchor
-        // grows with it instead of collapsing back to the sent request.
-        assert_eq!(stats.context_occupancy(17_000, 6), 112_142);
-        // A conversation that lost messages no longer matches the anchor.
-        assert_eq!(stats.context_occupancy(9_000, 2), 9_000);
-        // The anchor rides on top of the local estimate: whatever the text
-        // grows to, the provider-scale watermark grows with it.
-        assert_eq!(stats.context_occupancy(200_000, 6), 107_142 + (200_000 - 12_000));
-        // Incomplete numbers never move the anchor.
-        let before = stats.clone();
-        stats.record_context_anchor(0, 14_000, 30_000, 12_000, 4);
-        stats.record_context_anchor(50_000, 0, 30_000, 12_000, 4);
-        stats.record_context_anchor(50_000, 14_000, 0, 12_000, 4);
-        assert_eq!(stats, before);
+        // 一次 usage 都没收到过：只有本地估算。
+        assert_eq!(stats.context_occupancy(None, 30_000), 30_000);
+        assert_eq!(stats.context_occupancy(Some(12_000), 30_000), 30_000);
+        // 提供方为这份请求数出 15_500，我们的估算当时是 42_000（中文按字折 token
+        // 会高估）：占用就是提供方的 15_500，不是估算的 42_000。
+        let usage = crate::model::api::Usage {
+            prompt_tokens: 15_500,
+            ..Default::default()
+        };
+        stats.record_last_request(&usage, 42_000);
+        assert_eq!(stats.context_occupancy(None, 42_000), 15_500);
+        // 本轮正在跑：即将发出的请求估算是 45_000，比配对那份多了 3_000 ——
+        // 涨出来的 3_000 加在提供方的数字上（本地估算偏高只会让差值偏大，不会
+        // 把提供方的数字换掉）。
+        assert_eq!(stats.context_occupancy(Some(45_000), 42_000), 18_500);
+        // 没有增长（估算比配对那份还小）就只报提供方的数字。
+        assert_eq!(stats.context_occupancy(Some(40_000), 42_000), 15_500);
+        // 没记到配对的估算（老数据 / 没有上下文报告的一轮）：差值无意义，不加。
+        let mut stale = ConversationStats::default();
+        stale.record_last_request(&usage, 0);
+        assert_eq!(stale.context_occupancy(Some(45_000), 42_000), 15_500);
     }
 
     #[test]
@@ -6189,6 +6476,10 @@ mod tests {
         assert_eq!(format_token_count(512_000), "512K");
         assert_eq!(format_token_count(1_000_000), "1M");
         assert_eq!(format_token_count(1_250_000), "1.2M");
+        // 缓存命中率保留一位小数：99.6% 不该被说成「100%」。
+        assert_eq!(format_percent_tenth(0.996), "99.6%");
+        assert_eq!(format_percent_tenth(0.64), "64.0%");
+        assert_eq!(format_percent_tenth(1.4), "100.0%");
 
         let mut conv = Conversation::new(
             "c4",
@@ -6205,6 +6496,74 @@ mod tests {
         let after = tokens + 4 + estimate_tokens("测试");
         conv.messages.push(AiMessage::user("测试"));
         assert_eq!(conversation_tokens(&conv), after);
+    }
+
+    #[test]
+    fn output_speed_averages_a_sliding_window() {
+        let mut speed = OutputSpeed::default();
+        // 没有观测，或者观测时间还不够长：不给数字。
+        assert_eq!(speed.speed(0.0), None);
+        speed.record(0.0, 0);
+        assert_eq!(speed.speed(0.2), None);
+        // 稳定 100 token/s：0.5 秒里流出 50 token。
+        for step in 1..=6u64 {
+            speed.record(step as f64 * 0.1, step * 10);
+        }
+        let rate = speed.speed(0.6).unwrap();
+        assert!((rate - 100.0).abs() < 0.5, "rate = {rate}");
+        // 提到 300 token/s：窗口滑过低速的那段，数字跟上新速度。
+        let mut t = 0.6;
+        let mut tokens = 60u64;
+        for _ in 0..40 {
+            t += 0.1;
+            tokens += 30;
+            speed.record(t, tokens);
+        }
+        let rate = speed.speed(t).unwrap();
+        assert!((rate - 300.0).abs() < 5.0, "rate = {rate}");
+        // 停止输出：先变小，满一个窗口之后不再报数字。
+        let fading = speed.speed(t + 1.0).unwrap();
+        assert!(fading < rate, "fading = {fading}");
+        assert_eq!(speed.speed(t + SPEED_WINDOW_SECS + 0.1), None);
+    }
+
+    #[test]
+    fn output_speed_stays_quiet_when_nothing_streams() {
+        let mut speed = OutputSpeed::default();
+        // 时间在走、token 没变多（模型在思考 / 在跑工具）：不给速度。
+        speed.record(0.0, 0);
+        speed.record(0.6, 0);
+        assert_eq!(speed.speed(0.6), None);
+        // 再流出 60 token：速度按实际观测时长算，之后随窗口淡出。
+        speed.record(1.2, 60);
+        let rate = speed.speed(1.2).unwrap();
+        assert!((rate - 50.0).abs() < 0.5, "rate = {rate}");
+        assert!(speed.speed(2.5).unwrap() < rate);
+        assert_eq!(speed.speed(3.3), None);
+        // 显示文本：两位以上取整，一位小数留给很慢的输出。
+        assert_eq!(format_token_speed(200.4), "200 token/s");
+        assert_eq!(format_token_speed(1000.0), "1000 token/s");
+        assert_eq!(format_token_speed(6.54), "6.5 token/s");
+    }
+
+    #[test]
+    fn speed_ticker_refreshes_once_a_second() {
+        let mut ticker = SpeedTicker::default();
+        // 第一帧就给出一个数字（此时窗口还不够长，速度为 None，界面不显示）。
+        assert!(ticker.due(0.0));
+        // 中间那些 33ms 的帧不刷新。
+        assert!(!ticker.due(0.033));
+        assert!(!ticker.due(0.5));
+        assert!(!ticker.due(0.999));
+        // 满一秒才换下一个数字。
+        assert!(ticker.due(1.0));
+        assert!(!ticker.due(1.033));
+        assert!(!ticker.due(1.9));
+        assert!(ticker.due(2.0));
+        // 卡了一帧（两次调用间隔超过一秒）也不会漏拍：立刻刷新并重新排期。
+        assert!(ticker.due(3.5));
+        assert!(!ticker.due(3.6));
+        assert!(ticker.due(4.5));
     }
 
     #[test]
@@ -6249,6 +6608,31 @@ mod tests {
         conv.title_auto = true;
         assert!(!conv.accepts_auto_title(&provisional));
         assert!(!conv.accepts_auto_title("客户列表导出"));
+    }
+
+    #[test]
+    fn a_greeting_first_message_does_not_lock_the_title() {
+        // 首条消息只有一句「hi」：推不出话题，不给模型送（原文为空）。
+        let mut conv = Conversation::new(
+            "c9",
+            "新对话",
+            PermissionMode::default(),
+            ChatMode::default(),
+            Vec::new(),
+            1,
+        );
+        conv.push_user_request("hi", 10);
+        assert_eq!(title_source(&conv), None);
+        // 用户说到正题之后：原文带上这句话，临时标题（上一轮退回的占位名）可以再推一次。
+        conv.push_user_request("把客户列表加一个导出按钮", 20);
+        let source = title_source(&conv).expect("有话题的原文");
+        assert!(source.contains("导出按钮"));
+        let provisional = title_from_text(&source);
+        assert!(conv.accepts_auto_title(&provisional));
+        // 模型起的名字（title_auto）不再被改写。
+        conv.title = "客户导出".to_string();
+        conv.title_auto = true;
+        assert!(!conv.accepts_auto_title(&provisional));
     }
 
     #[test]
@@ -6347,8 +6731,8 @@ mod tests {
     }
 
     #[test]
-    fn final_output_only_covers_team_chats_and_named_collaborators() {
-        // 普通编程对话：保留过程时间线。
+    fn chat_bubble_covers_team_chats_and_named_collaborators() {
+        // 普通编程对话：正文直排，不是聊天气泡。
         let mut conv = Conversation::new(
             "c1",
             "客户跟进表",
@@ -6357,15 +6741,15 @@ mod tests {
             Vec::new(),
             1,
         );
-        assert!(!conv.shows_final_output_only());
+        assert!(!conv.uses_chat_bubble());
 
-        // 普通 / 开发者模式点名了团队成员（「拉群协作」）：只留最终输出。
+        // 普通 / 开发者模式点名了团队成员（「拉群协作」）：按聊天气泡展示。
         assert_eq!(conv.toggle_team_member("fe"), TeamPickOutcome::Picked);
-        assert!(conv.shows_final_output_only());
+        assert!(conv.uses_chat_bubble());
         assert_eq!(conv.toggle_team_member("fe"), TeamPickOutcome::Unpicked);
-        assert!(!conv.shows_final_output_only());
+        assert!(!conv.uses_chat_bubble());
 
-        // 员工单聊 / 员工群聊：本身就只显示最终输出。
+        // 员工单聊 / 员工群聊：本身就是聊天气泡。
         let mut direct = Conversation::new(
             "c2",
             "小码",
@@ -6377,7 +6761,7 @@ mod tests {
         direct.kind = TeamChatKind::Direct {
             member: "fe".to_string(),
         };
-        assert!(direct.shows_final_output_only());
+        assert!(direct.uses_chat_bubble());
 
         let mut group = Conversation::new(
             "c3",
@@ -6390,7 +6774,7 @@ mod tests {
         group.kind = TeamChatKind::Group {
             members: vec!["pm".to_string(), "fe".to_string()],
         };
-        assert!(group.shows_final_output_only());
+        assert!(group.uses_chat_bubble());
     }
 
     #[test]
@@ -7775,6 +8159,63 @@ mod tests {
     }
 
     #[test]
+    fn an_untouched_new_chat_is_reused_instead_of_opening_more() {
+        let mut store = ChatStore::default();
+        store.ensure_project("/local/a", "a", 10);
+        let welcome = vec![AiMessage::ai("新对话已创建。")];
+        let unbound = store.create_unbound_conversation(
+            "新对话",
+            PermissionMode::AutoEdit,
+            ChatMode::Edit,
+            welcome.clone(),
+            100,
+        );
+        // 刚开出来、还没聊过：就是那条「还没动过的新对话」。
+        assert_eq!(
+            store.untouched_unbound_conversation().map(|c| c.id.clone()),
+            Some(unbound.clone())
+        );
+        // 聊过一句之后不再是新对话：再点「新对话」得开新的。
+        store
+            .conversation_mut(&unbound)
+            .unwrap()
+            .messages
+            .push(AiMessage::user("写个登录页"));
+        assert!(store.untouched_unbound_conversation().is_none());
+
+        // 项目里同理：只有没聊过、又不是员工单聊 / 群聊的那条才复用。
+        let project = store.project_index("/local/a").unwrap();
+        let chat = store.create_conversation(
+            project,
+            "新对话",
+            PermissionMode::AutoEdit,
+            ChatMode::Edit,
+            welcome.clone(),
+            200,
+        );
+        assert_eq!(
+            store.untouched_conversation_in(project).map(|c| c.id.clone()),
+            Some(chat.clone())
+        );
+        // 员工单聊的开场白在，但它不是普通新对话。
+        let direct = store.create_conversation(
+            project,
+            "小艾",
+            PermissionMode::AutoEdit,
+            ChatMode::Edit,
+            welcome,
+            300,
+        );
+        store.conversation_mut(&direct).unwrap().kind = TeamChatKind::Direct {
+            member: "m1".to_string(),
+        };
+        assert_eq!(
+            store.untouched_conversation_in(project).map(|c| c.id.clone()),
+            Some(chat)
+        );
+    }
+
+    #[test]
     fn a_temp_workspace_sticks_to_one_unbound_chat_until_it_joins_a_project() {
         let mut store = ChatStore::default();
         store.ensure_project("/local/a", "a", 10);
@@ -7885,6 +8326,38 @@ mod tests {
             Some("/tmp/gone".to_string())
         );
         assert!(!store.project_is_deleted("/tmp/gone"));
+    }
+
+    #[test]
+    fn a_new_chat_that_picked_a_workspace_reports_that_project() {
+        let mut store = ChatStore::default();
+        store.ensure_project("/local/a", "a", 10);
+        let unbound = store.create_unbound_conversation(
+            "新对话",
+            PermissionMode::AutoEdit,
+            ChatMode::Edit,
+            Vec::new(),
+            100,
+        );
+        // 还没选工作区：输入框左下角写「选择工作区」，读到的「项目」是未绑定桶。
+        assert!(store.conversation_is_unbound(&unbound));
+        assert_eq!(
+            store.find_conversation_project(&unbound).as_deref(),
+            Some(UNBOUND_PROJECT_KEY)
+        );
+
+        // 在新对话首页挑了已有项目（还没聊过一句）：入口读到的就是那个项目，
+        // 写项目名与它的路径 —— 选过的工作区要看得见，不能选完就消失。
+        let project = store.project_index("/local/a").unwrap();
+        assert!(store.bind_conversation_to_project(&unbound, project));
+        assert!(!store.conversation_is_unbound(&unbound));
+        assert_eq!(
+            store.find_conversation_project(&unbound).as_deref(),
+            Some("/local/a")
+        );
+        let bound = store.project("/local/a").unwrap();
+        assert_eq!(bound.name, "a");
+        assert_eq!(store.active_conversation.as_deref(), Some(unbound.as_str()));
     }
 
     #[test]
@@ -8893,12 +9366,13 @@ mod tests {
                 "按当前筛选导出 xlsx",
                 ItemPriority::High,
                 None,
+                None,
                 100,
             )
             .expect("a non-empty title creates a requirement");
         assert_eq!(req, "req_1");
         let todo = project
-            .add_todo("补导出单测", Some(&req), Some("pm"), 200)
+            .add_todo("补导出单测", Some(&req), Some("pm"), None, 200)
             .expect("a non-empty text creates a to-do");
         assert_eq!(todo, "todo_1");
         assert_eq!(
@@ -8906,11 +9380,37 @@ mod tests {
             Some(req.clone())
         );
         // 空标题 / 空待办一律不建。
-        assert!(project.add_requirement("   ", "", ItemPriority::Low, None, 300).is_none());
-        assert!(project.add_todo("", None, None, 300).is_none());
+        assert!(project.add_requirement("   ", "", ItemPriority::Low, None, None, 300).is_none());
+        assert!(project.add_todo("", None, None, None, 300).is_none());
         // 关联不存在的需求时只记待办本身。
-        let orphan = project.add_todo("清理旧封装", Some("req_404"), None, 300).unwrap();
+        let orphan = project.add_todo("清理旧封装", Some("req_404"), None, None, 300).unwrap();
         assert!(project.todo(&orphan).unwrap().requirement_id.is_none());
+
+        // 对话记下的条目：记着来源对话，按对话计未完成的条目数；项目详情里建的
+        // （`conversation_id == None`）只算在项目里，不算进任何一条对话。
+        let scoped_req = project
+            .add_requirement("对话里的需求", "", ItemPriority::Medium, Some("ai"), Some("conv_1"), 400)
+            .unwrap();
+        let scoped_todo = project
+            .add_todo("对话里的待办", None, Some("ai"), Some("conv_1"), 400)
+            .unwrap();
+        assert_eq!(
+            project.requirement(&scoped_req).unwrap().conversation_id.as_deref(),
+            Some("conv_1")
+        );
+        assert_eq!(
+            project.todo(&scoped_todo).unwrap().conversation_id.as_deref(),
+            Some("conv_1")
+        );
+        assert_eq!(project.open_item_count_in_conversation("conv_1"), 2);
+        assert_eq!(project.open_item_count_in_conversation("conv_2"), 0);
+        // 项目级条目不计进任何对话，但项目级的计数照样算上它。
+        assert_eq!(project.open_item_count(), 5);
+        // 做完一条：对话里的计数跟着减。
+        assert!(project.toggle_todo(&scoped_todo));
+        assert_eq!(project.open_item_count_in_conversation("conv_1"), 1);
+        assert!(project.remove_requirement(&scoped_req));
+        assert_eq!(project.open_item_count_in_conversation("conv_1"), 0);
 
         // 提示词里读到还没做完的条目，不列已实现的。
         let context = project.items_prompt_context();
@@ -8982,10 +9482,10 @@ mod tests {
         project.team.members.clear();
 
         let req = project
-            .add_requirement("旧标题", "旧描述", ItemPriority::Low, None, 100)
+            .add_requirement("旧标题", "旧描述", ItemPriority::Low, None, None, 100)
             .expect("a non-empty title creates a requirement");
         let todo = project
-            .add_todo("旧待办", None, None, 100)
+            .add_todo("旧待办", None, None, None, 100)
             .expect("a non-empty text creates a to-do");
 
         // 弹窗里改一条需求：标题 / 描述 / 优先级一起写回，标题去掉首尾空白。
@@ -9095,5 +9595,53 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert!(load_drafts_from(&path).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_stamp_round_trips_with_the_message() {
+        // 一条回复的署名跟着它一起落盘：对话中途换了智能体，这条回复仍然挂着
+        // 当时作答的那位（名称、头像首字、标识色）。
+        let stamp = AgentStamp {
+            id: "codex".to_string(),
+            name: "Codex".to_string(),
+            initial: "C".to_string(),
+            hue: 0x2f6fed,
+        };
+        let message = AiMessage::ai("改好了").with_agent(Some(stamp.clone()));
+        let json = serde_json::to_string(&message).unwrap();
+        let back: AiMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.agent, Some(stamp));
+        assert_eq!(back.text, "改好了");
+    }
+
+    #[test]
+    fn legacy_message_without_agent_stamp_reads_as_none() {
+        // 老数据里没有 `agent` 字段：解析成 `None`，渲染时退回这条对话现在在用的
+        // 智能体，不会整条消息读不出来。
+        let back: AiMessage =
+            serde_json::from_str(r#"{"role":"ai","text":"旧回复"}"#).unwrap();
+        assert!(back.agent.is_none());
+        assert_eq!(back.text, "旧回复");
+    }
+
+    #[test]
+    fn agent_stamp_uses_the_display_name_and_initial_of_the_profile() {
+        let mut profile = crate::core::prefs::AgentProfile::default();
+        profile.name = "  ".to_string();
+        let stamp = AgentStamp::of(&profile);
+        // 名称空白的档案：名称退回通用助手，头像首字也不是空白。
+        assert_eq!(stamp.name, profile.display_name());
+        assert!(!stamp.name.trim().is_empty());
+        assert_eq!(stamp.initial, profile.initial());
+        assert!(!stamp.initial.trim().is_empty());
+
+        profile.id = "qa".to_string();
+        profile.name = " 测试助手 ".to_string();
+        profile.hue = 0x112233;
+        let stamp = AgentStamp::of(&profile);
+        assert_eq!(stamp.id, "qa");
+        assert_eq!(stamp.name, "测试助手");
+        assert_eq!(stamp.initial, "测");
+        assert_eq!(stamp.hue, 0x112233);
     }
 }

@@ -276,7 +276,7 @@ impl App {
         true
     }
 
-    /// 运行一个目标。已在运行就忽略（按钮此时是「停止」）；小程序预览目标不是进程，
+    /// 运行一个目标。已在运行就忽略（按钮此时是「停止」）；应用预览目标不是进程，
     /// 走原来的打开预览。
     pub(crate) fn run_target_start(
         &mut self,
@@ -508,7 +508,7 @@ impl App {
         cx.notify();
     }
 
-    /// 停止一个目标（整组进程；小程序预览目标 = 关掉预览面板）。
+    /// 停止一个目标（整组进程；应用预览目标 = 关掉预览面板）。
     pub(crate) fn run_target_stop(&mut self, target_id: &str, cx: &mut Context<Self>) {
         if let Some(target) = self.run_target_for(target_id) {
             if target.kind == RunTargetKind::MiniApp {
@@ -567,7 +567,7 @@ impl App {
     }
 
     /// 有会话活着时起一个刷新 ticker：只在状态 / 日志 / 秒数变了才重绘，全部退出后
-    /// 自己停掉（和 `ensure_spin_ticker` 同一个写法，不新增常驻定时器）。
+    /// 自己停掉（跟着实体走的重绘循环，不新增常驻定时器）。
     pub(crate) fn ensure_run_ticker(&mut self, cx: &mut Context<Self>) {
         if self.run_tick_active || !self.any_live_run() {
             return;

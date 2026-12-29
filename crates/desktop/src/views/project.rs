@@ -1348,8 +1348,18 @@ fn files_tab(app: &mut App, project: &chat::Project, cx: &mut Context<App>) -> A
 
 fn artifacts_tab(app: &mut App, detail: &ProjectDetail, cx: &mut Context<App>) -> AnyElement {
     let dir = prefs::project_artifacts_dir(&detail.path);
-    let dir_text = dir.display().to_string();
     let local = !detail.path.starts_with("ssh://");
+    // 远程项目的产物在远端工作区里面（要改的那个仓库下 `.aiapp/artifacts/`），本机盘上
+    // 那份目录里什么都没有 —— 路径照远端写，别把人指到一个空的本地目录。
+    let dir_text = if local {
+        dir.display().to_string()
+    } else {
+        format!(
+            "{}（{}）",
+            crate::remote::artifacts::ARTIFACTS_REL,
+            crate::ui::i18n::tr("远端工作区内", "inside the remote workspace")
+        )
+    };
     let dir_for_open = dir.clone();
 
     let mut list = v_flex().w_full().gap(px(5.));
@@ -1375,10 +1385,17 @@ fn artifacts_tab(app: &mut App, detail: &ProjectDetail, cx: &mut Context<App>) -
                     theme::INK_3,
                 ))
                 .child(ui::t(
-                    crate::ui::i18n::tr(
-                        "把构建结果、截图或导出文件放进上面的产物目录即可在这里看到。",
-                        "Put build results, screenshots or exports into the artifacts folder above to see them here.",
-                    ),
+                    if local {
+                        crate::ui::i18n::tr(
+                            "把构建结果、截图或导出文件放进上面的产物目录即可在这里看到。",
+                            "Put build results, screenshots or exports into the artifacts folder above to see them here.",
+                        )
+                    } else {
+                        crate::ui::i18n::tr(
+                            "远端出稿后写在工作区的 .aiapp/artifacts/ 里，点「刷新」就会列在这里。",
+                            "Drafts written on the remote host land in the workspace's .aiapp/artifacts/ — hit Refresh to list them here.",
+                        )
+                    },
                     10.5,
                     theme::INK_4,
                 )),
@@ -1460,7 +1477,7 @@ fn artifacts_tab(app: &mut App, detail: &ProjectDetail, cx: &mut Context<App>) -
                     .px(px(10.))
                     .child(ui::icon(IconName::RotateCw, 12., theme::INK_3))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.refresh_project_detail();
+                        this.refresh_project_detail(cx);
                         cx.notify();
                     })),
                 )

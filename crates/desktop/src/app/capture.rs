@@ -90,6 +90,12 @@ impl App {
                 .unwrap_or_default(),
             existing,
             existing_skills,
+            employees: project
+                .team
+                .roster()
+                .iter()
+                .map(|member| (member.id.clone(), member.name().to_string()))
+                .collect(),
         }
     }
 

@@ -2598,7 +2598,7 @@ fn commit_box(
                         // 没有改动：没东西可生成，按钮置灰。
                         .when(!can_generate, |s| s.text_color(c(theme::INK_4)))
                         .when(message_pending, |s| {
-                            s.child(ui::spinning_icon(IconName::LoaderCircle, 10., theme::INK_4))
+                            s.child(ui::spinning_icon(cx, IconName::LoaderCircle, 10., theme::INK_4))
                         })
                         .child(if message_pending {
                             crate::ui::i18n::tr("生成中…", "Drafting…")
@@ -2643,6 +2643,7 @@ fn commit_box(
                         })
                         .child(if busy {
                             ui::spinning_icon(
+                                cx,
                                 IconName::LoaderCircle,
                                 12.,
                                 if primary_enabled {

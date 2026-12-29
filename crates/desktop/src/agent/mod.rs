@@ -554,6 +554,8 @@ pub fn agent_tool_definitions(permission: PermissionMode, mode: ChatMode) -> Vec
     // 项目能力沉淀：任何模式都可用（它只往项目自己的 store / `.aiapp/skills/` 写，
     // 不动工作区代码，所以不受权限模式限制；只读模式也照着「高置信度自动落盘」走）。
     tools.push(capture::tool_definition());
+    // 员工记忆：记在某位员工名下的经验 / 教训（同样是项目自己的 store，不动工作区）。
+    tools.push(capture::employee_tool_definition());
     // 项目需求与待办：同样只往项目自己的 store 里记条目（不动工作区代码），任何
     // 权限模式都可用。
     tools.push(items::tool_definition());
@@ -1332,6 +1334,34 @@ fn run_loop(
                         state.messages.push(tool_message(call, content));
                     }
                 }
+                capture::EMPLOYEE_MEMORY_TOOL => {
+                    trace.kind = crate::chat::ToolKind::Capture;
+                    // 只读的团队成员不能给自己 / 同事写记忆：记忆由主 agent 在
+                    // 汇总之后写（不然每个成员都会顺手写几条，档案就脏了）。
+                    if state.sub_agent {
+                        let result = crate::ui::i18n::tr(
+                            "Error: 你是团队成员，不能写员工记忆；请把经验汇报给组长，由它记下来。",
+                            "Error: you are a team member and cannot write member memories; report what you learned to the lead, and it will record it.",
+                        )
+                        .to_string();
+                        preview = make_preview(&result);
+                        trace.failed = true;
+                        state.messages.push(tool_message(call, result));
+                    } else {
+                        let content =
+                            capture::remember_for_employee(&state.capture, &call.arguments);
+                        if content.contains("\"rejected\"") {
+                            trace.failed = true;
+                        } else if let Some(employee) = serde_json::from_str::<serde_json::Value>(&content)
+                            .ok()
+                            .and_then(|value| value.get("employee").and_then(|name| name.as_str()).map(str::to_string))
+                        {
+                            trace.target = employee;
+                        }
+                        preview = make_preview(&content);
+                        state.messages.push(tool_message(call, content));
+                    }
+                }
                 items::ITEMS_TOOL => {
                     trace.kind = crate::chat::ToolKind::ProjectItem;
                     // 只读的团队成员没有这个工具，也不该给项目里记东西。
@@ -1602,8 +1632,8 @@ pub fn compact_messages_if_needed(
         .iter()
         .map(|message| {
             let role = message.get("role").and_then(Value::as_str).unwrap_or("user");
-            let content = message.get("content").and_then(Value::as_str).unwrap_or("");
-            let content = truncate_middle(content, 2_000);
+            let content = crate::chat::message_content_text(message);
+            let content = truncate_middle(&content, 2_000);
             format!("{role}: {content}")
         })
         .collect::<Vec<_>>()

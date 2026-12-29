@@ -12,7 +12,7 @@
 //! 两条路径都是「起一个短命子进程」，所以统一丢到后台线程执行，不阻塞 UI 线程；
 //! 每次提醒最多两个瞬时子进程、几百毫秒就退出，没有常驻状态，也没有缓存。
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::ui::i18n::tr;
 
@@ -163,7 +163,7 @@ fn notification_script(title: &str, body: &str) -> String {
 
 /// 起一个子进程跑到底，stdin / 输出都丢掉（后台提醒，不该往终端里打东西）。
 fn run(program: &str, args: &[&str]) -> bool {
-    Command::new(program)
+    crate::core::process::command(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -1086,7 +1086,7 @@ pub fn render_composer(
         .px(px(14.))
         .on_click(cx.listener(|this, _, window, cx| {
             let text = this.ws.ai_input.read(cx).value().to_string();
-            if text.trim().is_empty() {
+            if text.trim().is_empty() && this.pending_attachments().is_empty() {
                 return;
             }
             this.ws.ai_input.update(cx, |state, cx| {

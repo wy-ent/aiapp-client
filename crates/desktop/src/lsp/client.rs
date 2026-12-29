@@ -88,9 +88,9 @@ pub(crate) struct LspClient {
 }
 
 impl LspClient {
-    /// 在 `root` 里起 server（本地：直接 `Command::new(spec.id)`）。
+    /// 在 `root` 里起 server（本地：直接起 `spec.id` 这个可执行文件）。
     pub(crate) fn spawn(spec: &'static ServerSpec, root: &PathBuf) -> Result<Arc<LspClient>, String> {
-        let mut command = Command::new(spec.id);
+        let mut command = crate::core::process::command(spec.id);
         command.args(spec.args).current_dir(root);
         Self::from_command(spec, root, command)
     }

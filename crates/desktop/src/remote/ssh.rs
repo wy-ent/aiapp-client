@@ -5,6 +5,7 @@
 //! - Remote explorer: `find` over SSH.
 //! - Port forwarding: `ssh -N -L 127.0.0.1:<local>:127.0.0.1:<remote>` child processes.
 
+use std::collections::HashSet;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,20 @@ pub struct RemoteEntry {
     pub is_dir: bool,
     pub depth: usize,
 }
+
+/// 一次远程列举的结果：条目 + 「有没有被条数 / 深度上限砍掉」。
+///
+/// 截断必须是能被看见的：以前悄悄停在 400 条上，界面上只会表现为「有的文件不显示」。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteListing {
+    pub entries: Vec<RemoteEntry>,
+    pub truncated: bool,
+}
+
+/// 目录浏览器（[`list_remote_dir`]）一次最多拿多少条、最深几层。文件树按本地树的
+/// 上限走，见 [`list_remote_tree_dirs`]。
+const LIST_ENTRY_LIMIT: usize = 400;
+const LIST_MAX_DEPTH: usize = 3;
 
 pub fn shell_quote(value: &str) -> String {
     let mut out = String::from("'");
@@ -106,14 +121,14 @@ pub fn build_ssh_command(
             ssh_args.push("NumberOfPasswordPrompts=1".into());
             program = "sshpass".to_string();
             // sshpass -e reads SSHPASS from the environment.
-            let mut cmd = Command::new(&program);
+            let mut cmd = crate::core::process::command(&program);
             cmd.arg("-e");
             cmd.env("SSHPASS", password);
             return finish_ssh(cmd, &ssh_args, host, options, remote_command);
         }
     }
 
-    let cmd = Command::new(&program);
+    let cmd = crate::core::process::command(&program);
     finish_ssh(cmd, &ssh_args, host, options, remote_command)
 }
 
@@ -327,7 +342,7 @@ fn is_shell_safe(value: &str) -> bool {
 /// on some hosts is `fish` / `csh` — those reject `if …; then …; fi`, so the
 /// script would never run and the directory would look empty. Wrapping it in
 /// `sh -c '…'` keeps the listing working there too.
-fn posix_sh(script: &str) -> String {
+pub(crate) fn posix_sh(script: &str) -> String {
     format!("sh -c {}", shell_quote(script))
 }
 
@@ -353,6 +368,45 @@ pub fn remote_list_command_depth(dir: &str, depth: usize) -> String {
          find . -maxdepth {depth} {prune} -type d -print || echo {ERR_FIND_MARKER}; \
          echo {FILE_MARKER}; \
          find . -maxdepth {depth} {prune} \\( -type f -o -type l \\) -print || echo {ERR_FIND_MARKER}; \
+         else echo {ERR_CD_MARKER}; fi"
+    );
+    posix_sh(&script)
+}
+
+/// 文件树（[`list_remote_tree_dirs`]）用的列举命令：**一个过滤都不做** —— 隐藏项、
+/// `.git`、`node_modules` 都要显示（用户明确要求「一直显示，不管什么都要显示」）。
+///
+/// 不筛之后不能再整棵树 `find` 下去：`node_modules` / `.git` 动辄几万条，一次 SSH
+/// 输出会被撑爆、还会在条目上限处被砍得看不出规律。所以这里只列「根目录 +
+/// `subdirs`（已展开的目录）」各自的一层（`-maxdepth 1`），跟本地 `scan_dir` 一样
+/// 「没展开的目录不读子项」，深度与展开状态由本地 [`crate::workspace::target`] 决定。
+///
+/// 每个目录各接一段 `head -n`：单个目录条目再多，输出也有上界，`find` 会因为管道
+/// 关闭提前退出；截断本身由 [`parse_remote_listing`] 的 `truncated` 告诉界面。
+pub fn remote_tree_command(dir: &str, subdirs: &[String], per_dir_limit: usize) -> String {
+    let target = quote_remote_path(dir);
+    let limit = per_dir_limit.max(1) + 1;
+    let mut dirs_section = String::new();
+    let mut files_section = String::new();
+    // 根目录用 `.`，展开的子目录用 `./<相对路径>`：`find -print` 回来就带着
+    // `./` 前缀，解析时不用再拼前缀（解析器也只认 `./` 开头的行）。
+    let paths = std::iter::once(".".to_string())
+        .chain(subdirs.iter().map(|rel| format!("./{rel}")));
+    for path in paths {
+        let quoted = shell_quote(&path);
+        dirs_section.push_str(&format!(
+            "find {quoted} -maxdepth 1 -type d -print | head -n {limit}; "
+        ));
+        files_section.push_str(&format!(
+            "find {quoted} -maxdepth 1 \\( -type f -o -type l \\) -print | head -n {limit}; "
+        ));
+    }
+    let script = format!(
+        "if cd {target}; then \
+         if command -v find >/dev/null 2>&1; then \
+         echo {DIR_MARKER}; {dirs_section} \
+         echo {FILE_MARKER}; {files_section} \
+         else echo {ERR_FIND_MARKER}; fi; \
          else echo {ERR_CD_MARKER}; fi"
     );
     posix_sh(&script)
@@ -430,7 +484,9 @@ pub fn list_remote_dir(
     password: Option<&str>,
     dir: &str,
 ) -> Result<Vec<RemoteEntry>, String> {
-    list_remote_dir_at(host, password, dir, 4)
+    let dir = remote_dir_or_dot(dir);
+    let command = remote_list_command_depth(dir, 4);
+    Ok(list_remote_dir_at(host, password, dir, command, LIST_ENTRY_LIMIT, LIST_MAX_DEPTH)?.entries)
 }
 
 /// Direct children only. Used by the "open working directory" browser: the
@@ -441,17 +497,52 @@ pub fn list_remote_dir_shallow(
     password: Option<&str>,
     dir: &str,
 ) -> Result<Vec<RemoteEntry>, String> {
-    list_remote_dir_at(host, password, dir, 1)
+    let dir = remote_dir_or_dot(dir);
+    let command = remote_list_command_depth(dir, 1);
+    Ok(list_remote_dir_at(host, password, dir, command, LIST_ENTRY_LIMIT, LIST_MAX_DEPTH)?.entries)
 }
 
+/// 文件树列举：列根目录 + `subdirs`（已展开的目录，工作区相对路径）各自的一层。
+/// 条数 / 深度上限跟本地文件树一致（[`crate::workspace::TREE_ENTRY_LIMIT`] /
+/// [`crate::workspace::MAX_DEPTH`]），并把截断标记带回来给界面。
+pub fn list_remote_tree_dirs(
+    host: &HostConfig,
+    password: Option<&str>,
+    dir: &str,
+    subdirs: &[String],
+) -> Result<RemoteListing, String> {
+    let dir = remote_dir_or_dot(dir);
+    let command = remote_tree_command(dir, subdirs, crate::workspace::TREE_ENTRY_LIMIT);
+    list_remote_dir_at(
+        host,
+        password,
+        dir,
+        command,
+        crate::workspace::TREE_ENTRY_LIMIT,
+        crate::workspace::MAX_DEPTH,
+    )
+}
+
+/// 空目录字符串按当前目录 `.` 处理。
+fn remote_dir_or_dot(dir: &str) -> &str {
+    if dir.trim().is_empty() {
+        "."
+    } else {
+        dir.trim()
+    }
+}
+
+/// 跑一次列举命令，把 `find` 的输出解析成 [`RemoteListing`]。`find` 不可用
+/// （或登录 shell 把脚本搅了）时退到 `ls`，此时拿不到子目录，`truncated` 为 false。
 fn list_remote_dir_at(
     host: &HostConfig,
     password: Option<&str>,
     dir: &str,
-    depth: usize,
-) -> Result<Vec<RemoteEntry>, String> {
-    let dir = if dir.trim().is_empty() { "." } else { dir.trim() };
-    let out = run_remote(host, password, None, &remote_list_command_depth(dir, depth))?;
+    command: String,
+    max_entries: usize,
+    max_depth: usize,
+) -> Result<RemoteListing, String> {
+    let out = run_remote(host, password, None, &command)?;
     let text = out.output.as_str();
 
     if has_line(text, ERR_CD_MARKER) {
@@ -466,7 +557,10 @@ fn list_remote_dir_at(
         // mangled the script (fish / csh): degrade to `ls` so the browser still
         // works instead of claiming the directory is empty.
         if let Some(entries) = list_remote_dir_ls(host, password, dir) {
-            return Ok(entries);
+            return Ok(RemoteListing {
+                entries,
+                truncated: false,
+            });
         }
         return Err(remote_error(
             text,
@@ -474,17 +568,20 @@ fn list_remote_dir_at(
         ));
     }
 
-    let entries = parse_remote_entries(text);
-    if entries.is_empty() {
+    let listing = parse_remote_listing(text, max_entries, max_depth);
+    if listing.entries.is_empty() {
         // `find` may exist yet print nothing on exotic hosts; cross-check with
         // `ls` before telling the user the directory is empty.
         if let Some(entries) = list_remote_dir_ls(host, password, dir) {
             if !entries.is_empty() {
-                return Ok(entries);
+                return Ok(RemoteListing {
+                    entries,
+                    truncated: false,
+                });
             }
         }
     }
-    Ok(entries)
+    Ok(listing)
 }
 
 // -------------------------------------------------------------------------
@@ -786,6 +883,15 @@ pub fn list_remote_repos_with_branches(
 }
 
 pub fn parse_remote_entries(text: &str) -> Vec<RemoteEntry> {
+    parse_remote_listing(text, LIST_ENTRY_LIMIT, LIST_MAX_DEPTH).entries
+}
+
+/// 按调用方给的条数 / 深度上限解析远程列举输出（文件树用本地树的上限，浏览器用
+/// [`LIST_ENTRY_LIMIT`] / [`LIST_MAX_DEPTH`]）。
+///
+/// 截断先排后排：`find` 回来的顺序跟目录深度无关，边读边砍会把某一层的条目整片
+/// 丢掉；先按「浅的在前」排好，再砍掉超出上限的深层条目。
+pub fn parse_remote_listing(text: &str, max_entries: usize, max_depth: usize) -> RemoteListing {
     // Two accepted shapes:
     // - marker sections: `AIAPP_DIRS` / `AIAPP_FILES` followed by `find -print` paths
     // - legacy `%y\t%P` lines (kept for compatibility with older captures)
@@ -793,6 +899,7 @@ pub fn parse_remote_entries(text: &str) -> Vec<RemoteEntry> {
         .lines()
         .any(|line| matches!(line.trim(), DIR_MARKER | FILE_MARKER));
     let mut entries: Vec<RemoteEntry> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut in_dirs = false;
     for raw in text.lines() {
         let line = raw.trim_end_matches('\r');
@@ -826,10 +933,12 @@ pub fn parse_remote_entries(text: &str) -> Vec<RemoteEntry> {
         if path.is_empty() || path == "." {
             continue;
         }
-        let depth = path.matches('/').count();
-        if depth > 3 || entries.len() >= 400 {
+        // 同一个路径会来两次：根目录那趟 `find` 带出了展开目录本身，展开目录自己那趟
+        // 又把它打印一遍。去重后条目数才不会被重复行吃掉。
+        if !seen.insert(path.to_string()) {
             continue;
         }
+        let depth = path.matches('/').count();
         let name = path.rsplit('/').next().unwrap_or(path).to_string();
         entries.push(RemoteEntry {
             path: path.to_string(),
@@ -845,7 +954,18 @@ pub fn parse_remote_entries(text: &str) -> Vec<RemoteEntry> {
             .then_with(|| b.is_dir.cmp(&a.is_dir))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    entries
+    // 超深 / 超量的条目在这一步砍掉，并且把「砍过」这件事带回去。
+    let mut truncated = false;
+    let before = entries.len();
+    entries.retain(|entry| entry.depth <= max_depth);
+    if entries.len() < before {
+        truncated = true;
+    }
+    if entries.len() > max_entries {
+        entries.truncate(max_entries);
+        truncated = true;
+    }
+    RemoteListing { entries, truncated }
 }
 
 /// Read a remote file as text (used for read-only preview of remote files).
@@ -866,6 +986,36 @@ pub fn read_remote_file(
     } else {
         Err(out.output.trim().to_string())
     }
+}
+
+/// 读远程文件的原始字节（预览服务把远程工作区的文件端给 WebView 用：设计稿 HTML、
+/// 图片、PDF 都得原样搬回来，不能按文本损失掉）。
+///
+/// 失败时返回远程 `cat` 的 stderr（「No such file or directory」这种），调用方据此
+/// 区分「文件不存在」与「SSH 本身出错」。
+pub fn read_remote_file_bytes(
+    host: &HostConfig,
+    password: Option<&str>,
+    cwd: &str,
+    rel: &str,
+) -> Result<Vec<u8>, String> {
+    let full = format!("{}cat {}", remote_cd(cwd), shell_quote(rel));
+    let mut cmd = build_ssh_command(host, password, &[], Some(&full))?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let output = cmd.output().map_err(|err| spawn_error(err, host))?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(if stderr.is_empty() {
+        crate::trf!(
+            "读取远程文件失败（退出码 {:?}）",
+            "Unable to read the remote file (exit code {:?})",
+            output.status.code()
+        )
+    } else {
+        stderr
+    })
 }
 
 /// Run a command over SSH and return stdout on success (stderr/stdout on failure).
@@ -952,6 +1102,72 @@ pub fn write_remote_file(
             err
         })
     }
+}
+
+/// 把一份附件传到远端主机的附件目录（`<远端 $HOME>/.aiapp/attachments/<id>/<name>`）：
+/// 字节走 ssh 的 stdin（`cat > 文件`），二进制安全；脚本末尾把 `$HOME` 打回来，远端
+/// 路径才拼得成绝对路径 —— 远端开发时模型就是按这个路径读文件的。
+///
+/// 返回远端那份拷贝的绝对路径（如 `/root/.aiapp/attachments/att-1/需求.pdf`）。
+pub fn upload_remote_attachment(
+    host: &HostConfig,
+    password: Option<&str>,
+    id: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    let rel = attachment_rel(id, name);
+    let script = upload_attachment_script(&rel);
+    let mut cmd = build_ssh_command(host, password, &[], Some(&script))?;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| spawn_error(e, host))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        stdin.write_all(bytes).map_err(|e| {
+            crate::trf!("上传附件到远端失败：{e}", "Failed uploading the attachment: {e}")
+        })?;
+    }
+    let output = child.wait_with_output().map_err(|e| {
+        crate::trf!("等待远端上传失败：{e}", "Failed waiting for the remote upload: {e}")
+    })?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            crate::ui::i18n::tr("上传附件到远端失败", "Failed to upload the attachment to the remote host")
+                .to_string()
+        } else {
+            err
+        });
+    }
+    let home = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !home.starts_with('/') {
+        return Err(crate::ui::i18n::tr(
+            "远端没有报告家目录，附件传到哪里说不准",
+            "The remote host did not report its home directory, so the attachment path is unknown",
+        )
+        .to_string());
+    }
+    Ok(format!("{home}/.aiapp/attachments/{rel}"))
+}
+
+/// 远端附件目录里的相对路径：`<id>/<name>`。
+fn attachment_rel(id: &str, name: &str) -> String {
+    format!("{id}/{name}")
+}
+
+/// 上传脚本：`$HOME` 放在双引号里展开（远端家目录只有它知道），相对路径用单引号
+/// （文件名里的空格、中文、引号都照原样）；最后把 `$HOME` 打出来当返回值。
+/// 整个脚本包在 `sh -c '…'` 里 —— 远端登录 shell 可能是 fish / csh（同 `remote_scan_script`）。
+fn upload_attachment_script(rel: &str) -> String {
+    format!("sh -c {}", shell_quote(&upload_attachment_command(rel)))
+}
+
+/// 上面那个脚本的内层命令（`sh -c` 里跑的那段）。
+fn upload_attachment_command(rel: &str) -> String {
+    let target = format!("\"$HOME/.aiapp/attachments/\"{}", shell_quote(rel));
+    format!("mkdir -p \"$(dirname {target})\" && cat > {target} && printf '%s' \"$HOME\"")
 }
 
 // ---------------------------------------------------------------------------
@@ -1217,6 +1433,22 @@ mod tests {
     }
 
     #[test]
+    fn attachment_upload_script_quotes_the_path_and_reports_home() {
+        let script = upload_attachment_script("att-1/需求 文档.pdf");
+        // 远端登录 shell 可能是 fish / csh：脚本包在 sh -c '…' 里。
+        assert!(script.starts_with("sh -c '"));
+        let command = upload_attachment_command("att-1/需求 文档.pdf");
+        // 家目录只有远端知道：`$HOME` 在双引号里展开，文件名用单引号照原样。
+        assert!(command.contains("\"$HOME/.aiapp/attachments/\"'att-1/需求 文档.pdf'"));
+        assert!(command.contains("mkdir -p"));
+        assert!(command.contains("cat >"));
+        assert!(command.contains("printf '%s' \"$HOME\""));
+        // 文件名里的单引号不会把脚本拆坏。
+        let command = upload_attachment_command("att-2/it's.pdf");
+        assert!(command.contains("'att-2/it'\\''s.pdf'"));
+    }
+
+    #[test]
     fn pick_local_port_prefers_a_free_port() {
         // 先占一个端口，再要它 → 应该换到别的端口（不是同一个）。
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -1303,6 +1535,131 @@ mod tests {
         let entries = parse_remote_entries(text);
         let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, vec!["src", "a.txt"]);
+    }
+
+    #[test]
+    fn parse_remote_listing_reports_truncation_and_drops_deep_entries() {
+        let text = "AIAPP_DIRS\n./src\n./src/a\n./src/a/b\nAIAPP_FILES\n./top.txt\n./src/x.rs\n";
+        // 深度上限 1：`src/a/b`（2 个斜杠）超深被砍，`truncated` 要标上。
+        let listing = parse_remote_listing(text, 400, 1);
+        let paths: Vec<&str> = listing.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["src", "top.txt", "src/a", "src/x.rs"]);
+        assert!(listing.truncated, "深度上限砍过条目就要标 truncated");
+
+        // 条数上限 2：先按「浅的在前」排好再砍，根层条目不会因为 find 顺序被丢掉。
+        let capped = parse_remote_listing(text, 2, 3);
+        let paths: Vec<&str> = capped.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains(&"src"), "{paths:?}");
+        assert!(capped.truncated);
+
+        // 都不超限时不报截断。
+        let full = parse_remote_listing(text, 400, 3);
+        assert!(!full.truncated);
+        assert!(full.entries.iter().any(|e| e.path == "src/a/b" && e.is_dir));
+    }
+
+    #[test]
+    fn remote_tree_command_filters_nothing_and_lists_one_level_per_requested_dir() {
+        let subdirs = vec!["src".to_string(), "my dir".to_string()];
+        let command = remote_tree_command("/srv/app", &subdirs, 2000);
+
+        // 一个过滤都不做：隐藏项、.git、node_modules 都要显示。
+        assert!(!command.contains("-name"), "{command}");
+        assert!(!command.contains("-prune"), "{command}");
+        // 只列根目录 + 已展开目录各自的一层（目录 / 文件两趟），不再整棵树 find 下去。
+        assert_eq!(command.matches("-maxdepth 1").count(), 6, "{command}");
+        assert!(!command.contains("-maxdepth 8"), "{command}");
+        for path in ["./src", "./my dir"] {
+            // 带空格的目录名要引起来，否则远端 shell 会把它拆成两段。
+            assert!(command.contains(path), "{path}: {command}");
+        }
+        // 单个目录的条目数有上界：
+        // 目录多到几万条时 find 会因为管道关闭提前退出，输出量不会撑爆一次 SSH。
+        assert!(command.contains("| head -n 2001"), "{command}");
+        // find 缺失时仍然要报错（以前靠 `|| echo 标记`，现在管道吃掉了退出码，改用
+        // command -v 显式判定）。
+        assert!(command.contains("command -v find"), "{command}");
+        assert!(command.contains(ERR_FIND_MARKER), "{command}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_tree_command_lists_everything_including_hidden_and_ignored_dirs() {
+        use std::fs;
+        let base = std::env::temp_dir().join(format!("aiapp-ssh-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src/deep/one/two")).unwrap();
+        fs::write(base.join("src/deep/one/two/main.rs"), "x").unwrap();
+        fs::write(base.join(".env"), "KEY=1").unwrap();
+        fs::create_dir_all(base.join(".hidden")).unwrap();
+        fs::write(base.join(".hidden/x.txt"), "x").unwrap();
+        fs::create_dir_all(base.join(".git/objects")).unwrap();
+        fs::write(base.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        fs::create_dir_all(base.join("node_modules/pkg")).unwrap();
+        fs::write(base.join("node_modules/pkg/i.js"), "x").unwrap();
+        fs::create_dir_all(base.join("build")).unwrap();
+        fs::write(base.join("build/out.js"), "x").unwrap();
+
+        // 展开 src 一路到最深处，外加 node_modules / .hidden / .git / build：每条路径
+        // 的子项都得列回来。
+        let subdirs: Vec<String> = [
+            "src",
+            "src/deep",
+            "src/deep/one",
+            "src/deep/one/two",
+            "node_modules",
+            "node_modules/pkg",
+            ".hidden",
+            ".git",
+            "build",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let command = remote_tree_command(
+            base.to_string_lossy().as_ref(),
+            &subdirs,
+            crate::workspace::TREE_ENTRY_LIMIT,
+        );
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let listing = parse_remote_listing(
+            &text,
+            crate::workspace::TREE_ENTRY_LIMIT,
+            crate::workspace::MAX_DEPTH,
+        );
+        let paths: Vec<&str> = listing.entries.iter().map(|e| e.path.as_str()).collect();
+        // 深层文件照旧列得到（同一目录一层层展开）。
+        assert!(paths.contains(&"src/deep/one/two/main.rs"), "{text}");
+        // 隐藏文件、隐藏目录、.git、node_modules、build 一个都不少。
+        for path in [".env", ".hidden/x.txt", ".git/HEAD", "node_modules/pkg/i.js", "build/out.js"] {
+            assert!(paths.contains(&path), "{path} 没列出来: {text}");
+        }
+        // 路径没被重复列（根目录那趟和展开目录那趟会打印同一个目录）。
+        let mut unique = paths.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), paths.len(), "{text}");
+        assert!(!listing.truncated, "{text}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_remote_listing_dedupes_paths_listed_twice() {
+        // 根目录那趟 `find` 带出 `./src`，展开目录 src 那趟又把自己打印一遍。
+        let text = "AIAPP_DIRS\n./\n./src\n./src\nAIAPP_FILES\n./a.txt\n./src/min.js\n";
+        let listing = parse_remote_listing(text, 400, 3);
+        let paths: Vec<&str> = listing.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["src", "a.txt", "src/min.js"]);
     }
 
     #[test]

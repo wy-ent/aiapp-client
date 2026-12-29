@@ -623,6 +623,28 @@ fn lsp_card_btn(id: &'static str, label: &'static str) -> Stateful<Div> {
         .text_size(px(11.))
 }
 
+/// 详情面板某一行里的小按钮（重启 / 日志）：20px 高，和「安装」并排，样式跟
+/// `lsp_card_btn` 一路，只是更窄；id 按行带下标，四门服务各是各的。
+fn lsp_row_btn(id: (&'static str, usize), label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(20.))
+        .px(px(7.))
+        .rounded(px(5.))
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .bg(c(theme::SURFACE))
+        .border_1()
+        .border_color(c(theme::LINE))
+        .text_size(px(10.5))
+        .line_height(relative(1.))
+        .text_color(c(theme::INK_2))
+        .hover(|style| style.bg(c(theme::SURFACE_SOFT)))
+        .child(label)
+}
+
 /// 编辑器语言名 → 界面上那个好看的名字（`javascript` → `JavaScript`）。
 fn language_label(language: &str) -> String {
     match language {
@@ -705,12 +727,14 @@ struct LspRow {
     phase: crate::lsp::service::LspPhase,
     mem: Option<u64>,
     installing: Option<u8>,
+    needs_install: bool,
 }
 
 /// 语言服务详情面板：贴着状态栏入口的正上方展开。
 ///
-/// 列出每一门服务（圆点、服务名、负责的语言、状态、内存，最右一个开关；没装 /
-/// 起不来时多一个「安装」），底部是「全部重启 / 全部停止 / 查看日志」。
+/// 列出每一门服务（圆点、服务名、负责的语言、状态、内存，接着是「重启 / 日志」
+/// 两个小按钮，最右一个开关；二进制得靠一键安装补上时「重启」换成「安装」），
+/// 底部是「全部重启 / 全部停止 / 查看日志」。
 fn language_service_panel(app: &mut App, cx: &mut Context<App>) -> AnyElement {
     use crate::lsp::service::LspPhase;
 
@@ -725,6 +749,7 @@ fn language_service_panel(app: &mut App, cx: &mut Context<App>) -> AnyElement {
             phase: runtime.phase.clone(),
             mem: runtime.mem_mb,
             installing: runtime.install.as_ref().map(|run| run.percent()),
+            needs_install: runtime.needs_install,
         })
         .collect();
     let ready = rows
@@ -734,7 +759,8 @@ fn language_service_panel(app: &mut App, cx: &mut Context<App>) -> AnyElement {
     let total = rows.iter().filter(|row| row.enabled).count();
     // 没打开项目时服务没地方跑：这一行说「未绑定工作区」，别让人以为是被人按停的。
     let bound = app.lsp.root.is_some();
-    // 轻量模式下语言服务整个停用：列表只能看，开关 / 安装 / 重启 / 全部停止都点不动。
+    // 轻量模式下语言服务整个停用：开关 / 安装 / 重启 / 全部重启 / 全部停止都点不动，
+    // 只有「日志」还能看。
     let light = app.prefs.light_mode;
     let auto_start = app.prefs.lsp_auto_start;
 
@@ -860,13 +886,11 @@ fn language_service_panel(app: &mut App, cx: &mut Context<App>) -> AnyElement {
                     ),
             );
 
-        // 没装 / 起不来：这一行里就能装，不用跑到别处找入口。轻量模式下没有服务要跑，
-        // 也就不给安装入口。
-        if !light
-            && row.enabled
-            && row.installing.is_none()
-            && matches!(row.phase, LspPhase::NotInstalled | LspPhase::Failed(_))
-        {
+        // 没装（或者二进制找得到却跑不起来）：这一行里就能装，不用跑到别处找入口。
+        // 二进制在、只是起不来的（初始化失败 / 进程退出）给「重启」，不再挂个「安装」。
+        // 轻量模式下没有服务要跑，也就没有这两个入口。
+        let actionable = !light && row.enabled && row.installing.is_none();
+        if actionable && row.needs_install {
             line = line.child(
                 div()
                     .id(("lsp-row-install", index))
@@ -896,6 +920,27 @@ fn language_service_panel(app: &mut App, cx: &mut Context<App>) -> AnyElement {
                     })),
             );
         }
+        if actionable && !row.needs_install {
+            line = line.child(
+                lsp_row_btn(
+                    ("lsp-row-restart", index),
+                    crate::ui::i18n::tr("重启", "Restart"),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.lsp_restart_server(id, cx);
+                })),
+            );
+        }
+        // 日志按语言服务分开看：这一行的「日志」只看这一门服务的输出。
+        line = line.child(
+            lsp_row_btn(("lsp-row-log", index), crate::ui::i18n::tr("日志", "Log")).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.lsp_show_server_log(id, cx);
+                }),
+            ),
+        );
 
         let on = row.enabled;
         let switch = div()
@@ -921,7 +966,7 @@ fn language_service_panel(app: &mut App, cx: &mut Context<App>) -> AnyElement {
         .absolute()
         .left(px(0.))
         .bottom(px(31.))
-        .w(px(352.))
+        .w(px(384.))
         .rounded(px(10.))
         .overflow_hidden()
         .bg(c(theme::SURFACE))
@@ -1024,11 +1069,11 @@ pub(crate) fn language_service_install_card(app: &mut App, cx: &mut Context<App>
     let done = matches!(stage, Some(InstallStage::Done));
     let failed = matches!(stage, Some(InstallStage::Failed(_)));
 
-    let step = |state: u8, label: String, tail: String| -> AnyElement {
+    let step = |cx: &mut Context<App>, state: u8, label: String, tail: String| -> AnyElement {
         // state: 0 = 待做，1 = 进行中，2 = 完成
         let mark: AnyElement = match state {
             2 => ui::icon(IconName::Check, 11., theme::GREEN_INK).into_any_element(),
-            1 => ui::spinning_icon(IconName::Loader, 11., theme::BRAND_600).into_any_element(),
+            1 => ui::spinning_icon(cx, IconName::Loader, 11., theme::BRAND_600).into_any_element(),
             _ => ui::dot(theme::INK_4).into_any_element(),
         };
         h_flex()
@@ -1172,11 +1217,13 @@ pub(crate) fn language_service_install_card(app: &mut App, cx: &mut Context<App>
                 .pt(px(10.))
                 .gap(px(7.))
                 .child(step(
+                    cx,
                     step_one_state,
                     crate::ui::i18n::tr("检测运行环境", "Check runtime").to_string(),
                     env_label,
                 ))
                 .child(step(
+                    cx,
                     step_two_state,
                     crate::trf!("安装 {server_id}", "Install {server_id}"),
                     if installing {
@@ -1186,6 +1233,7 @@ pub(crate) fn language_service_install_card(app: &mut App, cx: &mut Context<App>
                     },
                 ))
                 .child(step(
+                    cx,
                     step_three_state,
                     crate::ui::i18n::tr("启动服务", "Start service").to_string(),
                     String::new(),
@@ -1654,7 +1702,7 @@ fn run_status_row(app: &App, target_id: &str, cx: &mut Context<App>) -> AnyEleme
     let hex = run_status_color(&info.status);
     row = row
         .when(spinning, |s| {
-            s.child(ui::spinning_icon(IconName::LoaderCircle, 11., hex))
+            s.child(ui::spinning_icon(cx, IconName::LoaderCircle, 11., hex))
         })
         .when(!spinning, |s| s.child(ui::dot(hex)))
         .child(

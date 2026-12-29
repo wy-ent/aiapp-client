@@ -647,6 +647,7 @@ fn new_form(app: &mut App, window: &mut Window, cx: &mut Context<App>) -> AnyEle
                 .gap(px(6.))
                 .items_center()
                 .child(ui::spinning_icon(
+                    cx,
                     IconName::LoaderCircle,
                     13.,
                     theme::BRAND_600,

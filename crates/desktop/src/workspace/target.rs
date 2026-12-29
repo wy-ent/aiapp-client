@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use crate::workspace::git::{self, DiffStats, GitCommit, GitStatus};
 use crate::core::prefs::{HostConfig, Prefs};
 use crate::remote::ssh;
-use crate::workspace::{self, FileText, TreeScan, TreeNode};
+use crate::workspace::{self, hidden_or_ignored, FileText, TreeScan, TreeNode};
 
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
@@ -605,14 +605,6 @@ impl WorkspaceTarget {
 // Remote filesystem helpers
 // -------------------------------------------------------------------------
 
-fn hidden_or_ignored(name: &str) -> bool {
-    name.starts_with('.')
-        || matches!(
-            name,
-            "node_modules" | "target" | "dist" | "_build" | "build" | "vendor" | "out" | "venv"
-        )
-}
-
 fn remote_entries(r: &RemoteTarget) -> Result<Vec<ssh::RemoteEntry>, String> {
     ssh::list_remote_dir(&r.host, r.pw(), &r.dir)
 }
@@ -751,37 +743,107 @@ fn remote_scan_tree(
     expanded: &HashSet<String>,
     statuses: &HashMap<String, char>,
 ) -> Result<TreeScan, String> {
-    let entries = remote_entries(r)?;
-    let mut out = Vec::new();
-    let mut truncated = false;
+    let subdirs = visible_expanded_dirs(expanded);
+    let listing = ssh::list_remote_tree_dirs(&r.host, r.pw(), &r.dir, &subdirs)?;
+    Ok(build_remote_tree(
+        &listing.entries,
+        expanded,
+        statuses,
+        listing.truncated,
+    ))
+}
+
+/// 这次要请远端列哪些目录：`expanded` 里祖先都展开着的目录（工作区相对路径）。
+///
+/// 祖先没展开的目录在树里看不见，不必白跑一趟 `find`；根目录由命令自己带上。
+fn visible_expanded_dirs(expanded: &HashSet<String>) -> Vec<String> {
+    let mut dirs: Vec<String> = expanded
+        .iter()
+        .map(|rel| rel.trim_matches('/'))
+        .filter(|rel| {
+            !rel.is_empty()
+                && !rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+                && ancestors_expanded(rel, expanded)
+        })
+        .map(str::to_string)
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// `rel` 的每一级父目录都在 `expanded` 里（`rel` 自己有 `/` 才算有父目录）。
+fn ancestors_expanded(rel: &str, expanded: &HashSet<String>) -> bool {
+    let mut end = 0;
+    while let Some(offset) = rel[end..].find('/') {
+        end += offset;
+        if !expanded.contains(&rel[..end]) {
+            return false;
+        }
+        end += 1;
+    }
+    true
+}
+
+/// 把远端列回来的条目排成树行。
+///
+/// 条目是「根目录 + 各展开目录各一层」的平铺结果，直接铺开会让所有展开目录的子项
+/// 都堆到树底。这里照本地 `scan_dir` 的口径重排：同一层目录在前、各自按名字（忽略
+/// 大小写）排，再把展开目录的子项接在它后面。
+///
+/// 条目一律照收：隐藏项、`.git`、`node_modules` 都要显示，与本地文件树同一份口径。
+fn build_remote_tree(
+    entries: &[ssh::RemoteEntry],
+    expanded: &HashSet<String>,
+    statuses: &HashMap<String, char>,
+    listing_truncated: bool,
+) -> TreeScan {
+    let mut children: HashMap<&str, Vec<&ssh::RemoteEntry>> = HashMap::new();
     for entry in entries {
+        let parent = entry.path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        children.entry(parent).or_default().push(entry);
+    }
+    for siblings in children.values_mut() {
+        siblings.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+    }
+    let mut out = Vec::new();
+    let mut truncated = listing_truncated;
+    emit_remote_children(
+        "",
+        0,
+        &children,
+        expanded,
+        statuses,
+        &mut out,
+        &mut truncated,
+    );
+    TreeScan {
+        nodes: out,
+        truncated,
+    }
+}
+
+/// 深度优先铺开 `parent` 下的子项；只有展开的目录才会带上它的子项。行数到
+/// [`workspace::TREE_ENTRY_LIMIT`] 就停下并把 `truncated` 标上。
+fn emit_remote_children(
+    parent: &str,
+    depth: usize,
+    children: &HashMap<&str, Vec<&ssh::RemoteEntry>>,
+    expanded: &HashSet<String>,
+    statuses: &HashMap<String, char>,
+    out: &mut Vec<TreeNode>,
+    truncated: &mut bool,
+) {
+    let Some(siblings) = children.get(parent) else {
+        return;
+    };
+    for entry in siblings {
         if out.len() >= workspace::TREE_ENTRY_LIMIT {
-            truncated = true;
-            break;
-        }
-        // Skip dotfiles / build dirs so remote trees match local scan_tree.
-        if entry.path.split('/').any(hidden_or_ignored) {
-            continue;
-        }
-        // Only show an entry when every ancestor directory is expanded.
-        let mut visible = entry.depth == 0;
-        if !visible {
-            let parts: Vec<&str> = entry.path.split('/').collect();
-            let mut prefix = String::new();
-            visible = true;
-            for part in &parts[..parts.len().saturating_sub(1)] {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(part);
-                if !expanded.contains(&prefix) {
-                    visible = false;
-                    break;
-                }
-            }
-        }
-        if !visible {
-            continue;
+            *truncated = true;
+            return;
         }
         let status = if entry.is_dir {
             None
@@ -789,17 +851,24 @@ fn remote_scan_tree(
             statuses.get(&entry.path).copied()
         };
         out.push(TreeNode {
-            rel: entry.path,
-            name: entry.name,
+            rel: entry.path.clone(),
+            name: entry.name.clone(),
             is_dir: entry.is_dir,
-            depth: entry.depth,
+            depth,
             status,
         });
+        if entry.is_dir && expanded.contains(&entry.path) {
+            emit_remote_children(
+                &entry.path,
+                depth + 1,
+                children,
+                expanded,
+                statuses,
+                out,
+                truncated,
+            );
+        }
     }
-    Ok(TreeScan {
-        nodes: out,
-        truncated,
-    })
 }
 
 fn remote_read_text_file(r: &RemoteTarget, rel: &str) -> Result<FileText, String> {
@@ -882,13 +951,13 @@ fn remote_first_openable_file(r: &RemoteTarget) -> Option<String> {
 
 fn run_local_shell(root: &Path, command: &str) -> String {
     #[cfg(target_os = "windows")]
-    let output = std::process::Command::new("cmd")
+    let output = crate::core::process::command("cmd")
         .arg("/C")
         .arg(command)
         .current_dir(root)
         .output();
     #[cfg(not(target_os = "windows"))]
-    let output = std::process::Command::new("sh")
+    let output = crate::core::process::command("sh")
         .arg("-c")
         .arg(command)
         .current_dir(root)
@@ -1410,5 +1479,110 @@ mod tests {
 
         crate::workspace::git::set_active_repo(None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn remote_entry(path: &str, is_dir: bool) -> ssh::RemoteEntry {
+        ssh::RemoteEntry {
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            path: path.to_string(),
+            is_dir,
+            depth: path.matches('/').count(),
+        }
+    }
+
+    #[test]
+    fn remote_tree_keeps_expanded_children_under_their_parent() {
+        // 远端 `find` 回来的是「浅的在前」的平铺列表：所有第 0 层在前，然后第 1 层。
+        // 铺开成树时子项必须紧跟在父目录后面，不能全堆到树底。
+        let entries = vec![
+            remote_entry("docs", true),
+            remote_entry("src", true),
+            remote_entry("README.md", false),
+            remote_entry("docs/guide.md", false),
+            remote_entry("src/app.js", false),
+            remote_entry("src/lib", true),
+            remote_entry("src/lib/util.js", false),
+        ];
+        let expanded: HashSet<String> = ["docs", "src", "src/lib"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let tree = build_remote_tree(&entries, &expanded, &HashMap::new(), false);
+        let rels: Vec<&str> = tree.nodes.iter().map(|n| n.rel.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec![
+                "docs",
+                "docs/guide.md",
+                "src",
+                "src/lib",
+                "src/lib/util.js",
+                "src/app.js",
+                "README.md",
+            ]
+        );
+        // 行深度跟着树层级走，而不是远端给的斜杠数。
+        let depths: Vec<usize> = tree.nodes.iter().map(|n| n.depth).collect();
+        assert_eq!(depths, vec![0, 1, 0, 1, 2, 1, 0]);
+        assert!(!tree.truncated);
+    }
+
+    #[test]
+    fn remote_tree_shows_hidden_and_ignored_entries_like_the_local_tree() {
+        let entries = vec![
+            remote_entry(".env", false),
+            remote_entry(".git", true),
+            remote_entry(".git/HEAD", false),
+            remote_entry("build", true),
+            remote_entry("node_modules", true),
+            remote_entry("node_modules/index.js", false),
+            remote_entry("src", true),
+            remote_entry("src/app.js", false),
+        ];
+        // 一个都不筛：隐藏项、.git、node_modules 都显示，跟本地文件树同一份口径。
+        let collapsed = build_remote_tree(&entries, &HashSet::new(), &HashMap::new(), false);
+        let rels: Vec<&str> = collapsed.nodes.iter().map(|n| n.rel.as_str()).collect();
+        // 未展开的目录不带子项（远端也不会去列它们的子项）。
+        assert_eq!(
+            rels,
+            vec![".git", "build", "node_modules", "src", ".env"]
+        );
+
+        let expanded: HashSet<String> = ["src", "node_modules", ".git"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let open = build_remote_tree(&entries, &expanded, &HashMap::new(), true);
+        let rels: Vec<&str> = open.nodes.iter().map(|n| n.rel.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec![
+                ".git",
+                ".git/HEAD",
+                "build",
+                "node_modules",
+                "node_modules/index.js",
+                "src",
+                "src/app.js",
+                ".env",
+            ]
+        );
+        // 远端列举自己截断过：标记要透传给界面。
+        assert!(open.truncated);
+    }
+
+    #[test]
+    fn visible_expanded_dirs_keeps_only_reachable_directories() {
+        let expanded: HashSet<String> = ["src", "src/lib", "docs/deep/nested", "nope/../x", ""]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        // src/lib 的父目录 src 展开着 → 要列；docs/deep/nested 的上级没展开、看不见
+        // → 不白跑；空串 / 带 `..` 的脏数据直接丢掉。
+        assert_eq!(
+            visible_expanded_dirs(&expanded),
+            vec!["src".to_string(), "src/lib".to_string()]
+        );
+        assert!(visible_expanded_dirs(&HashSet::new()).is_empty());
     }
 }

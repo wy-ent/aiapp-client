@@ -93,7 +93,7 @@ pub fn locate(program: &str) -> Option<PathBuf> {
 
 /// 跑一个短命令取输出（`--version` 这类），超时就杀掉返回 `None`。
 fn capture_output(path: &Path, args: &[&str], timeout: Duration) -> Option<String> {
-    let mut child = Command::new(path)
+    let mut child = crate::core::process::command(path)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1031,7 +1031,7 @@ pub fn run(
         )
     })?;
     let cwd = working_dir(profile, root)?;
-    let mut command = Command::new(&located);
+    let mut command = crate::core::process::command(&located);
     let mut prompt_in_args = false;
     let args = match model_flag(&program) {
         Some(flag) => with_model_arg(split_args(&profile.cli.args), flag, model),

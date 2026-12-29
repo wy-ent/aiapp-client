@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [features]
 # Offscreen rendering helper: `AIAPP_SNAPSHOT_SCENARIO=normal cargo run --features snapshot -- --snapshot`
-snapshot = ["gpui-kit/test-support", "dep:image"]
+snapshot = ["gpui-kit/test-support"]
 
 [dependencies]
 # `syntect`: the component library's syntax highlighting backend. Without it the
@@ -35,7 +35,10 @@ serde_json = "1"
 anyhow = "1"
 lsp-types = "0.97"
 calamine = { version = "0.28", default-features = false }
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+# 应用图标：运行时把内置的 `assets/icon.png` 缩成系统要的几个尺寸（见
+# `ui/app_icon.rs`），`--features snapshot` 的无头截图也用它解图。只开 PNG，
+# 免得把一堆编解码器拖进依赖树。
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [dev-dependencies]
 # Only for the language-mapping tests: it is the same syntax set the editor's
@@ -55,6 +58,11 @@ security-framework = "3.7"
 security-framework-sys = "2.17"
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# 拿窗口的原生句柄（HWND）给 `WM_SETICON` 设图标：`Window::window_handle()` 是
+# gpui 自己的方法（返回窗口 id），原生句柄走 `HasWindowHandle` 这个 trait。
+raw-window-handle = "0.6"
 
 [profile.release]
 strip = true

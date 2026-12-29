@@ -20,6 +20,7 @@ mod config;
 mod cos;
 mod db;
 mod license;
+mod license_online;
 mod mail;
 mod moon;
 mod seed;
@@ -797,6 +798,10 @@ pub async fn router() -> Router {
     // License expiry reminders (no-op when SMTP is not configured).
     mail::spawn_license_notifier(state.clone());
 
+    // Online activation at startup + periodic heartbeat (续期下发通道).
+    // 未配置 `AIAPP_PRO_URL` / `AIAPP_LICENSE_NO` 时不联网，沿用本地 license.txt。
+    license_online::spawn_online(state.data_dir.clone());
+
     // Startup pre-build: compile main.wasm for seed samples without artifacts and write them to the
     // storage backend (local directory / COS per config). The first run blocks until done (concurrent
     // builds), so sample apps are immediately usable after deploy and the build environment (moon
@@ -869,6 +874,12 @@ pub async fn router() -> Router {
         // —— Separate admin site (admin console lives on its own page, not in the user UI) ——
         .route("/admin", get(serve_admin))
         .route("/api/license", get(get_license_status))
+        // —— License operations (admin only): 立即校验 / 离线导入 / 续期记录 ——
+        .route("/api/admin/license", get(admin_license))
+        .route("/api/license/refresh", post(license_refresh))
+        .route("/api/license/import", post(license_import))
+        .route("/api/license/bind", post(license_bind))
+        .route("/api/license/unbind", post(license_unbind))
         // —— Auth ——
         .route("/api/auth/register", post(register))
         .route("/api/auth/login", post(login))
@@ -5465,6 +5476,9 @@ async fn admin_prompt_reset(
 }
 
 /// `GET /api/license`：当前授权状态（只验签，不签发）。
+///
+/// 公开接口：只给出状态本身与在线校验的最近结果，不暴露授权服务地址 / 授权号 / 实例 ID
+/// （这些在管理员接口 [`admin_license`] 里给组织后台用）。
 async fn get_license_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let s = license::status(&state.data_dir);
     let now = chrono::Utc::now().timestamp();
@@ -5481,6 +5495,8 @@ async fn get_license_status(State(state): State<Arc<AppState>>) -> Json<serde_js
     } else {
         s.reason.as_str()
     };
+    let online = license_online::online_state(&state.data_dir);
+    let online_enabled = license_online::OnlineConfig::from_env(&state.data_dir).enabled();
     Json(json!({
         "ok": true,
         "enforced": license::enforced(),
@@ -5495,8 +5511,178 @@ async fn get_license_status(State(state): State<Arc<AppState>>) -> Json<serde_js
             "seats": s.seats,
             "expire_at": s.expire_at,
             "features": s.features,
+        },
+        "online": {
+            "enabled": online_enabled,
+            "bound": license_online::OnlineConfig::from_env(&state.data_dir).credential().is_some(),
+            "last_check_at": online.last_check_at,
+            "last_ok": online.last_ok,
+            "last_message": online.last_message,
+            "next_check_at": online.next_check_at,
+            "heartbeat_secs": online.heartbeat_secs,
         }
     }))
+}
+
+/// `GET /api/admin/license`：组织后台「授权」页的完整信息（含在线校验配置与续期记录）。
+async fn admin_license(
+    State(state): State<Arc<AppState>>,
+    _admin: auth::AdminUser,
+) -> Json<serde_json::Value> {
+    let s = license::status(&state.data_dir);
+    let now = chrono::Utc::now().timestamp();
+    let days_left = if s.expire_at > 0 {
+        (s.expire_at - now).div_euclid(86400)
+    } else {
+        0
+    };
+    let cfg = license_online::OnlineConfig::from_env(&state.data_dir);
+    let online = license_online::online_state(&state.data_dir);
+    let state_name = if s.valid {
+        "active"
+    } else if s.reason == "expired" {
+        "expired"
+    } else {
+        s.reason.as_str()
+    };
+    let events: Vec<serde_json::Value> = license_online::events(&state.data_dir, 20)
+        .into_iter()
+        .map(|e| {
+            json!({
+                "ts": e.ts,
+                "kind": e.kind,
+                "actor": e.actor,
+                "detail": e.detail,
+                "expire_at": e.expire_at,
+            })
+        })
+        .collect();
+    Json(json!({
+        "ok": true,
+        "enforced": license::enforced(),
+        "license": {
+            "valid": s.valid,
+            "reason": s.reason,
+            "state": state_name,
+            "days_left": days_left,
+            "read_only": license::read_only(&state.data_dir),
+            "company": s.company,
+            "sku": s.sku,
+            "seats": s.seats,
+            "expire_at": s.expire_at,
+            "features": s.features,
+        },
+        "online": {
+            "enabled": cfg.enabled(),
+            "pro_url": cfg.pro_url,
+            "license_no": cfg.license_no,
+            "instance_id": cfg.instance_id,
+            "heartbeat_secs": cfg.heartbeat_secs,
+            "last_check_at": online.last_check_at,
+            "last_ok": online.last_ok,
+            "last_message": online.last_message,
+            "next_check_at": online.next_check_at,
+            // 组织绑定（凭匹配码）：未绑定时 bound=false，界面显示绑定表单。
+            "bound": !cfg.bind_code.is_empty(),
+            "code_masked": cfg.mask_code(),
+            "org_name": cfg.org_name,
+            "bound_at": license_online::read_binding(&state.data_dir)
+                .map(|b| b.bound_at)
+                .unwrap_or(0),
+        },
+        "events": events,
+    }))
+}
+
+/// `POST /api/license/refresh`：立即向授权服务校验（续期后点它马上生效，不必等心跳）。
+async fn license_refresh(
+    State(state): State<Arc<AppState>>,
+    admin: auth::AdminUser,
+) -> Json<serde_json::Value> {
+    let actor = format!("{}（立即校验）", admin.id);
+    match license_online::refresh_now(&state.data_dir, &actor).await {
+        Ok(outcome) => Json(json!({
+            "ok": outcome.ok,
+            "message": outcome.message,
+            "expire_at": outcome.expire_at,
+            "renewed": outcome.renewed,
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+/// 绑定组织请求体：授权服务地址 + 匹配码（组织后台「绑定组织」页填的）。
+#[derive(Deserialize, Default)]
+struct LicenseBindRequest {
+    #[serde(default)]
+    pro_url: String,
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    base_url: String,
+}
+
+/// `POST /api/license/bind`：凭匹配码绑定组织（绑定即授权，同时开启在线校验）。
+async fn license_bind(
+    State(state): State<Arc<AppState>>,
+    admin: auth::AdminUser,
+    Json(req): Json<LicenseBindRequest>,
+) -> Json<serde_json::Value> {
+    let actor = format!("{}（绑定组织）", admin.id);
+    let request = license_online::BindRequest {
+        pro_url: req.pro_url,
+        bind_code: req.code,
+        name: req.name,
+        base_url: req.base_url,
+    };
+    match license_online::bind_now(&state.data_dir, &request, &actor).await {
+        Ok(outcome) => Json(json!({
+            "ok": true,
+            "message": outcome.message,
+            "expire_at": outcome.expire_at,
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+/// `POST /api/license/unbind`：解绑组织（清掉绑定信息，回到未绑定态）。
+async fn license_unbind(
+    State(state): State<Arc<AppState>>,
+    admin: auth::AdminUser,
+) -> Json<serde_json::Value> {
+    let actor = format!("{}（解绑组织）", admin.id);
+    match license_online::unbind(&state.data_dir, &actor) {
+        Ok(()) => Json(json!({ "ok": true })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+/// 离线导入请求体。
+#[derive(Deserialize)]
+struct LicenseImportRequest {
+    #[serde(default)]
+    token: String,
+}
+
+/// `POST /api/license/import`：离线兜底，粘贴授权服务签发的 token。
+async fn license_import(
+    State(state): State<Arc<AppState>>,
+    admin: auth::AdminUser,
+    Json(req): Json<LicenseImportRequest>,
+) -> Json<serde_json::Value> {
+    let actor = format!("{}（离线导入）", admin.id);
+    match license_online::import_token(&state.data_dir, &req.token, &actor) {
+        Ok(p) => Json(json!({
+            "ok": true,
+            "company": p.company,
+            "sku": p.sku,
+            "seats": p.seats,
+            "expire_at": p.expire_at,
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
 }
 
 /// `POST /api/admin/user/role`：修改用户角色（仅管理员）。

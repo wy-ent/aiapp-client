@@ -32,14 +32,25 @@ pub struct PreviewSlot {
 }
 
 /// 项目产物目录（设计稿界面稿 `-vN.html` 放这里，要不要另出 `.md` 需求稿由模型判断）。
-/// 远程工作区没有本地预览服务，返回 `None`：远程项目不出设计稿预览。
+/// 远程工作区的产物目录不在这台机器上（它就在远端工作区里面，见 [`draft_dir_label`]），
+/// 返回 `None`：远程项目不做「这一轮新出稿自动打开预览」的本地快照检测 —— 远端那份
+/// 稿子由 [`crate::remote::artifacts::list`] 列回清单，产物列表与消息 chip 认的是那份
+/// 清单；稿子本身按工作区文件在预览面板里打开（见 [`super::WorkspaceSource`]）。
 pub fn draft_dir(target: &WorkspaceTarget) -> Option<PathBuf> {
     target.local_path()?;
     Some(prefs::project_artifacts_dir(&target.project_key()))
 }
 
 /// 产物目录的展示路径，写进系统提示里告诉模型稿子该放哪儿。
+///
+/// 本地项目是本机的绝对路径（`~/.aiapp/artifacts/<slug>/`）；远程工作区的产物在工作区
+/// **里面**（要改的那个仓库下 `.aiapp/artifacts/`），给的是相对工作区根的路径
+/// （[`crate::remote::artifacts::ARTIFACTS_REL`]）—— 命令本来就在工作区根里跑，稿子
+/// 因此落在文件树里，预览服务按请求走 SSH 就能把它渲染出来，不用再往本机镜像一份。
 pub fn draft_dir_label(target: &WorkspaceTarget) -> Option<String> {
+    if target.is_remote() {
+        return Some(crate::remote::artifacts::ARTIFACTS_REL.to_string());
+    }
     draft_dir(target).map(|dir| dir.display().to_string())
 }
 
@@ -178,5 +189,41 @@ mod tests {
         let gone = dir.join("nope");
         assert!(preview_slots(&gone).is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draft_dir_label_follows_the_workspace_target() {
+        // 本地项目：本机产物目录的绝对路径。
+        let local = WorkspaceTarget::local("/tmp/ws");
+        assert_eq!(
+            draft_dir_label(&local),
+            Some(
+                crate::core::prefs::project_artifacts_dir(&local.project_key())
+                    .display()
+                    .to_string()
+            )
+        );
+
+        // 远程工作区：产物就在工作区里面（要改的那个仓库下 `.aiapp/artifacts/`），
+        // 提示里给的是相对工作区根的路径；`draft_dir` 仍是 `None`（远端不做「这一轮
+        // 新出稿自动打开预览」的本地快照检测）。
+        let remote = WorkspaceTarget::Remote(crate::workspace::target::RemoteTarget {
+            host_name: "dev".into(),
+            host: crate::core::prefs::HostConfig {
+                name: "dev".into(),
+                host: "example.com".into(),
+                user: "me".into(),
+                remote_dir: "/srv/app".into(),
+                ..Default::default()
+            },
+            dir: "/srv/app".into(),
+            password: None,
+        });
+        assert_eq!(draft_dir(&remote), None);
+        assert_eq!(
+            draft_dir_label(&remote),
+            Some(crate::remote::artifacts::ARTIFACTS_REL.to_string())
+        );
+        assert_eq!(draft_dir_label(&remote).as_deref(), Some(".aiapp/artifacts"));
     }
 }

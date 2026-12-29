@@ -15,7 +15,7 @@
 //! * `workspace/`：本地 / 远程工作区文件系统、Git 集成与并发写保护
 //! * `remote/`：远程 Linux（SSH）
 //! * `preview/`：本地预览服务与停靠在右侧的浏览器面板（多标签 WebView）
-//! * `run/`：快捷运行 —— 自动检测可运行目标（Rust / Node / Java / 小程序预览）与进程会话
+//! * `run/`：快捷运行 —— 自动检测可运行目标（Rust / Node / Java / 应用预览）与进程会话
 //! * `lsp/`：语言服务（LSP）—— 子进程传输、状态、补全 / 跳转 / 悬停与一键安装
 //! * `ui/`：主题、共享绘制原语、markdown 渲染与 i18n
 //! * `views/`：各个界面的渲染函数
@@ -24,9 +24,11 @@
 
 mod agent;
 mod app;
+mod apps;
 mod chat;
 mod core;
 mod lsp;
+mod memory;
 mod model;
 mod preview;
 mod remote;
@@ -45,33 +47,17 @@ use std::rc::Rc;
 
 use crate::core::prefs::LaunchOptions;
 
-const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
-
-/// The binary is launched without a `.app` bundle, so macOS shows a generic
-/// terminal icon in the Dock unless we set the application icon explicitly.
-#[cfg(target_os = "macos")]
-fn set_dock_icon() {
-    use objc2::AllocAnyThread as _;
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::NSData;
-
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let app = NSApplication::sharedApplication(mtm);
-    let data = NSData::with_bytes(APP_ICON_PNG);
-    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
-        unsafe {
-            app.setApplicationIconImage(Some(&image));
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn set_dock_icon() {}
+/// 进程级应用身份：Windows 的 AppUserModelID 用它（任务栏分组、系统通知都认它），
+/// 和 macOS 包里 `CFBundleIdentifier` 是同一个值。
+const APP_IDENTITY: &str = "com.aiapp.desktop";
+/// 系统在通知 / 任务栏里显示的应用名。
+const APP_NAME: &str = "aiapp";
 
 fn main() {
+    // 崩溃现场先落盘：GUI 进程没有控制台，panic / 原生异常不记日志就什么都查不到
+    //（日志在 `~/.config/aiapp/logs/crash.log`，设置里「打开日志文件夹」就是那个目录）。
+    core::crash::install();
+
     #[cfg(feature = "snapshot")]
     if std::env::args().any(|a| a == "--snapshot") {
         snapshot::run();
@@ -94,6 +80,10 @@ fn main() {
     application.on_open_urls(|urls| app::queue_open_urls(urls));
     application.run(move |cx| {
         gpui_kit::init(cx);
+        // 进程身份：Windows 上把 AppUserModelID 设成 com.aiapp.desktop，任务栏才会把
+        // 窗口归到「aiapp」名下、系统通知也才发得出来（不设的话 Windows 按 exe 路径分组，
+        // 通知会被丢掉）。要在开窗口之前设。
+        cx.set_app_identity(APP_IDENTITY, APP_NAME);
         // dev 构建里把 inspector 的面板换成本项目自己的「界面元素」面板（⌘⌥I 是
         // `gpui_component::init` 绑好的）；release 里这个函数是空壳。
         app::install_inspector(cx);
@@ -114,7 +104,7 @@ fn main() {
         // subclass: calling NSApplication::sharedApplication earlier
         // instantiates a plain NSApplication without the `platform`
         // ivar and makes the platform panic on launch.
-        set_dock_icon();
+        ui::app_icon::set_dock_icon();
         // 主窗是应用的壳：关掉它就退出（后台没有别的窗口值得留着）。独立预览窗
         // 只是主窗的附属窗口，关掉它不该让整个应用退出，所以按窗口 id 区分：
         // 只有主窗关闭才 `quit`。
@@ -140,6 +130,9 @@ fn main() {
         let window_options = app::main_window_options(&prefs, display.as_deref());
         gpui_kit::open_window(window_options, cx, move |window, cx| {
             main_window.set(Some(window.window_handle().window_id()));
+            // Windows：exe 里没有图标资源，窗口建好之后要自己把应用图标设上，
+            // 不然任务栏按钮是一片空白。macOS / Linux 上是空实现。
+            ui::app_icon::apply_to_window(window);
             cx.new(|cx| app::App::new(launch.clone(), prefs.clone(), window, cx))
         })
         .detach_and_log_err(cx);

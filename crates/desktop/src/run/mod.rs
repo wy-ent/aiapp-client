@@ -30,7 +30,7 @@ pub(crate) enum RunTargetKind {
     Rust,
     Node,
     Java,
-    /// 现有 AI 生成小程序的预览：不是进程，动作是打开内置浏览器的小程序页。
+    /// 现有 AI 生成应用的预览：不是进程，动作是打开内置浏览器的应用页。
     MiniApp,
 }
 
@@ -41,7 +41,7 @@ impl RunTargetKind {
             RunTargetKind::Rust => "Rust",
             RunTargetKind::Node => crate::ui::i18n::tr("Node", "Node"),
             RunTargetKind::Java => "Java",
-            RunTargetKind::MiniApp => crate::ui::i18n::tr("小程序预览", "Mini app"),
+            RunTargetKind::MiniApp => crate::ui::i18n::tr("应用预览", "Mini app"),
         }
     }
 
@@ -73,7 +73,7 @@ pub(crate) struct RunTarget {
     pub label: String,
     pub kind: RunTargetKind,
     /// 命令行：列表里统一是 `cargo run` / `pnpm dev`；Rust 的 `--release` 由面板上的
-    /// Cargo 配置下拉在点运行时补（`App::run_effective_command`）。小程序预览为空。
+    /// Cargo 配置下拉在点运行时补（`App::run_effective_command`）。应用预览为空。
     pub command: String,
     /// 运行目录：本地是绝对路径；远程工作区是远端主机上的绝对路径（命令通过 SSH
     /// 在那个目录里执行）。

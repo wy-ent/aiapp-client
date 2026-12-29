@@ -240,7 +240,7 @@ pub fn resolve_repo(root: &Path) -> PathBuf {
 /// list can ask every repository for its own status without touching the
 /// globally remembered selection.
 pub fn run_git_at(repo: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
+    let output = crate::core::process::command("git")
         .arg("-C")
         .arg(repo)
         // Without this, `core.quotepath` (default true) prints every non-ASCII
@@ -1146,7 +1146,7 @@ pub fn pretty_url(url: &str) -> String {
 }
 
 pub fn version() -> String {
-    Command::new("git")
+    crate::core::process::command("git")
         .arg("--version")
         .output()
         .ok()

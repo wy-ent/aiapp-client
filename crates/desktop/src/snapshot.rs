@@ -16,10 +16,12 @@ use gpui_kit::{AppContext as _, HeadlessAppContext, Task};
 
 use crate::app::{
     AiMessage, App, AppsTab, ChatTray, DevTab, LiveOutput, MarketSync, Modal, NormalNav,
-    NormalSettingsTab, RightDockTab, TeamReach, ToolTrace,
+    NormalSettingsTab, OnboardingStep, RightDockTab, TeamReach, ToolTrace,
 };
-use crate::chat::{AgentRound, CapabilityKind, CaptureNotice, CaptureStatus, ToolKind};
-use crate::core::prefs::{LaunchOptions, Prefs, ThemeMode, UiMode};
+use crate::chat::{
+    AgentRound, AgentStamp, CapabilityKind, CaptureNotice, CaptureStatus, ToolKind,
+};
+use crate::core::prefs::{AgentProfile, LaunchOptions, Prefs, ThemeMode, UiMode};
 
 fn ready<T: 'static>(task: Task<T>) -> T {
     let mut task = pin!(task);
@@ -66,6 +68,9 @@ pub fn run() {
         UiMode::Developer
     };
     let mut prefs = Prefs::default();
+    // 截图场景默认按「初始引导已经走完」：现有场景都不该被引导盖住，引导本身
+    // 由下面的 `normal-onboarding-1` / `normal-onboarding-2` 单独截。
+    prefs.onboarding_done = true;
     prefs.mode = mode;
     // `AIAPP_SNAPSHOT_THEME` 指定截图用的主题：light（默认）/ dark / deepblue /
     // green / system。README 里的截图统一用 dark。
@@ -168,6 +173,52 @@ pub fn run() {
                 }
                 "chat" => {
                     state.dev_tab = DevTab::Workbench;
+                    cx.notify();
+                }
+                // 同一条对话里中途换过智能体：每条回复署名作答当时的那位（内置通用助手 /
+                // 自定义档案 / 外部 CLI），头像首字、标识色与名称各按消息自己的署名显示，
+                // 不会一律挂到这条对话现在在用的智能体名下。
+                "chat-agents" => {
+                    state.dev_tab = DevTab::Workbench;
+                    state.ensure_active_conversation(window, cx);
+                    let general = crate::app::builtin_agent();
+                    let interface = AgentProfile {
+                        id: "interface".to_string(),
+                        name: "界面助手".to_string(),
+                        hue: crate::core::prefs::AGENT_HUES[1],
+                        ..AgentProfile::default()
+                    };
+                    let codex = AgentProfile {
+                        id: "codex".to_string(),
+                        name: "Codex".to_string(),
+                        hue: crate::core::prefs::AGENT_HUES[5],
+                        ..AgentProfile::default()
+                    };
+                    state.prefs.agents.push(interface.clone());
+                    state.prefs.agents.push(codex.clone());
+                    if let Some(conv_id) = state.chat.active_conversation.clone() {
+                        if let Some(conv) = state.chat.conversation_mut(&conv_id) {
+                            conv.title = "客户列表导出改造".to_string();
+                            conv.title_auto = true;
+                            conv.messages.push(AiMessage::user(
+                                "客户列表加个导出按钮，按成交金额排序",
+                            ));
+                            conv.messages.push(
+                                AiMessage::ai("导出按钮放列表右上角，按金额倒序。")
+                                    .with_agent(Some(AgentStamp::of(&general))),
+                            );
+                            conv.messages.push(AiMessage::user("样式交给界面助手来调"));
+                            conv.messages.push(
+                                AiMessage::ai("按钮改主色描边，高 32px。")
+                                    .with_agent(Some(AgentStamp::of(&interface))),
+                            );
+                            conv.messages.push(AiMessage::user("再用 Codex 兜一遍"));
+                            conv.messages.push(
+                                AiMessage::ai("复查过，金额排序前已统一单位。")
+                                    .with_agent(Some(AgentStamp::of(&codex))),
+                            );
+                        }
+                    }
                     cx.notify();
                 }
                 // 对话页头「更多」展开：「Git」项就夹在文件浏览与产物之间。
@@ -459,6 +510,8 @@ pub fn run() {
                                 content_shown: usize::MAX,
                                 reasoning_shown: usize::MAX,
                                 speaker_id: None,
+                                // 正在吐字：输入框下方显示「输出 200 token/s」。
+                                speed_tps: Some(200.0),
                             },
                         );
                     }
@@ -657,6 +710,23 @@ pub fn run() {
                     state.project_delete_confirm = Some(state.active_project.clone());
                     cx.notify();
                 }
+                // 初始引导：第一步选职业、第二步按职业挑快捷内容。
+                scenario if scenario.starts_with("normal-onboarding-") => {
+                    state.prefs.onboarding_done = false;
+                    state.normal_nav = NormalNav::Generate;
+                    match scenario {
+                        "normal-onboarding-1" => {
+                            state.onboarding.step = OnboardingStep::Profession;
+                        }
+                        _ => {
+                            let prof = crate::core::onboarding::Profession::Creator;
+                            state.onboarding.step = OnboardingStep::Picks;
+                            state.onboarding.profession = Some(prof);
+                            state.onboarding.picks = crate::core::onboarding::default_picks(prof);
+                        }
+                    }
+                    cx.notify();
+                }
                 // 团队登录模式：设置 › 团队版 的几种状态，以及顶栏的登录入口 / 登录弹窗。
                 scenario if scenario.starts_with("normal-team-") => {
                     state.normal_nav = NormalNav::Settings;
@@ -703,7 +773,7 @@ pub fn run() {
                         "normal-team-market" => {
                             state.signed_in_team();
                             state.normal_nav = NormalNav::Apps;
-                            state.normal_apps_tab = AppsTab::Market;
+                            state.normal_apps_tab = AppsTab::Plugins;
                             state.team_login.market.sync = MarketSync::Ready;
                             state.team_login.market.apps = snapshot_market();
                             state.team_login.market.synced_at = Some(crate::chat::now_ms());
@@ -711,13 +781,13 @@ pub fn run() {
                         "normal-team-market-empty" => {
                             state.signed_in_team();
                             state.normal_nav = NormalNav::Apps;
-                            state.normal_apps_tab = AppsTab::Market;
+                            state.normal_apps_tab = AppsTab::Plugins;
                             state.team_login.market.sync = MarketSync::Ready;
                         }
                         "normal-team-market-failed" => {
                             state.signed_in_team();
                             state.normal_nav = NormalNav::Apps;
-                            state.normal_apps_tab = AppsTab::Market;
+                            state.normal_apps_tab = AppsTab::Plugins;
                             state.team_login.market.sync =
                                 MarketSync::Failed("连接超时".to_string());
                             state.team_login.market.apps = snapshot_market();
@@ -730,7 +800,7 @@ pub fn run() {
                                 user.ctx = String::new();
                             }
                             state.normal_nav = NormalNav::Apps;
-                            state.normal_apps_tab = AppsTab::Market;
+                            state.normal_apps_tab = AppsTab::Plugins;
                         }
                         // 顶栏版本切换菜单。
                         "normal-team-switcher" => {
